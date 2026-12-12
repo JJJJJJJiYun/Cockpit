@@ -68,6 +68,14 @@ internal object CarWithInstrumentMap {
     @Volatile private var activatedAtMs = 0L
     private var emptyProbes = 0
     private var loggedOppoDiagnostics = false
+    private val diagLock = Any()
+    private var diagKey: String? = null
+    private var diagWindowStartMs = 0L
+    private var diagOkFrames = 0
+    private var diagNullFrames = 0
+    private var diagStaleFrames = 0
+    private var diagCaptureTotalMs = 0L
+    private var diagCaptureMaxMs = 0L
 
     init { clock.scheduleWithFixedDelay({ runCatching { probe() } }, 0, 100, TimeUnit.MILLISECONDS) }
 
@@ -103,6 +111,15 @@ internal object CarWithInstrumentMap {
             nextCaptureFailLogAt = 0L
             emptyProbes = 0
             loggedOppoDiagnostics = false
+            synchronized(diagLock) {
+                diagKey = null
+                diagWindowStartMs = 0L
+                diagOkFrames = 0
+                diagNullFrames = 0
+                diagStaleFrames = 0
+                diagCaptureTotalMs = 0L
+                diagCaptureMaxMs = 0L
+            }
         }
     }
 
@@ -121,8 +138,13 @@ internal object CarWithInstrumentMap {
     fun snapshot(binding: Binding, w: Int, h: Int, fillBackground: Boolean): Bitmap? {
         if (!isCurrent(binding)) return null
         val ticket = binding.ticket
+        val startMs = SystemClock.elapsedRealtime()
         val frame = SpikeShell.captureCarWithMap(ticket.service, ticket.source, w, h, fillBackground)
+        val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
         if (frame == null) {
+            if (HyperCarRepo.carWithLinkHudFallbackAllowed) {
+                recordOppoCaptureDiag(ticket.source.id, ticket.source.width, ticket.source.height, w, h, ok = false, stale = false, elapsedMs)
+            }
             val now = SystemClock.elapsedRealtime()
             if (HyperCarRepo.carWithLinkHudFallbackAllowed && now >= nextCaptureFailLogAt) {
                 nextCaptureFailLogAt = now + 15_000L
@@ -130,9 +152,65 @@ internal object CarWithInstrumentMap {
             }
             return null
         }
-        if (isCurrent(binding)) return frame
+        if (isCurrent(binding)) {
+            if (HyperCarRepo.carWithLinkHudFallbackAllowed) {
+                recordOppoCaptureDiag(ticket.source.id, ticket.source.width, ticket.source.height, w, h, ok = true, stale = false, elapsedMs)
+            }
+            return frame
+        }
+        if (HyperCarRepo.carWithLinkHudFallbackAllowed) {
+            recordOppoCaptureDiag(ticket.source.id, ticket.source.width, ticket.source.height, w, h, ok = false, stale = true, elapsedMs)
+        }
         frame.recycle()
         return null
+    }
+
+    private fun recordOppoCaptureDiag(
+        displayId: Int,
+        srcW: Int,
+        srcH: Int,
+        targetW: Int,
+        targetH: Int,
+        ok: Boolean,
+        stale: Boolean,
+        captureMs: Long,
+    ) {
+        val now = SystemClock.elapsedRealtime()
+        val key = "$displayId:${srcW}x${srcH}->${targetW}x${targetH}"
+        val summary = synchronized(diagLock) {
+            if (diagKey != key || diagWindowStartMs == 0L) {
+                diagKey = key
+                diagWindowStartMs = now
+                diagOkFrames = 0
+                diagNullFrames = 0
+                diagStaleFrames = 0
+                diagCaptureTotalMs = 0L
+                diagCaptureMaxMs = 0L
+            }
+            when {
+                ok -> diagOkFrames++
+                stale -> diagStaleFrames++
+                else -> diagNullFrames++
+            }
+            diagCaptureTotalMs += captureMs
+            if (captureMs > diagCaptureMaxMs) diagCaptureMaxMs = captureMs
+            val windowMs = now - diagWindowStartMs
+            if (windowMs < 15_000L) return@synchronized null
+            val total = (diagOkFrames + diagNullFrames + diagStaleFrames).coerceAtLeast(1)
+            val fps = diagOkFrames * 1000.0 / windowMs.coerceAtLeast(1L)
+            val avgMs = diagCaptureTotalMs / total
+            val line = "CARWITH-MAP-DIAG: display=$displayId src=${srcW}x${srcH} " +
+                "dst=${targetW}x${targetH} ok=$diagOkFrames null=$diagNullFrames stale=$diagStaleFrames " +
+                "fps=${"%.1f".format(java.util.Locale.US, fps)} avgMs=$avgMs maxMs=$diagCaptureMaxMs"
+            diagWindowStartMs = now
+            diagOkFrames = 0
+            diagNullFrames = 0
+            diagStaleFrames = 0
+            diagCaptureTotalMs = 0L
+            diagCaptureMaxMs = 0L
+            line
+        }
+        if (summary != null) HyperCarRepo.log(summary)
     }
 
     private fun probe() {

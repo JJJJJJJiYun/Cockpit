@@ -79,8 +79,20 @@ internal object ShellInstrumentMap {
 
     private fun mapWindow(id: Int, allowUnfocusedMap: Boolean, allowPhoneMapActivity: Boolean): io.github.hypercar.carui.InstrumentMapWindow? {
         val displays = windowDump("displays") ?: return null
-        return instrumentMapWindow(displays.asSequence(), id, allowPhoneMapActivity = allowPhoneMapActivity) {
-            if (allowUnfocusedMap) windowDump("windows")?.let {
+        var cachedWindows: List<String>? = null
+        fun windows(): List<String>? = cachedWindows ?: windowDump("windows")?.also { cachedWindows = it }
+        return instrumentMapWindow(
+            displays.asSequence(),
+            id,
+            allowPhoneMapActivity = allowPhoneMapActivity,
+            verifyFocusedWindow = { candidate ->
+                val lines = windows() ?: return@instrumentMapWindow null
+                candidate.takeUnless {
+                    io.github.hypercar.carui.hasOtherVisibleAmapWindow(lines, id, allowPhoneMapActivity = allowPhoneMapActivity)
+                }
+            },
+        ) {
+            if (allowUnfocusedMap) windows()?.let {
                 visibleInstrumentMapWindow(it, id, allowPhoneMapActivity = allowPhoneMapActivity)
             } else null
         }

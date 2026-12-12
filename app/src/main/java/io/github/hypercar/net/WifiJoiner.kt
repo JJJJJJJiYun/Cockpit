@@ -143,7 +143,12 @@ class WifiJoiner(
                 lastFailureReason = "当前请求的热点凭据或接入点已变化，需由会话替换旧请求"
                 return JoinResult.Failed
             }
-            if (ready(existing)) return JoinResult.Joined(existing)
+            if (ready(existing)) {
+                (observed)?.let { info ->
+                    diagnostic("BMW-WIFI-BAND: connected(reuse) freq=${info.frequency}MHz rssi=${info.rssi}dBm linkMbps=${info.linkSpeed}")
+                }
+                return JoinResult.Joined(existing)
+            }
             lastFailureReason = "已连接同一车机热点，等待网络属性或地址就绪；不重复入网"
             return JoinResult.Failed
         }
@@ -163,13 +168,18 @@ class WifiJoiner(
         // Scan hints help ROMs that abandon SSID-only scans. They are optional evidence,
         // not proof that every SSID-only failure has the same cause.
         val declaredFrequency = CarWifiJoinPolicy.frequency(channel)
+        val prefer5Ghz = declaredFrequency == null || declaredFrequency >= 5000
         val directed = if (preferSuccessfulAp) WifiApRetry.matchingSuccessfulAp(successfulAp, declaredFrequency) else null
         val hint = if (announcedAp == null && directed == null && ShizukuTools.isReady) withContext(Dispatchers.IO) {
             WifiApHint.resolve(ssid, deviceIdentifierHint,
                 scan = { ShizukuTools.exec("cmd wifi list-scan-results", 3_000).out },
                 startScan = { ShizukuTools.exec("cmd wifi start-scan", 3_000); Unit },
                 now = SystemClock::elapsedRealtime,
-                rememberedBssid = { rememberedBssid })
+                rememberedBssid = { rememberedBssid },
+                prefer5Ghz = prefer5Ghz,
+                onScanObserved = { summary ->
+                    diagnostic("BMW-WIFI-BAND: scan declared_ch=${channel ?: 0} declared_freq=${declaredFrequency ?: 0} prefer5g=$prefer5Ghz $summary")
+                })
         } else null
         currentCoroutineContext().ensureActive()
         if (!credentialsCurrent()) {
@@ -178,6 +188,9 @@ class WifiJoiner(
         }
         alreadyAssociated()?.let {
             diagnose("复核扫描期间已连接的车机热点，跳过 requestNetwork")
+            (connectivityManager.getNetworkCapabilities(it)?.transportInfo as? WifiInfo)?.let { info ->
+                diagnostic("BMW-WIFI-BAND: connected(associated) freq=${info.frequency}MHz rssi=${info.rssi}dBm linkMbps=${info.linkSpeed}")
+            }
             return JoinResult.Joined(it)
         }
         if (ShizukuTools.isReady && maySubmitRequest() && credentialsCurrent()) withContext(Dispatchers.IO) {
@@ -306,6 +319,9 @@ class WifiJoiner(
                 channelCurrent, associationInProgress, fallbackDecision, fullScanFailure, keepRetryTrace)
                 ?: return@withContext JoinResult.Failed
             val caps = connectivityManager.getNetworkCapabilities(network)
+            (caps?.transportInfo as? WifiInfo)?.let { info ->
+                diagnostic("BMW-WIFI-BAND: connected freq=${info.frequency}MHz rssi=${info.rssi}dBm linkMbps=${info.linkSpeed} target_freq=${frequency ?: 0}")
+            }
             if (!CarWifiPolicy.canReuse(caps, ownsLiveRequest(network))) {
                 cancelPendingRegistration()
                 lastFailureReason = "系统网络属性尚未就绪，保留已建立的车机热点连接"

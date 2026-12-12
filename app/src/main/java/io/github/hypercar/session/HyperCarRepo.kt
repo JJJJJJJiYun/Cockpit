@@ -3974,7 +3974,10 @@ object HyperCarRepo {
                     ?: joinAndBind(context, endpoint, selectedInvite, endpoints)
                 val network = wifiJoin.network
                 if (!endpoint.sourceIsCurrent) continue@activation
-                if (network != null) connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.WIFI_BOUND)
+                if (network != null) {
+                    connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.WIFI_BOUND)
+                    maybePrelaunchBmwOppoCarPlus(context, diagnosticId)
+                }
                 if (network == null) {
                     if (endpoints.shouldRetryJoin(endpoint, checkJoinChannel = preferSuccessfulBmwAp())) {
                         log("CAR-WIFI-RESUME: 入网期间收到现场热点凭据，优先处理凭据")
@@ -4423,6 +4426,7 @@ object HyperCarRepo {
                     if (network != null && replacement.sourceIsCurrent) {
                         lastSeen.set(replacement)
                         connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.WIFI_BOUND)
+                        maybePrelaunchBmwOppoCarPlus(context, diagnosticId)
                         if (!proofRequired || ctrlRevision != null && !wifiLosses.observedNetworkLoss(network))
                             advertiser.ensureForNetwork(ssid, network = network, verifiedRevision = ctrlRevision,
                                 verifiedReceiver = replacement.bluetoothHotspot?.peer,
@@ -4979,6 +4983,7 @@ object HyperCarRepo {
                 }
                 watchSessionNetwork(context, network, exactCredentials)
                 connectionDiagnostics.mark(attempt, ConnectionDiagnostics.Stage.WIFI_BOUND)
+                maybePrelaunchBmwOppoCarPlus(context, attempt)
                 log("CAR-WIFI-RESUME: attempt=$attempt 精确 AP 已接入新网络 #$network，等待新的车机邀请")
                 true
             }
@@ -7538,7 +7543,10 @@ object HyperCarRepo {
             while (usable == null) {
                 if (coordinator.isListening) connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.BLUETOOTH_LISTENING)
                 if (coordinator.isSessionActive) connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.IAP2_STARTED)
-                if (boundNetwork != null) connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.WIFI_BOUND)
+                if (boundNetwork != null) {
+                    connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.WIFI_BOUND)
+                    maybePrelaunchBmwOppoCarPlus(context, diagnosticId)
+                }
                 val next = endpoints.receive(ENDPOINT_TICK_MILLIS, networkWake.takeIf { fastWatch != null })
                 scheduleCachedWifi(next)
                 if (next != null) {
@@ -7829,6 +7837,7 @@ object HyperCarRepo {
                         throw IllegalStateException(wifiJoin.failureMessage("车机热点入网失败", "没有匹配本车的有效网络"))
                     }
                     connectionDiagnostics.mark(connectionAttemptId, ConnectionDiagnostics.Stage.WIFI_BOUND)
+                    maybePrelaunchBmwOppoCarPlus(context, connectionAttemptId)
                     if (lincoln && freshCredentials) lastRequestedCredentials.set(merged.hotspotIdentity())
                     val ctrlReceiver = if (lincoln) merged.bluetoothHotspot?.peer
                         else if (bmwRecovery) merged.bluetoothHotspot?.peer ?: advertiser.verifiedReceiverOn(network)
@@ -8557,11 +8566,19 @@ object HyperCarRepo {
         val validator = (systemSelection?.second ?: outbackValidator)?.takeIf { it.isCurrent() }
         val key = candidateKey?.takeIf { !guarded || validator != null }
         val cached = candidate.takeIf { key != null && !outbackManualSize }
-        val (width, height) = if (guarded) manualSize else CarLifeSourcePolicy.prewarmSize(false, cached, manualSize)
+        val bmwOppoDedicated = profile == "bmw_id85" && !systemCarLife && provider == CarWithSourceProvider.Oppo
+        val bmwOppoPreset = bmwOppoDedicated && !guarded && cached == null &&
+            manualSize == (SettingsStore.DEFAULT_VIDEO_WIDTH to SettingsStore.DEFAULT_VIDEO_HEIGHT)
+        val (width, height) = when {
+            guarded -> manualSize
+            cached != null -> CarLifeSourcePolicy.prewarmSize(false, cached, manualSize)
+            bmwOppoPreset -> 2736 to 800
+            else -> CarLifeSourcePolicy.prewarmSize(false, cached, manualSize)
+        }
         val guardedCache = cached.takeIf { guarded }
-        val cachedMaxFps = cached?.maxFps?.takeUnless { guarded }
+        val cachedMaxFps = cached?.maxFps?.takeUnless { guarded } ?: 60.takeIf { bmwOppoPreset }
         config.put("width", width).put("height", height)
-            .put("carwith_cached_canvas", cached != null && !guarded)
+            .put("carwith_cached_canvas", (cached != null || bmwOppoPreset) && !guarded)
             .put("carwith_cached_max_fps", cachedMaxFps)
             .put("carwith_recover_missing_first_frame", CarLifeSourcePolicy.recoverMissingFirstFrame(sessionCarSource, headUnitProfile, provider))
             .put("denso_outback_hint", outbackKey != null && validator != null)
@@ -8574,6 +8591,7 @@ object HyperCarRepo {
         val canvasSource = when {
             guardedCache != null -> "receiver_cache_candidate(${guardedCache.width}x${guardedCache.height}),manual_fallback"
             cached != null -> "receiver_cache"
+            bmwOppoDedicated && width == 2736 && height == 800 -> "bmw_m2_preset"
             systemCarLife || outbackKey != null -> "manual"
             else -> "default"
         }
@@ -8586,7 +8604,17 @@ object HyperCarRepo {
         return true
     }
 
-    private fun startCarWithSource(context: Context, diagnosticId: Long) {
+    private fun maybePrelaunchBmwOppoCarPlus(context: Context, diagnosticId: Long) {
+        if (headUnitProfile.id != "bmw_id85" || !sessionCarLifeMode || sessionSystemCarLife) return
+        if (carWithEntries.provider(diagnosticId) != CarWithSourceProvider.Oppo) return
+        startCarWithSource(context, diagnosticId, reason = "BMW M2 Wi-Fi 就绪，并行提前拉起 OPPO Car+")
+    }
+
+    private fun startCarWithSource(
+        context: Context,
+        diagnosticId: Long,
+        reason: String = "本轮车机 /info 显示协商已完成，启动源端",
+    ) {
         fun current() = sessionLive.get() && connectionAttemptId == diagnosticId && carWithEntries.current(diagnosticId)
         if (!current() || !carWithEntries.claimInitialLaunch(diagnosticId)) return
         val systemCarLife = sessionSystemCarLife
@@ -8600,7 +8628,7 @@ object HyperCarRepo {
                     CarUiCaster.releaseForCarWith()
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     if (!current()) return@launch
-                    log("CARWITH: 本轮车机 /info 显示协商已完成，启动源端 attempt=$diagnosticId")
+                    log("CARWITH: $reason attempt=$diagnosticId")
                     launchTime = System.currentTimeMillis()
                     if (systemCarLife) waitForSystemCarLife(context, diagnosticId)
                     else launchCarWith(context, diagnosticId, canStart = {

@@ -224,14 +224,39 @@ class OppoColorOsControllerTest {
         assertEquals(1, q.puts.size)
     }
 
-    @Test fun restoreSkipsManualChangesAndDropsOnlyConfirmedEntries() = runBlocking {
+    @Test fun restoreSkipsManualChangesAndReleasesUserOwnedEntry() = runBlocking {
         val q = Quick()
         File(q.dir, "global.quick_connect_switch").writeText("1")
         assertEquals(2, q.pause())
         q.key.writeText("manual")
         assertEquals(1, q.restore())
         assertEquals("manual", q.key.readText())
-        assertEquals("secure|oplus_quick_connect_switch|1", q.backup)
+        assertEquals("", q.backup)
+    }
+
+    @Test fun quickConnectAlreadyTurnedOffByUserBeforePutIsNotRestoredOnDisconnect() = runTest {
+        var backup = ""
+        var current = "0"
+        val commands = mutableListOf<String>()
+        val guard = OppoQuickConnectGuard(
+            exec = { cmd, _ ->
+                commands.add(cmd)
+                when {
+                    cmd.contains("settings list") -> ExecResult(0, "secure/oplus_quick_connect_switch=1\n", "")
+                    cmd.contains("settings put") && current == "0" -> ExecResult(0, "already:0\n", "")
+                    else -> ExecResult(0, "changed:0\n", "")
+                }
+            },
+            shizukuReady = { true },
+            readBackup = { backup },
+            writeBackup = { backup = it; true },
+            debugLogEnabled = { false },
+            worker = backgroundScope,
+        )
+        assertEquals(0, guard.suspendIfEnabled(1, true) {})
+        assertEquals("", backup)
+        assertEquals(0, guard.restoreIfNeeded(1, "disconnect", {}))
+        assertEquals(2, commands.size)
     }
 
     @Test fun lateOldDisconnectCannotRestoreNewQuickConnectOwner() = runBlocking {
@@ -626,6 +651,63 @@ class OppoColorOsControllerTest {
         testScheduler.runCurrent()
         assertEquals(listOf(false, true), s.calls)
         assertFalse(s.pending)
+    }
+
+    @Test fun nightModeSecondSwitchDropStillRestoresOriginalMode() = runTest {
+        var mode = "auto"
+        var backup = ""
+        var failReadback = false
+        val bridge = CarPlusNightModeBridge(
+            exec = { cmd, _ ->
+                when {
+                    cmd.contains("uimode night yes") -> { mode = "yes"; ExecResult(0, "", "") }
+                    cmd.contains("uimode night no") -> { failReadback = true; ExecResult(1, "", "binder lost") }
+                    cmd.contains("uimode night auto") -> { mode = "auto"; ExecResult(0, "", "") }
+                    cmd.contains("uimode night") -> {
+                        if (failReadback) ExecResult(1, "", "binder lost")
+                        else ExecResult(0, "Night mode: $mode\n", "")
+                    }
+                    else -> ExecResult(0, "", "")
+                }
+            },
+            shizukuReady = { true },
+            readBackup = { backup },
+            writeBackup = { backup = it; true },
+            scope = backgroundScope,
+            log = {},
+        )
+        bridge.apply(1, night = true) { true }
+        testScheduler.runCurrent()
+        assertEquals("yes", mode)
+        assertEquals("auto|yes", backup)
+
+        // Second switch fails mid-write with unreadable state; backup retains both confirmed and pending.
+        bridge.apply(1, night = false) { true }
+        testScheduler.runCurrent()
+        assertEquals("yes", mode)
+        assertEquals("auto|yes|no", backup)
+
+        // Shell recovers: restore must recognize `yes` as app-owned and restore back to `auto`.
+        failReadback = false
+        bridge.restoreIfNeeded(1, "disconnect")
+        testScheduler.runCurrent()
+        assertEquals("auto", mode)
+        assertEquals("", backup)
+    }
+
+    @Test fun screenOffDeferredWhenShellOfflineRetriesOnceShellRebinds() = runTest {
+        val s = Screen(backgroundScope)
+        s.ready = false
+        s.off()
+        testScheduler.advanceTimeBy(101)
+        assertTrue(s.calls.isEmpty())
+        assertEquals(1, s.requestedShell)
+
+        s.ready = true
+        s.guard.retryPending("rebound")
+        testScheduler.advanceTimeBy(101)
+        assertEquals(listOf(false), s.calls)
+        assertTrue(s.pending)
     }
 
     @Test fun voiceFallbackPreservesSuccessStderrAndNonOppoUsesOnlyKeyEvent() = runBlocking {

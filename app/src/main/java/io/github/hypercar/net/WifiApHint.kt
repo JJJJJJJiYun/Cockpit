@@ -5,30 +5,64 @@ import kotlinx.coroutines.CancellationException
 /** A recent scan can identify an AP; an iAP2 device identifier alone cannot. */
 internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSeconds: Double,
     val fromMemory: Boolean = false) {
+    internal data class ScanRow(val bssid: String, val frequency: Int, val rssi: Int, val ageSeconds: Double)
+
     companion object {
         private val row = Regex("^\\s*([0-9a-fA-F:]{17})\\s+(\\d+)\\s+(-?\\d+)\\s+([0-9.]+)\\s+(.*?)\\s{2,}\\[.*$")
         internal const val MAX_SCAN_AGE_SECONDS = 30.0
         internal const val SCAN_WAIT_MS = 2_400L
 
-        fun fromScan(text: String, ssid: String, deviceIdentifierCandidate: String?, rememberedBssid: String? = null): WifiApHint? {
-            if (ssid.isBlank()) return null
-            val preferred = CarNetworkReuse.mac(deviceIdentifierCandidate)?.takeIf { usable(it) }
-            val candidates = text.lineSequence().mapNotNull { line ->
+        internal fun parseMatches(text: String, ssid: String): List<ScanRow> {
+            if (ssid.isBlank()) return emptyList()
+            return text.lineSequence().mapNotNull { line ->
                 row.matchEntire(line)?.groupValues?.let { values ->
                     if (values[5] != ssid) return@let null
                     val bssid = CarNetworkReuse.mac(values[1])?.takeIf { usable(it) } ?: return@let null
                     val frequency = values[2].toIntOrNull()?.takeIf { it in 2400..7125 } ?: return@let null
+                    val rssi = values[3].toIntOrNull() ?: return@let null
                     val age = values[4].toDoubleOrNull()?.takeIf {
                         it.isFinite() && it in 0.0..MAX_SCAN_AGE_SECONDS
                     } ?: return@let null
-                    WifiApHint(bssid, frequency, age)
+                    ScanRow(bssid, frequency, rssi, age)
                 }
             }.toList()
+        }
+
+        /** Privacy-safe per-band summary for on-car 2.4GHz/5GHz/6GHz verification (omits BSSIDs). */
+        internal fun summarizeMatches(text: String, ssid: String): String {
+            val matches = parseMatches(text, ssid)
+            if (matches.isEmpty()) return "matches=0"
+            val distinct = matches.groupBy { it.bssid to it.frequency }.values.map { it.minBy { r -> r.ageSeconds } }
+            val count6g = distinct.count { it.frequency > 5925 }
+            val count5g = distinct.count { it.frequency in 5000..5925 }
+            val count24g = distinct.count { it.frequency < 5000 }
+            val detail = distinct.sortedByDescending { it.frequency }
+                .joinToString(",") { "${it.frequency}MHz/${it.rssi}dBm/${"%.1f".format(java.util.Locale.US, it.ageSeconds)}s" }
+            return "matches=${distinct.size} band5g=$count5g band6g=$count6g band24g=$count24g freqs=[$detail]"
+        }
+
+        fun fromScan(
+            text: String,
+            ssid: String,
+            deviceIdentifierCandidate: String?,
+            rememberedBssid: String? = null,
+            prefer5Ghz: Boolean = false,
+        ): WifiApHint? {
+            val candidates = parseMatches(text, ssid).map { WifiApHint(it.bssid, it.frequency, it.ageSeconds) }
+            if (candidates.isEmpty()) return null
+            val preferred = CarNetworkReuse.mac(deviceIdentifierCandidate)?.takeIf { usable(it) }
             // Prefer only a corroborated device/AP match. Without one, multiple BSSIDs sharing
             // an SSID are ambiguous; scan age alone does not identify the intended receiver.
             candidates.filter { it.bssid == preferred }.minByOrNull { it.ageSeconds }?.let { return it }
-            // History only disambiguates APs present in this fresh, exact-SSID scan.
             val remembered = CarWifiApMemory.normalize(rememberedBssid)
+            if (prefer5Ghz) {
+                val fiveGhz = candidates.filter { it.frequency in 5000..5925 }
+                fiveGhz.filter { it.bssid == remembered }.minByOrNull { it.ageSeconds }
+                    ?.let { return it.copy(fromMemory = true) }
+                fiveGhz.groupBy { it.bssid }.values.singleOrNull()?.minByOrNull { it.ageSeconds }
+                    ?.let { return it }
+            }
+            // History only disambiguates APs present in this fresh, exact-SSID scan.
             candidates.filter { it.bssid == remembered }.minByOrNull { it.ageSeconds }?.let { return it.copy(fromMemory = true) }
             return candidates.groupBy { it.bssid }.values.singleOrNull()?.minByOrNull { it.ageSeconds }
         }
@@ -41,10 +75,14 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
             startScan: suspend () -> Unit,
             now: () -> Long,
             rememberedBssid: () -> String? = { null },
+            prefer5Ghz: Boolean = false,
+            onScanObserved: ((String) -> Unit)? = null,
         ): WifiApHint? {
+            var lastText: String? = null
             suspend fun lookup(): WifiApHint? {
                 val text = scan()
-                return fromScan(text, ssid, deviceIdentifier(), rememberedBssid()) // identity may arrive during the scan
+                lastText = text
+                return fromScan(text, ssid, deviceIdentifier(), rememberedBssid(), prefer5Ghz) // identity may arrive during the scan
             }
             return try {
                 lookup() ?: run {
@@ -53,7 +91,9 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) { null }
+            } catch (_: Exception) { null } finally {
+                lastText?.let { onScanObserved?.invoke(summarizeMatches(it, ssid)) }
+            }
         }
 
         // Locally administered unicast APs are valid. Reject multicast and placeholder addresses.

@@ -32,6 +32,7 @@ internal fun forDisplayLines(lines: Sequence<String>, displayId: Int, visit: (St
 
 internal fun instrumentMapWindow(lines: Sequence<String>, displayId: Int,
     allowPhoneMapActivity: Boolean = false,
+    verifyFocusedWindow: ((InstrumentMapWindow) -> InstrumentMapWindow?)? = null,
     visibleMap: (() -> InstrumentMapWindow?)? = null): InstrumentMapWindow? {
     val focusPattern = if (allowPhoneMapActivity) anyMapFocus else mapFocus
     var map: InstrumentMapWindow? = null
@@ -55,7 +56,38 @@ internal fun instrumentMapWindow(lines: Sequence<String>, displayId: Int,
         }
     }
     if (!complete || !hidden || visible || blockedAmapFocus) return null
-    return map ?: visibleMap?.invoke()
+    val focused = map
+    if (focused != null) return if (verifyFocusedWindow != null) verifyFocusedWindow(focused) else focused
+    return visibleMap?.invoke()
+}
+
+/**
+ * Checks whether any other visible non-map AMap window (popup, overlay, search dialog) exists on [displayId].
+ * Because captureLayers filters by UID, such windows would leak even when the map activity holds focus.
+ */
+internal fun hasOtherVisibleAmapWindow(
+    lines: List<String>,
+    displayId: Int,
+    allowPhoneMapActivity: Boolean = false,
+): Boolean {
+    if (displayId <= 0 || lines.any { "DUMP TIMEOUT" in it }) return true
+    val headerPattern = if (allowPhoneMapActivity) anyMapWindowHeader else mapWindowHeader
+    val headers = lines.indices.filter { windowHeader.containsMatchIn(lines[it]) }
+    for (index in headers.indices) {
+        val start = headers[index]
+        val headerLine = lines[start]
+        if (headerPattern.find(headerLine) != null) continue
+        val fields = lines.subList(start + 1, headers.getOrElse(index + 1) { lines.size })
+        val isAmap = amapWindowHeader.containsMatchIn(headerLine) ||
+            fields.any { "package=com.autonavi.minimap" in it }
+        if (!isAmap) continue
+        val onDisplay = fields.any { windowDisplay.find(it)?.groupValues?.get(1)?.toIntOrNull() == displayId }
+        if (!onDisplay) continue
+        val visible = fields.any { it.trim() == "isVisible=true" } && fields.any { it.trim() == "isOnScreen=true" }
+        val hasSurface = fields.any { "mHasSurface=true" in it }
+        if (visible && hasSurface) return true
+    }
+    return false
 }
 
 /** A CarWith / Car+ map can keep drawing on its virtual display while the launcher owns input focus. */

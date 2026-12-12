@@ -208,8 +208,10 @@ pub async fn negotiate(
         allow_migration = false;
         if shutdown.requested() { return result; }
         emit_auth_log("PAIR: legacy receiver key unavailable; previous session closed before retrying pair-setup");
-        halves = factory.open_tcp(&p.car_ip, p.airplay_port, 5_000)
-            .ok_or("pair-setup retry: new control connection unavailable")?.into_split();
+        let stream = factory.open_tcp(&p.car_ip, p.airplay_port, 5_000)
+            .ok_or("pair-setup retry: new control connection unavailable")?;
+        crate::traffic_qos::configure_control_cs6(&stream, "control_migration");
+        halves = stream.into_split();
     }
 }
 
@@ -371,6 +373,7 @@ async fn negotiate_connection(
                 // 失败会污染这条连接的状态机：换一条新的再做 pair-setup
                 match factory.open_tcp(&p.car_ip, p.airplay_port, 5_000) {
                     Some(stream) => {
+                        crate::traffic_qos::configure_control_cs6(&stream, "control_pair_setup");
                         let (r, w) = stream.into_split();
                         let (fresh, rx) = spawn_control(r, w);
                         channel = fresh;
@@ -417,6 +420,7 @@ async fn negotiate_connection(
         if pairing_forbidden {
             match factory.open_tcp(&p.car_ip, p.airplay_port, 5_000) {
                 Some(stream) => {
+                    crate::traffic_qos::configure_control_cs6(&stream, "control_pair_retry");
                     let (r, w) = stream.into_split();
                     let (fresh, rx) = spawn_control(r, w);
                     channel = fresh;
@@ -667,6 +671,7 @@ async fn negotiate_connection(
     let event_stream = factory
         .open_tcp(&p.car_ip, event_port, 5_000)
         .ok_or_else(|| format!("事件通道连接失败 {}:{event_port}", p.car_ip))?;
+    crate::traffic_qos::configure_control_cs6(&event_stream, "event");
     let (ev_r, ev_w) = event_stream.into_split();
     let initial_modes = if let Some(initial) = id9_modes {
         initial

@@ -103,10 +103,16 @@ internal class OppoQuickConnectGuard(
                     log("CARPLUS-QC: 备份提交失败，跳过暂停")
                     return@withLock 0
                 }
-                // Retain the whole backup even if the write or its readback was interrupted.
-                val paused = change(targets, restore = false)
-                log("CARPLUS-QC: 已确认暂停 ${paused.size}/${targets.size} 项")
-                paused.size
+                // Retain uncertain keys, but drop keys that were already off or changed by the user before put.
+                val outcome = change(targets, restore = false)
+                val ownedBackup = targets - outcome.alreadyTarget - outcome.userThirdValue
+                if (ownedBackup.size != targets.size) {
+                    writeBackup(serializeBackup(ownedBackup))
+                }
+                log("CARPLUS-QC: 已确认暂停 ${outcome.changed.size}/${targets.size} 项" +
+                    (if (outcome.alreadyTarget.isNotEmpty()) "（已关闭=${outcome.alreadyTarget.size}）" else "") +
+                    (if (outcome.userThirdValue.isNotEmpty()) "（用户改写=${outcome.userThirdValue.size}）" else ""))
+                outcome.changed.size
             }
         }
         return try {
@@ -126,7 +132,7 @@ internal class OppoQuickConnectGuard(
         owner = attempt
         val entries = parseBackup(readBackup())
         if (entries.isEmpty() || !shizukuReady()) return@withLock 0
-        val restored = try {
+        val outcome = try {
             change(entries, restore = true)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -134,8 +140,11 @@ internal class OppoQuickConnectGuard(
             log("CARPLUS-QC: 恢复异常 ${error.javaClass.simpleName}，保留备份")
             return@withLock 0
         }
-        if (restored.isNotEmpty()) writeBackup(serializeBackup(entries - restored))
-        log("CARPLUS-QC: 已确认恢复 ${restored.size}/${entries.size} 项（$reason）")
+        val restored = outcome.changed + outcome.alreadyTarget
+        val cleared = restored + outcome.userThirdValue
+        if (cleared.isNotEmpty()) writeBackup(serializeBackup(entries - cleared))
+        log("CARPLUS-QC: 已确认恢复 ${restored.size}/${entries.size} 项（$reason）" +
+            if (outcome.userThirdValue.isNotEmpty()) "，释放用户改写=${outcome.userThirdValue.size}" else "")
         restored.size
     }
 
@@ -144,10 +153,18 @@ internal class OppoQuickConnectGuard(
         return exec("timeout 2 sh -c ${shellQuote(script)}", 2_000)
     }
 
+    private data class ChangeOutcome(
+        val changed: Set<SettingEntry>,
+        val alreadyTarget: Set<SettingEntry>,
+        val userThirdValue: Set<SettingEntry>,
+    )
+
     // Only literals from KNOWN_CANDIDATES and validated boolean values enter this script.
-    // Emit a receipt only for a successful get of the exact target, including an already
-    // restored key. Any third value belongs to the user. Leave it untouched.
-    private suspend fun change(entries: List<SettingEntry>, restore: Boolean): Set<SettingEntry> {
+    // Separate receipts:
+    // - changed:$i : matched expected `from`, wrote `to`, and read back `to`
+    // - already:$i : already equalled `to` before our write (user/system already toggled it)
+    // - third:$i   : read a third value belonging to the user; leave untouched and release ownership
+    private suspend fun change(entries: List<SettingEntry>, restore: Boolean): ChangeOutcome {
         val script = entries.mapIndexed { index, entry ->
             require(isSafeKey(entry.namespace, entry.key))
             val off = requireNotNull(offValueFor(entry.originalValue))
@@ -158,16 +175,21 @@ internal class OppoQuickConnectGuard(
                 if value=$(settings get $address); then
                     if [ "${'$'}value" = "$from" ]; then
                         settings put $address $to >/dev/null
-                        if value=$(settings get $address) && [ "${'$'}value" = "$to" ]; then echo ok:$index; fi
-                    elif [ "${'$'}value" = "$to" ]; then echo ok:$index
+                        if value=$(settings get $address) && [ "${'$'}value" = "$to" ]; then echo changed:$index; fi
+                    elif [ "${'$'}value" = "$to" ]; then echo already:$index
+                    else echo third:$index
                     fi
                 fi
             """.trimIndent()
         }.joinToString("\n")
         val result = batch(script)
-        if (!result.ok) return emptySet()
+        if (!result.ok) return ChangeOutcome(emptySet(), emptySet(), emptySet())
         val receipts = result.out.lineSequence().toSet()
-        return entries.filterIndexed { index, _ -> "ok:$index" in receipts }.toSet()
+        return ChangeOutcome(
+            changed = entries.filterIndexed { index, _ -> "changed:$index" in receipts || "ok:$index" in receipts }.toSet(),
+            alreadyTarget = entries.filterIndexed { index, _ -> "already:$index" in receipts }.toSet(),
+            userThirdValue = entries.filterIndexed { index, _ -> "third:$index" in receipts }.toSet(),
+        )
     }
 
     companion object {
@@ -305,14 +327,29 @@ internal class CarPlusNightModeBridge(
         return true
     }
 
+    private fun parseBackup(raw: String): Triple<String, String?, String?> {
+        if (raw.isBlank()) return Triple("", null, null)
+        val parts = raw.split('|')
+        return Triple(
+            parts.getOrNull(0).orEmpty(),
+            parts.getOrNull(1)?.takeIf { it.isNotEmpty() },
+            parts.getOrNull(2)?.takeIf { it.isNotEmpty() },
+        )
+    }
+
     fun apply(attempt: Long, night: Boolean, enabled: () -> Boolean) {
         events.trySend {
             if (!enabled() || !accept(attempt) || overridden || !shizukuReady()) return@trySend
             val current = currentMode() ?: return@trySend
             val backup = readBackup()
-            val original = backup.substringBefore('|').ifEmpty { current }
-            val expected = backup.substringAfter('|', lastObserved ?: current)
-            if (current !in RESTORABLE_MODES || current != expected) {
+            val (savedOriginal, confirmed, pending) = parseBackup(backup)
+            val original = savedOriginal.ifEmpty { current }
+            val allowedCurrent = when {
+                backup.isEmpty() -> setOf(lastObserved ?: current)
+                confirmed != null || pending != null -> setOfNotNull(confirmed, pending)
+                else -> setOf(original)
+            }
+            if (current !in RESTORABLE_MODES || current !in allowedCurrent) {
                 overridden = true
                 if (backup.isNotEmpty()) writeBackup("")
                 log("CARPLUS-NIGHT: 用户已调整系统模式，停止本轮同步")
@@ -321,7 +358,10 @@ internal class CarPlusNightModeBridge(
             lastObserved = current
             val target = if (night) "yes" else "no"
             if (current == target || original !in RESTORABLE_MODES || !enabled()) return@trySend
-            if (!writeBackup("$original|$target")) {
+            // Persist original|confirmed|pending so a mid-write Shizuku drop never misclassifies
+            // the previous confirmed mode as a user override during subsequent restore.
+            val pendingBackup = "$original|$current|$target"
+            if (!writeBackup(pendingBackup)) {
                 writeBackup(backup)
                 log("CARPLUS-NIGHT: 备份提交失败，跳过同步")
                 return@trySend
@@ -333,7 +373,11 @@ internal class CarPlusNightModeBridge(
             val result = exec("timeout 2 cmd uimode night $target", 2_000)
             val verified = currentMode()
             lastObserved = verified ?: target
-            if (verified == current) writeBackup(backup) // request was ignored, keep prior ownership
+            when (verified) {
+                target -> writeBackup("$original|$target")
+                current -> writeBackup(backup) // request was ignored, keep prior ownership
+                // verified == null: leave original|confirmed|pending intact for safe recovery
+            }
             log("CARPLUS-NIGHT: 同步目标=$target exit=${result.code} verified=${verified == target}")
         }
     }
@@ -342,13 +386,15 @@ internal class CarPlusNightModeBridge(
         events.trySend {
             if (!valid() || !accept(attempt)) return@trySend
             val backup = readBackup()
-            val original = backup.substringBefore('|')
+            val (original, confirmed, pending) = parseBackup(backup)
             if (original !in RESTORABLE_MODES || !shizukuReady()) return@trySend
             val current = currentMode() ?: return@trySend
             if (current != original) {
                 if (!valid()) return@trySend
                 // Legacy backups contained only the original. We only ever wrote yes or no.
-                if (current !in setOf("yes", "no") || current != backup.substringAfter('|', current) || overridden) {
+                val ownedModes = setOfNotNull(confirmed, pending)
+                val ownsCurrent = ownedModes.isEmpty() || current in ownedModes
+                if (current !in setOf("yes", "no") || !ownsCurrent || overridden) {
                     writeBackup("")
                     return@trySend
                 }
@@ -395,6 +441,7 @@ internal class CarPlusScreenPowerGuard(
     private val generation = AtomicLong()
     private var scheduled: Job? = null
     private var video: Long? = null
+    private var waitingForShellOff: Pair<Long, () -> Boolean>? = null
     // Worker-only. An uncertain OFF must be treated like an actual OFF until ON succeeds.
     private var dimmedByGuard = false
     private var activeOff = false
@@ -412,15 +459,25 @@ internal class CarPlusScreenPowerGuard(
     }
 
     @Synchronized fun scheduleOff(videoGeneration: Long, stillCurrent: () -> Boolean) {
-        if (video == videoGeneration) return
-        if (video != null) restore("视频代次变化")
+        if (video == videoGeneration && waitingForShellOff?.first != videoGeneration) return
+        if (video != null && video != videoGeneration) restore("视频代次变化")
+        waitingForShellOff = null
         video = videoGeneration
         val ticket = generation.incrementAndGet()
+        scheduled?.cancel()
         scheduled = scope.launch {
             delay(graceDelayMs)
             work.trySend {
                 fun valid() = stillCurrent() && generation.get() == ticket
-                if (!valid() || !shellReady()) return@trySend
+                if (!valid()) return@trySend
+                if (!shellReady()) {
+                    synchronized(this@CarPlusScreenPowerGuard) {
+                        if (generation.get() == ticket) waitingForShellOff = videoGeneration to stillCurrent
+                    }
+                    onShellNeeded()
+                    log("CARPLUS-SCREEN: Shell 暂不可用，等待重绑后重试息屏")
+                    return@trySend
+                }
                 if (dimmedByGuard || readPending()) {
                     turnOn("上轮息屏尚未恢复")
                     if (dimmedByGuard) return@trySend
@@ -443,12 +500,13 @@ internal class CarPlusScreenPowerGuard(
     }
 
     @Synchronized fun videoLost() {
-        if (video != null) restore("主屏资源或视频通道丢失")
+        if (video != null || waitingForShellOff != null) restore("主屏资源或视频通道丢失")
     }
 
     @Synchronized fun restore(reason: String) {
         generation.incrementAndGet()
         video = null
+        waitingForShellOff = null
         scheduled?.cancel()
         scheduled = null
         work.trySend {
@@ -458,7 +516,15 @@ internal class CarPlusScreenPowerGuard(
     }
 
     fun retryPending(reason: String) {
-        work.trySend { if (!activeOff) turnOn(reason) }
+        work.trySend {
+            if (!activeOff) turnOn(reason)
+            val deferred = synchronized(this@CarPlusScreenPowerGuard) {
+                if (shellReady() && !dimmedByGuard && !readPending()) waitingForShellOff else null
+            }
+            if (deferred != null && deferred.second()) {
+                scheduleOff(deferred.first, deferred.second)
+            }
+        }
     }
 
     private fun turnOn(reason: String) {

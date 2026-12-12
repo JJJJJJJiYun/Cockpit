@@ -99,8 +99,8 @@ const SCREEN_FLAG_ENCRYPTED: u8 = 0x04;
 const KEEPALIVE_INTERVAL_MS: u64 = 1_000;
 // Diagnostic threshold only. Scheduling is based exclusively on KEEPALIVE_INTERVAL_MS.
 const KEEPALIVE_GAP_MS: u128 = 1_500;
-/** 主屏 TCP 发送队列积压超过该阈值时丢弃非关键 P 帧并请求 IDR，防止 2.4GHz 拥塞饿死控制心跳。 */
-const CONGESTION_SHED_OUTQ_BYTES: u32 = 768 * 1024;
+/** 主屏 TCP 发送队列积压超过该阈值时丢弃非关键 P 帧并请求 IDR，防止 2.4GHz 拥塞饿死控制心跳与拖影。 */
+const CONGESTION_SHED_OUTQ_BYTES: u32 = 512 * 1024;
 
 pub(crate) fn observe_receiver_keyframe_request(
     pipeline: &parking_lot::Mutex<crate::pipeline::Pipeline>, control: u64, reason: &'static str,
@@ -1463,23 +1463,31 @@ mod tests {
         sender.send_video_annexb(&p_frame, 500_000).await.unwrap();
         assert_eq!(sender.frames_sent(), frames_before_skip);
 
-        // Drain peer and send a fresh IDR; stream must resume cleanly with valid ChaCha decryption.
+        // Drain peer and send a fresh IDR; verify EVERY encrypted frame decrypts with monotonic ChaCha nonce.
+        let expected_video_frames = frames_before_skip + 1;
         let drain = tokio::spawn(async move {
-            let mut total = 0usize;
-            let mut buf = vec![0u8; 65536];
-            loop {
-                match tokio::time::timeout(Duration::from_millis(200), peer.read(&mut buf)).await {
-                    Ok(Ok(0)) | Err(_) => break total,
-                    Ok(Ok(n)) => total += n,
-                    Ok(Err(e)) => panic!("peer read failed: {e}"),
+            let key = [7u8; 32];
+            let mut decrypted_video_frames = 0u64;
+            let mut header = [0u8; 128];
+            while decrypted_video_frames < expected_video_frames {
+                tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut header)).await.unwrap().unwrap();
+                let len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
+                let opcode = header[4];
+                let mut body = vec![0u8; len];
+                tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut body)).await.unwrap().unwrap();
+                if opcode == 0 {
+                    let plain = crate::crypto::chacha_open(&key, &nonce64(decrypted_video_frames), &body, &header)
+                        .expect("video frame after congestion shedding must decrypt with continuous nonce");
+                    assert!(!plain.is_empty());
+                    decrypted_video_frames += 1;
                 }
             }
+            decrypted_video_frames
         });
         sender.send_video_annexb(&idr, 600_000).await.unwrap();
-        assert_eq!(sender.frames_sent(), frames_before_skip + 1);
+        assert_eq!(sender.frames_sent(), expected_video_frames);
         assert!(!sender.waiting_idr);
-        let drained = drain.await.unwrap();
-        assert!(drained > 0);
+        assert_eq!(drain.await.unwrap(), expected_video_frames);
     }
 }
 

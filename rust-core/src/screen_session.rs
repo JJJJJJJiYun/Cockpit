@@ -110,6 +110,7 @@ impl ScreenSession {
             Ok(traffic_class) => crate::emit_log(&format!("VIDEO-QOS: streamConnectionID={conn_id} requested_dscp=32 readback_dscp={} traffic_class=0x{traffic_class:02x}", traffic_class >> 2)),
             Err(error) => crate::emit_log(&format!("VIDEO-QOS: streamConnectionID={conn_id} requested_dscp=32 error={error}")),
         }
+        let _ = crate::traffic_qos::configure_video_low_latency(&socket, conn_id);
         let (_,write)=socket.into_split();
         let (w,h)=*self.params.encoder_size.lock();
         let mut sender=ScreenSender::new(write,cipher,w,h,self.keep_stats);

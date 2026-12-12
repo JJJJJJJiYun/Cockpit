@@ -115,4 +115,30 @@ class WifiApHintTest {
         },{starts++},{testScheduler.currentTime})
         assertNotNull(result);assertEquals(1,starts);assertEquals(200L,testScheduler.currentTime)
     }
+
+    @Test fun prefer5GhzPicksUnique5GhzOver24GhzAndSummarizesWithoutBssids() {
+        val ap24 = "  12:34:56:78:9a:24       2462        -40             0.800    DIRECT-BMW 16194                  [WPA2-PSK][ESS]"
+        val ap5g = "  12:34:56:78:9a:58       5785        -42             1.200    DIRECT-BMW 16194                  [WPA2-PSK][ESS]"
+        val dualBand = "$ap24\n$ap5g"
+
+        // Without prefer5Ghz, dual-band SSID with no remembered BSSID remains ambiguous.
+        assertNull(WifiApHint.fromScan(dualBand, "DIRECT-BMW 16194", null, prefer5Ghz = false))
+
+        // With prefer5Ghz, unique 5GHz BSSID wins even when an older 2.4GHz BSSID was remembered.
+        val picked = WifiApHint.fromScan(dualBand, "DIRECT-BMW 16194", null,
+            rememberedBssid = "12:34:56:78:9a:24", prefer5Ghz = true)!!
+        assertEquals("12:34:56:78:9a:58", picked.bssid)
+        assertEquals(5785, picked.frequency)
+
+        // Two distinct 5GHz BSSIDs remain ambiguous unless remembered/corroborated.
+        val second5g = ap5g.replace("9a:58", "9a:59")
+        assertNull(WifiApHint.fromScan("$ap24\n$ap5g\n$second5g", "DIRECT-BMW 16194", null, prefer5Ghz = true))
+
+        val summary = WifiApHint.summarizeMatches(dualBand, "DIRECT-BMW 16194")
+        assertTrue(summary.contains("band5g=1"))
+        assertTrue(summary.contains("band24g=1"))
+        assertTrue(summary.contains("5785MHz/-42dBm"))
+        assertTrue(summary.contains("2462MHz/-40dBm"))
+        assertFalse(summary.contains("12:34:56"))
+    }
 }

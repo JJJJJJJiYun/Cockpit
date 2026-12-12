@@ -74,6 +74,15 @@ impl MediaQueueTrace {
         self.splice_pending = true;
     }
 
+    /// 立即标记当前已入队的队头批次在下一拍首帧执行淡入；队列为空时退化为标记下一批入队。
+    pub fn note_head_splice(&mut self) {
+        if let Some(batch) = self.batches.front_mut() {
+            batch.splice_before = true;
+        } else {
+            self.splice_pending = true;
+        }
+    }
+
     /// Expire only the PCM that a newly installed realtime stream would inherit.
     /// The mixer can have accepted out-of-order source events before it knew the transport.
     pub fn expire_startup_media(&mut self, media: &mut VecDeque<i16>, now: Instant) -> usize {
@@ -1139,6 +1148,26 @@ mod tests {
         tick.tick().await;
         assert!(tokio::time::timeout(Duration::from_millis(1), tick.tick()).await.is_err(),
             "missed audio must advance the RTP clock, not replay immediately");
+    }
+
+    #[test]
+    fn note_head_splice_fades_already_queued_head_without_affecting_next_batch() {
+        let mut trace = MediaQueueTrace::default();
+        let mut dropped = DroppedFrames::default();
+        let now = Instant::now();
+        trace.observe_push(0, 400, 0, now, None, &mut dropped);
+        trace.observe_push(400, 400, 0, now + Duration::from_millis(10), None, &mut dropped);
+
+        trace.note_head_splice();
+        let mut first_gains = [1.0f32; 400];
+        trace.take_splice_gains(&mut first_gains, 48_000);
+        assert_eq!(first_gains[0], 0.0, "first frame of already-queued head must start fade-in at 0.0");
+        assert!(first_gains[1] > 0.0 && first_gains[1] < 1.0);
+        assert_eq!(first_gains[399], 1.0, "fade-in must finish within 5ms (240 frames @ 48kHz)");
+
+        let mut next_gains = [1.0f32; 400];
+        trace.take_splice_gains(&mut next_gains, 48_000);
+        assert!(next_gains.iter().all(|&g| g == 1.0), "next batch must not receive a stray fade-in");
     }
 
     #[test]

@@ -33,7 +33,9 @@ internal object CarWithNavigation {
             CarWithInstrumentMap.invalidate()
             val ended = HudSourceWrites.publish {
                 val hadRoute = state.reset(sourceToken)
-                NavigationSources.onCarLifeRouteEnded(SystemClock.elapsedRealtime())
+                // Only suppress active Link HUD when CarLife actually owned a route; initial
+                // engine attach sends SourceReset with hadRoute=false and must not kill Link HUD.
+                if (hadRoute) NavigationSources.onCarLifeRouteEnded(SystemClock.elapsedRealtime())
                 hadRoute
             }
             if (ended) HyperCarRepo.log("HUD: CarWith route=source_reset")

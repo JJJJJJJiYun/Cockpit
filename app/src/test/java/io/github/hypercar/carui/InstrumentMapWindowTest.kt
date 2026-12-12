@@ -138,4 +138,37 @@ class InstrumentMapWindowTest {
         val visibleMapWithHiddenOverlay = visibleMapPlusPopup.replaceFirst("isVisible=true", "isVisible=false")
         assertEquals(InstrumentMapWindow("b123", 0), visibleInstrumentMapWindow(visibleMapWithHiddenOverlay.lines(), 12, allowPhoneMapActivity = true))
     }
+
+    @Test fun focusedMapStillRejectsVisibleNonFocusableAmapPopupOnSameDisplay() {
+        val focusedPhoneMap = "$card\nmCurrentFocus=Window{b123 u0 com.autonavi.minimap/com.autonavi.map.activity.NewMapActivity}\nmImeWindow=null"
+        val windowsWithPopup = """
+            Window #0 Window{a999 u0 com.autonavi.minimap/PopupWindow}:
+              mDisplayId=12 mSession=Session{1 123:u0a314}
+              mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false
+              isOnScreen=true
+              isVisible=true
+            Window #1 Window{b123 u0 com.autonavi.minimap/com.autonavi.map.activity.NewMapActivity}:
+              mDisplayId=12 mSession=Session{1 123:u0a314}
+              mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false
+              isOnScreen=true
+              isVisible=true
+        """.trimIndent().lines()
+
+        assertTrue(hasOtherVisibleAmapWindow(windowsWithPopup, 12, allowPhoneMapActivity = true))
+        assertNull(instrumentMapWindow(focusedPhoneMap.lineSequence(), 12, allowPhoneMapActivity = true,
+            verifyFocusedWindow = { candidate ->
+                candidate.takeUnless { hasOtherVisibleAmapWindow(windowsWithPopup, 12, allowPhoneMapActivity = true) }
+            }))
+
+        val cleanWindows = windowsWithPopup.map { if (it.contains("isVisible=true")) it else it }
+            .joinToString("\n").replaceFirst("isVisible=true", "isVisible=false").lines()
+        assertFalse(hasOtherVisibleAmapWindow(cleanWindows, 12, allowPhoneMapActivity = true))
+        assertEquals(
+            InstrumentMapWindow("b123", 0),
+            instrumentMapWindow(focusedPhoneMap.lineSequence(), 12, allowPhoneMapActivity = true,
+                verifyFocusedWindow = { candidate ->
+                    candidate.takeUnless { hasOtherVisibleAmapWindow(cleanWindows, 12, allowPhoneMapActivity = true) }
+                }),
+        )
+    }
 }

@@ -33,7 +33,14 @@ mod platform {
     fn status(code: i32, operation: &str) -> io::Result<()> {
         if code == 0 { Ok(()) } else { Err(io::Error::other(format!("AAC {operation}: status={code}"))) }
     }
-    pub struct AacEncoder { codec: *mut c_void, submitted: u64, pending: Vec<i16>, sample_rate: u32 }
+    pub struct AacEncoder {
+        codec: *mut c_void,
+        submitted: u64,
+        pending: Vec<i16>,
+        sample_rate: u32,
+        max_au_bytes: usize,
+        logged_mtu_warn: bool,
+    }
     // Exclusive &mut access; NDK synchronous codec calls can move between Tokio worker threads.
     unsafe impl Send for AacEncoder {}
     impl AacEncoder {
@@ -53,23 +60,43 @@ mod platform {
                     std::mem::transmute::<*mut c_void,unsafe extern "C" fn()>(start)();
                 });
             }
-            unsafe {
+            unsafe fn configure_and_start(sample_rate: u32, bitrate: i32) -> io::Result<*mut c_void> {
                 let codec = AMediaCodec_createEncoderByType(b"audio/mp4a-latm\0".as_ptr().cast());
                 if codec.is_null() { return Err(io::Error::other("AAC encoder unavailable")); }
-                let encoder = Self { codec, submitted: 0, pending: Vec::new(), sample_rate };
                 let format = AMediaFormat_new();
-                if format.is_null() { return Err(io::Error::other("AAC format allocation failed")); }
+                if format.is_null() {
+                    AMediaCodec_delete(codec);
+                    return Err(io::Error::other("AAC format allocation failed"));
+                }
                 AMediaFormat_setString(format, b"mime\0".as_ptr().cast(), b"audio/mp4a-latm\0".as_ptr().cast());
-                for (key, value) in [("sample-rate",sample_rate as i32), ("channel-count",2), ("aac-profile",2),
-                    ("bitrate",256000), ("max-input-size",4096)] {
+                for (key, value) in [("sample-rate", sample_rate as i32), ("channel-count", 2), ("aac-profile", 2),
+                    ("bitrate", bitrate), ("max-input-size", 4096)] {
                     let key = std::ffi::CString::new(key).unwrap();
                     AMediaFormat_setInt32(format, key.as_ptr(), value);
                 }
                 let configured = AMediaCodec_configure(codec, format, std::ptr::null_mut(), std::ptr::null_mut(), 1);
                 AMediaFormat_delete(format);
-                status(configured, "configure")?;
-                status(AMediaCodec_start(codec), "start")?;
-                Ok(encoder)
+                if configured != 0 {
+                    AMediaCodec_delete(codec);
+                    return status(configured, "configure").map(|()| std::ptr::null_mut());
+                }
+                let started = AMediaCodec_start(codec);
+                if started != 0 {
+                    AMediaCodec_delete(codec);
+                    return status(started, "start").map(|()| std::ptr::null_mut());
+                }
+                Ok(codec)
+            }
+            unsafe {
+                let (codec, bitrate) = match configure_and_start(sample_rate, 320_000) {
+                    Ok(codec) => (codec, 320_000),
+                    Err(err) => {
+                        crate::emit_log(&format!("AAC-ENC: 320kbps unavailable ({err}); fallback to 256kbps"));
+                        (configure_and_start(sample_rate, 256_000)?, 256_000)
+                    }
+                };
+                crate::emit_log(&format!("AAC-ENC: configured rate={sample_rate} requested_bitrate={bitrate}bps"));
+                Ok(Self { codec, submitted: 0, pending: Vec::new(), sample_rate, max_au_bytes: 0, logged_mtu_warn: false })
             }
         }
         pub fn encode(&mut self, pcm: &[i16]) -> io::Result<Vec<Vec<u8>>> {
@@ -108,13 +135,18 @@ mod platform {
                     if index == -2 {
                         let format=AMediaCodec_getOutputFormat(self.codec);
                         if format.is_null() { return Err(io::Error::other("AAC output format unavailable")); }
-                        let mut rate=0; let mut channels=0;
+                        let mut rate=0; let mut channels=0; let mut actual_bitrate=0;
                         let valid=AMediaFormat_getInt32(format,b"sample-rate\0".as_ptr().cast(),&mut rate) &&
                             AMediaFormat_getInt32(format,b"channel-count\0".as_ptr().cast(),&mut channels);
+                        let has_bitrate = AMediaFormat_getInt32(format,b"bitrate\0".as_ptr().cast(),&mut actual_bitrate);
                         AMediaFormat_delete(format);
                         if !valid || rate != self.sample_rate as i32 || channels != 2 {
                             return Err(io::Error::other("AAC codec output differs from negotiated rate/channels"));
                         }
+                        crate::emit_log(&format!(
+                            "AAC-ENC: output_format rate={rate} channels={channels} bitrate={}",
+                            if has_bitrate { actual_bitrate.to_string() } else { "unreported".into() }
+                        ));
                         continue;
                     }
                     if index == -3 { continue; }
@@ -128,7 +160,16 @@ mod platform {
                     } else if info.size > 0 && info.flags & 2 == 0 {
                         // Codec config (AudioSpecificConfig) is not an audio access unit.
                         let bytes = std::slice::from_raw_parts(buffer.add(info.offset as usize), info.size as usize);
-                        raw_access_unit_at_rate(bytes, self.sample_rate).map(|raw| frames.push(raw.to_vec()))
+                        raw_access_unit_at_rate(bytes, self.sample_rate).map(|raw| {
+                            if raw.len() > self.max_au_bytes {
+                                self.max_au_bytes = raw.len();
+                                if self.max_au_bytes > 1350 && !self.logged_mtu_warn {
+                                    self.logged_mtu_warn = true;
+                                    crate::emit_log(&format!("AAC-ENC: peak_au_bytes={} exceeds_mtu_guard=1350", self.max_au_bytes));
+                                }
+                            }
+                            frames.push(raw.to_vec());
+                        })
                     } else { Ok(()) };
                     let released = AMediaCodec_releaseOutputBuffer(self.codec, index as usize, false);
                     result?; status(released, "release")?;

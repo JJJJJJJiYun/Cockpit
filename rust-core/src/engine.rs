@@ -623,6 +623,7 @@ pub async fn run_engine(
         });
     }
     emit_state("negotiating", "AirPlay 协商开始");
+    crate::traffic_qos::configure_control_cs6(&control_stream, "control");
     let (ctrl_r, ctrl_w) = control_stream.into_split();
     // 编码画布尺寸：/info 报到车机真实尺寸后写入，编码器回报后覆盖
     let encoder_size: Arc<Mutex<(u32, u32)>> =
@@ -879,22 +880,100 @@ fn carlink_scope(output: Option<&AudioOut>, ownership: Option<crate::buffered_ow
 
 fn refresh_main_pcm_ownership(
     output: Option<&AudioOut>, auxiliary: &crate::aux_audio::Input, mixed_generation: &mut Option<u64>,
-    media_mix: &mut VecDeque<i16>, media_remain: &mut PcmToStereo, media_queue_trace: &mut crate::audio_pacing::MediaQueueTrace,
+    media_mix: &mut VecDeque<i16>, media_remain: &mut PcmToStereo,
+    media_queue_trace: &mut crate::audio_pacing::MediaQueueTrace,
+    carlink_cushion: &mut CarLinkJitterCushion,
 ) -> Option<crate::buffered_ownership::Ownership> {
     let state = main_pcm_ownership(output, auxiliary)?;
     // First SETUP can adopt media prepared at the same mixer rate. A prior
     // take, including one before SETUP, invalidates both queued PCM and its resampler.
     if !state.owned || mixed_generation.map_or(state.losses != 0, |old| old != state.losses) {
-        clear_media_pcm(media_mix, media_remain, media_queue_trace);
+        clear_media_pcm(media_mix, media_remain, media_queue_trace, carlink_cushion);
     }
     *mixed_generation = Some(state.losses);
     Some(state)
 }
 
-fn clear_media_pcm(queue: &mut VecDeque<i16>, resampler: &mut PcmToStereo, trace: &mut crate::audio_pacing::MediaQueueTrace) {
+/// 实时 CarLink/CarWith 媒体抖动缓冲与欠载防爆音状态机。
+/// 起播或欠载后先蓄水 45ms（最长等待 90ms 不拖慢短提示音），运行中遇局部欠载时在尾段最多 128 帧
+/// 施加平滑淡出后重新蓄水，避免硬填 (0, 0) 静音造成的阶跃咔哒杂音。
+struct CarLinkJitterCushion {
+    priming: bool,
+    prime_started: Option<std::time::Instant>,
+}
+
+impl CarLinkJitterCushion {
+    const TARGET_MS: u64 = 45;
+    const MAX_PRIME_MS: u64 = 90;
+    const UNDERRUN_FADE_FRAMES: usize = 128;
+
+    fn new() -> Self { Self { priming: true, prime_started: None } }
+
+    fn reset(&mut self) {
+        self.priming = true;
+        self.prime_started = None;
+    }
+
+    /// 返回 `(effective_ready, just_released, underrun_fade, holding_prime)`。
+    fn evaluate(
+        &mut self,
+        ready_media: usize,
+        block_frames: usize,
+        sample_rate: u32,
+        now: std::time::Instant,
+    ) -> (usize, bool, bool, bool) {
+        let target_frames = ((u64::from(sample_rate) * Self::TARGET_MS) / 1_000) as usize;
+        if self.priming {
+            if ready_media == 0 {
+                self.prime_started = None;
+                return (0, false, false, false);
+            }
+            let started = *self.prime_started.get_or_insert(now);
+            if ready_media >= target_frames
+                || now.saturating_duration_since(started) >= Duration::from_millis(Self::MAX_PRIME_MS)
+            {
+                self.priming = false;
+                self.prime_started = None;
+                return (ready_media, true, false, false);
+            }
+            return (0, false, false, true);
+        }
+        if ready_media == 0 {
+            self.priming = true;
+            self.prime_started = None;
+            return (0, false, false, false);
+        }
+        if ready_media < block_frames {
+            self.priming = true;
+            self.prime_started = None;
+            return (ready_media, false, true, false);
+        }
+        (ready_media, false, false, false)
+    }
+
+    #[inline]
+    fn underrun_fade_gain(frame_index: usize, effective_ready: usize) -> f32 {
+        let fade_len = effective_ready.min(Self::UNDERRUN_FADE_FRAMES);
+        let fade_start = effective_ready.saturating_sub(fade_len);
+        if frame_index < fade_start || fade_len == 0 {
+            1.0
+        } else {
+            let remaining = effective_ready - frame_index;
+            remaining as f32 / (fade_len + 1) as f32
+        }
+    }
+}
+
+fn clear_media_pcm(
+    queue: &mut VecDeque<i16>,
+    resampler: &mut PcmToStereo,
+    trace: &mut crate::audio_pacing::MediaQueueTrace,
+    carlink_cushion: &mut CarLinkJitterCushion,
+) {
     queue.clear();
     resampler.clear();
     trace.clear();
+    carlink_cushion.reset();
 }
 
 fn is_current_media_boundary(input: &crate::aux_audio::Input, generation: u64, at: std::time::Instant,
@@ -938,8 +1017,9 @@ async fn audio_pump(
     let mut inherit_startup_media = false;
     let mut realtime_startup_at = None;
     let mut audio_rx = audio_rx;
-    // 源格式余数缓冲（媒体流使用 4 点 Catmull-Rom 三次插值降 44.1k->48k 高频混叠；同采样率零拷贝直通）
-    let mut media_remain = PcmToStereo::cubic();
+    // 源格式余数缓冲（媒体流使用 8-tap Lanczos-4 高保真重采样；48kHz 同采样率零损直通）
+    let mut media_remain = PcmToStereo::lanczos();
+    let mut carlink_cushion = CarLinkJitterCushion::new();
     let mut tts_remain = PcmToStereo::default();
     let mut media_fmt: (u32, u8) = (44_100, 2);
     let mut tts_fmt: (u32, u8) = (16_000, 1);
@@ -1004,7 +1084,7 @@ async fn audio_pump(
             emit_log(&format!("AUDIO: mixer clock set to negotiated {rate}Hz"));
             tick = crate::audio_pacing::interval(rate);
             // Samples prepared before SETUP belong to the previous clock.
-            clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+            clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace, &mut carlink_cushion);
             tts_mix.clear(); tts_remain.clear();
             voice.mix.clear(); voice.remain.clear();
             if let Some(sender) = out.as_mut() { sender.invalidate_pcm_auxiliary_retry(); }
@@ -1057,7 +1137,7 @@ async fn audio_pump(
                     if !acknowledged { continue; }
                     paused = true;
                     hold_mixed_voice = hold_voice;
-                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace, &mut carlink_cushion);
                     // Retire queued main media but preserve assistant/navigation boundaries.
                     while let Ok(event)=audio_rx.try_recv() {
                         if !matches!(event, SourceEvent::AudioInit{tts:false,..}|SourceEvent::AudioData{tts:false,..}) {
@@ -1071,7 +1151,7 @@ async fn audio_pump(
                     ready = None;
                     initial_output = false;
                     realtime_startup_at = None;
-                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace, &mut carlink_cushion);
                     if next.is_none() && hold_mixed_voice {
                         voice.discard_reply();
                         hold_mixed_voice = false;
@@ -1100,7 +1180,7 @@ async fn audio_pump(
                     }
                     drop(old);
                     paused = true;
-                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace, &mut carlink_cushion);
                     pipeline.observe_main_sender(None);
                     pipeline.audio_ready = false;
                     pipeline.rejected_audio_recovery = Some(crate::pipeline::RejectedAudioRecovery {
@@ -1171,7 +1251,7 @@ async fn audio_pump(
                             if let Some(cut) = auxiliary.latest_media_boundary()
                                 .filter(|cut| media_boundary_at.is_none_or(|last| *cut > last)) {
                                 media_boundary_at = Some(cut);
-                                clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                                clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace, &mut carlink_cushion);
                                 clock_source_epoch = clock_source_epoch.wrapping_add(1);
                                 clock_source_changed_ns = crate::timing::monotonic_at(cut);
                             }
@@ -1285,7 +1365,7 @@ async fn audio_pump(
                         .and_then(|sender| sender.pacing_id.map(|id| id.setup_accepted_at));
                     if !is_current_media_boundary(&auxiliary, generation, at, local_only_setup_at, initial_output, media_boundary_at) { continue; }
                     media_boundary_at = Some(at);
-                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace, &mut carlink_cushion);
                     clock_source_epoch = clock_source_epoch.wrapping_add(1);
                     clock_source_changed_ns = crate::timing::monotonic_at(at);
                     if let Some(sender) = out.as_mut() {
@@ -1301,7 +1381,7 @@ async fn audio_pump(
                     clock_source_changed_ns = crate::timing::monotonic_nanos();
                     if let Some(sender)=out.as_mut() {sender.invalidate_media_diagnostics();}
                     auxiliary.media_stopped();
-                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace, &mut carlink_cushion);
                     if let Some(sender) = out.as_mut() {
                         sender.clear_media_recovery_fade();
                         sender.clear_pcm_splice_fade();
@@ -1331,7 +1411,7 @@ async fn audio_pump(
                         // Observe at dequeue. The take and return may both occur
                         // while select is suspended, with old audio still in transit.
                         let ownership = refresh_main_pcm_ownership(out.as_ref(), &auxiliary,
-                            &mut mixed_generation, &mut media_mix, &mut media_remain, &mut media_queue_trace);
+                            &mut mixed_generation, &mut media_mix, &mut media_remain, &mut media_queue_trace, &mut carlink_cushion);
                         levels.select_ownership(ownership.map(|state| (state.losses, state.owned)), paused);
                         let accepted = !paused && ownership.is_none_or(|state| state.accepts_pcm(received_at));
                         if !accepted {
@@ -1446,7 +1526,7 @@ async fn audio_pump(
                     if let Some(cut) = auxiliary.latest_media_boundary()
                         .filter(|cut| media_boundary_at.is_none_or(|last| *cut > last)) {
                         media_boundary_at = Some(cut);
-                        clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                        clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace, &mut carlink_cushion);
                         clock_source_epoch = clock_source_epoch.wrapping_add(1);
                         clock_source_changed_ns = crate::timing::monotonic_at(cut);
                         sender.retire_queued_media_aac();
@@ -1454,7 +1534,7 @@ async fn audio_pump(
                     sender.guard_first_buffered_record(&auxiliary, media_boundary_at);
                 }
                 let ownership = refresh_main_pcm_ownership(out.as_ref(), &auxiliary,
-                    &mut mixed_generation, &mut media_mix, &mut media_remain, &mut media_queue_trace);
+                    &mut mixed_generation, &mut media_mix, &mut media_remain, &mut media_queue_trace, &mut carlink_cushion);
                 levels.select_ownership(ownership.map(|state| (state.losses, state.owned)), paused);
                 let generation = ownership.map(|state| state.losses);
                 // Keep this snapshot through mixing and encoding, including any awaits.
@@ -1540,22 +1620,33 @@ async fn audio_pump(
                 let target = if ducking { 0.25f32 } else { 1.0f32 };
                 gain += (target - gain) * 0.15;
 
-                let media_clock = out.as_ref().filter(|sender| sender.scheduled_main_clock && ready_media > 0)
+                let mixed = &mut mixed[..(SPF + recovered) * 2];
+                let (effective_ready, underrun_fade, holding_prime) = if carlink.active() && realtime && main_owned && !paused {
+                    let (eff, just_released, fade, holding) =
+                        carlink_cushion.evaluate(ready_media, SPF + recovered, mix_rate, now.into_std());
+                    if just_released { media_queue_trace.note_head_splice(); }
+                    (eff, fade, holding)
+                } else {
+                    carlink_cushion.reset();
+                    (ready_media, false, false)
+                };
+                let media_clock = out.as_ref().filter(|sender| sender.scheduled_main_clock && effective_ready > 0)
                     .and_then(|_| media_queue_trace.head_clock(media_mix.len() / 2, mix_rate));
-                let aac_probe = navigation_probe.as_ref().filter(|_| !tts_active &&
+                let aac_probe = navigation_probe.as_ref().filter(|_| !tts_active && effective_ready > 0 &&
                     out.as_ref().is_some_and(AudioOut::uses_realtime_aac_worker))
                     .and_then(|probe| {
                         let frames = SPF + recovered;
                         media_queue_trace.diagnostic_pcm_since(media_mix.len() / 2, frames, probe.ack_ns())
                             .then(|| probe.ack_ns())
                     });
-                let mixed = &mut mixed[..(SPF + recovered) * 2];
                 if carlink.active() {
                     let scope = carlink_scope(out.as_ref(), ownership, &auxiliary, paused, clock_source_epoch);
                     carlink.select(scope, mix_started);
-                    carlink.mix(ready_media, SPF + recovered);
+                    if !holding_prime {
+                        carlink.mix(effective_ready, SPF + recovered);
+                    }
                 }
-                let splice_gains = &mut media_splice_gains[..ready_media.min(SPF + recovered)];
+                let splice_gains = &mut media_splice_gains[..effective_ready.min(SPF + recovered)];
                 media_queue_trace.take_splice_gains(splice_gains, mix_rate);
                 let defer_media_mix = main_owned && out.as_ref().is_some_and(AudioOut::supports_main_recovery);
                 let mut media_fade = out.as_mut().and_then(|sender| {
@@ -1567,13 +1658,23 @@ async fn audio_pump(
                     // 混音队列里是**交错立体声**（每帧含 L、R 两个样本）。
                     // 之前每帧只取一个样本再左右都填它——只消费了一半数据、还把立体声
                     // 压成单声道，听感就是沙沙声 + 断续（现场 2026-10-23 23:10 定位）。
-                    let (ml, mr, media_gain) = if i < ready_media {
+                    let (ml, mr, media_gain) = if i < effective_ready {
                         let recovery_gain = media_fade.as_deref_mut().map_or(1.0, |fade| fade.gain());
-                        (take_or_zero(&mut media_mix), take_or_zero(&mut media_mix), gain * recovery_gain.min(splice_gains[i]))
+                        let raw_l = take_or_zero(&mut media_mix);
+                        let raw_r = take_or_zero(&mut media_mix);
+                        // 欠载尾段淡出直接施加在媒体样本上，确保 defer_media_mix（实时 AAC worker / 实时 PCM）
+                        // 与直混路径在叠加导航/语音前均真实衰减媒体波形且不误伤导航/语音。
+                        let (l, r) = if underrun_fade {
+                            let tail = CarLinkJitterCushion::underrun_fade_gain(i, effective_ready);
+                            ((raw_l as f32 * tail).round() as i16, (raw_r as f32 * tail).round() as i16)
+                        } else {
+                            (raw_l, raw_r)
+                        };
+                        (l, r, gain * recovery_gain.min(splice_gains[i]))
                     } else {
                         (0, 0, gain)
                     };
-                    if measure_navigation_gain && !defer_media_mix && i < ready_media {
+                    if measure_navigation_gain && !defer_media_mix && i < effective_ready {
                         navigation_levels.observe(ml, media_gain);
                         navigation_levels.observe(mr, media_gain);
                     }
@@ -1620,7 +1721,7 @@ async fn audio_pump(
                             navigation: &mut tts_mix, speech: (!defer_voice).then_some(&mut voice.mix),
                             media_gain: gain,
                             media_splice_gains: splice_gains,
-                            navigation_levels: measure_navigation_gain.then_some((&mut navigation_levels, ready_media)),
+                            navigation_levels: measure_navigation_gain.then_some((&mut navigation_levels, effective_ready)),
                         });
                         a.send_main_tick_with_recovery(mixed, generation, recovery_deadline, current_due, rtp_generation, aux_mix).await
                     };
@@ -1644,7 +1745,7 @@ async fn audio_pump(
                             emit_log(&format!("BUFFERED-AUDIO: type103 sender retired error={error}; requesting type102 fallback"));
                             drop(out.take());
                             paused = true;
-                            clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                            clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace, &mut carlink_cushion);
                             pipeline.lock().observe_main_sender(None);
                             auxiliary.buffered_failed.send_replace(failed);
                             continue;
@@ -3882,5 +3983,38 @@ mod main_audio_command_tests {
         assert_eq!(streams.len(),3);
         assert_eq!(streams[0].get("streamConnectionID").unwrap().as_int(),Some(42));
         assert_eq!(streams.iter().map(|v|v.get("type").unwrap().as_int().unwrap()).collect::<Vec<_>>(),vec![110,100,101]);
+    }
+
+    #[test]
+    fn carlink_jitter_cushion_primes_45ms_caps_at_90ms_and_fades_underrun_tail() {
+        let mut cushion = CarLinkJitterCushion::new();
+        let t0 = std::time::Instant::now();
+        // Hold partial buffer (< 45ms = 2160 frames @ 48kHz) while priming.
+        assert_eq!(cushion.evaluate(1024, SPF, 48_000, t0), (0, false, false, true));
+        // Once >= 2160 frames arrive, release immediately with splice signal.
+        assert_eq!(cushion.evaluate(2160, SPF, 48_000, t0 + Duration::from_millis(25)), (2160, true, false, false));
+        // Steady playback passes full blocks without fade.
+        assert_eq!(cushion.evaluate(1024, SPF, 48_000, t0 + Duration::from_millis(32)), (1024, false, false, false));
+        // Partial underrun (< SPF) emits tail fade-out and re-arms priming.
+        assert_eq!(cushion.evaluate(200, SPF, 48_000, t0 + Duration::from_millis(40)), (200, false, true, false));
+        assert!(CarLinkJitterCushion::underrun_fade_gain(0, 200) == 1.0);
+        assert!(CarLinkJitterCushion::underrun_fade_gain(199, 200) < 0.02);
+        // Short chime (< 45ms) still releases after 90ms max prime wait.
+        let t1 = t0 + Duration::from_millis(50);
+        assert_eq!(cushion.evaluate(512, SPF, 48_000, t1), (0, false, false, true));
+        assert_eq!(cushion.evaluate(512, SPF, 48_000, t1 + Duration::from_millis(90)), (512, true, false, false));
+
+        // Verify deferred-mix PCM path (used by realtime AAC worker) actually attenuates media tail
+        // while leaving mixed auxiliary navigation samples completely untouched.
+        let raw_media = 20_000i16;
+        let nav_aux = 5_000i32;
+        let effective_ready = 200usize;
+        let first_tail = (raw_media as f32 * CarLinkJitterCushion::underrun_fade_gain(0, effective_ready)).round() as i16;
+        let last_tail = (raw_media as f32 * CarLinkJitterCushion::underrun_fade_gain(effective_ready - 1, effective_ready)).round() as i16;
+        let mixed_first = crate::audio_out::mix_media_sample(first_tail, nav_aux, 1.0);
+        let mixed_last = crate::audio_out::mix_media_sample(last_tail, nav_aux, 1.0);
+        assert_eq!(mixed_first, 25_000, "pre-fade portion preserves full media + navigation");
+        assert!(mixed_last >= 5_000 && mixed_last < 5_400,
+            "final underrun frame must decay media near 0 while keeping nav={nav_aux}, got {mixed_last}");
     }
 }
