@@ -135,5 +135,20 @@ class CarWithMapDisplaySelectionTest {
         assertEquals(false, carWithForeground(listOf(oppo), launcherDisplay.lines()))
         assertEquals(oppo, activeCarWithMapDisplay(listOf(oppo), launcherDisplay.lines()) { visiblePhoneMap.lines() })
         assertEquals(true, carWithForeground(listOf(oppoMini, oppo), (display(22, false) + "\n" + phoneMapDisplay).lines()))
+
+        // SearchActivity focused on OPPO display must reject visible NewMapActivity fallback (P0-3).
+        val searchDisplay = """
+            Display: mDisplayId=21
+            mCurrentFocus=Window{abc21 u0 com.autonavi.minimap/com.autonavi.map.activity.SearchActivity}
+            mImeWindow=null
+        """.trimIndent()
+        assertNull(activeCarWithMapDisplay(listOf(oppo), searchDisplay.lines()) { visiblePhoneMap.lines() })
+
+        // Cross-provider isolation (P1-2): expectedOwner strictly scopes selection and foreground checks.
+        val mixedDump = (launcherDisplay + "\n" + display(13, true)).lines()
+        assertEquals(oppo, activeCarWithMapDisplay(listOf(oppo, full), mixedDump, expectedOwner = CarWithMapIdentity.OPPO_OWNER) { visiblePhoneMap.lines() })
+        assertEquals(full, activeCarWithMapDisplay(listOf(oppo, full), mixedDump, expectedOwner = CarWithMapIdentity.XIAOMI_OWNER) { visiblePhoneMap.lines() })
+        assertEquals(false, carWithForeground(listOf(oppo, full), mixedDump, expectedOwner = CarWithMapIdentity.OPPO_OWNER))
+        assertEquals(true, carWithForeground(listOf(oppo, full), mixedDump, expectedOwner = CarWithMapIdentity.XIAOMI_OWNER))
     }
 }

@@ -5,9 +5,11 @@ private const val MAP_WINDOW = """Window\{([0-9a-fA-F]+) u(\d+) com\.autonavi\.m
 private const val PHONE_OR_UCAR_MAP_WINDOW = """Window\{([0-9a-fA-F]+) u(\d+) com\.autonavi\.minimap/com\.autonavi\.map\.activity\.(?:UcarMapActivity|NewMapActivity)\}"""
 private val mapFocus = Regex("""\bmCurrentFocus=$MAP_WINDOW""")
 private val anyMapFocus = Regex("""\bmCurrentFocus=$PHONE_OR_UCAR_MAP_WINDOW""")
+private val amapFocus = Regex("""\bmCurrentFocus=Window\{\S+ u\d+ com\.autonavi\.minimap(?:/|\s|\})""")
 private val windowHeader = Regex("""^\s*Window #\d+ Window\{""")
 private val mapWindowHeader = Regex("""^\s*Window #\d+ $MAP_WINDOW:""")
 private val anyMapWindowHeader = Regex("""^\s*Window #\d+ $PHONE_OR_UCAR_MAP_WINDOW:""")
+private val amapWindowHeader = Regex("""^\s*Window #\d+ Window\{\S+ u\d+ com\.autonavi\.minimap(?:/|\s|\})""")
 private val windowDisplay = Regex("""^\s*mDisplayId=(\d+)\b""")
 private val imeVisibility = Regex("""\btype=ime\b.*?\bvisible=(true|false)\b""")
 
@@ -33,11 +35,18 @@ internal fun instrumentMapWindow(lines: Sequence<String>, displayId: Int,
     visibleMap: (() -> InstrumentMapWindow?)? = null): InstrumentMapWindow? {
     val focusPattern = if (allowPhoneMapActivity) anyMapFocus else mapFocus
     var map: InstrumentMapWindow? = null
+    var blockedAmapFocus = false
     var hidden = false
     var visible = false
     val complete = forDisplayLines(lines, displayId) { line ->
-        if (line.contains("mCurrentFocus=")) map = focusPattern.find(line)?.let { match ->
-            match.groupValues[2].toIntOrNull()?.let { InstrumentMapWindow(match.groupValues[1], it) }
+        if (line.contains("mCurrentFocus=")) {
+            val matched = focusPattern.find(line)?.let { match ->
+                match.groupValues[2].toIntOrNull()?.let { InstrumentMapWindow(match.groupValues[1], it) }
+            }
+            map = matched
+            // Another AMap activity/dialog owns focus on this display: never fall back to a background map window,
+            // because UID-filtered captureLayers would include the focused non-map AMap UI.
+            blockedAmapFocus = matched == null && amapFocus.containsMatchIn(line)
         }
         if (line.trim() == "mImeWindow=null") hidden = true
         when (imeVisibility.find(line)?.groupValues?.get(1)) {
@@ -45,7 +54,7 @@ internal fun instrumentMapWindow(lines: Sequence<String>, displayId: Int,
             "false" -> hidden = true
         }
     }
-    if (!complete || !hidden || visible) return null
+    if (!complete || !hidden || visible || blockedAmapFocus) return null
     return map ?: visibleMap?.invoke()
 }
 
@@ -55,16 +64,27 @@ internal fun visibleInstrumentMapWindow(lines: List<String>, displayId: Int,
     if (displayId <= 0 || lines.any { "DUMP TIMEOUT" in it }) return null
     val headerPattern = if (allowPhoneMapActivity) anyMapWindowHeader else mapWindowHeader
     val headers = lines.indices.filter { windowHeader.containsMatchIn(lines[it]) }
-    return headers.mapIndexedNotNull { index, start ->
-        val match = headerPattern.find(lines[start]) ?: return@mapIndexedNotNull null
+    val matchedMaps = mutableListOf<InstrumentMapWindow>()
+    for (index in headers.indices) {
+        val start = headers[index]
+        val headerLine = lines[start]
+        if (!amapWindowHeader.containsMatchIn(headerLine)) continue
         val fields = lines.subList(start + 1, headers.getOrElse(index + 1) { lines.size })
         val onDisplay = fields.any { windowDisplay.find(it)?.groupValues?.get(1)?.toIntOrNull() == displayId }
-        val surfaceReady = fields.any { it.trim().substringBefore(" mWindowRemovalAllowed=") == "mHasSurface=true isReadyForDisplay()=true" }
+        if (!onDisplay) continue
         val visible = fields.any { it.trim() == "isVisible=true" } && fields.any { it.trim() == "isOnScreen=true" }
-        if (!onDisplay || !surfaceReady || !visible || fields.any { "mObscured=true" in it }) return@mapIndexedNotNull null
-        val userId = match.groupValues[2].toIntOrNull() ?: return@mapIndexedNotNull null
-        InstrumentMapWindow(match.groupValues[1], userId)
-    }.singleOrNull()
+        val surfaceReady = fields.any { it.trim().substringBefore(" mWindowRemovalAllowed=") == "mHasSurface=true isReadyForDisplay()=true" }
+        val match = headerPattern.find(headerLine)
+        if (match == null) {
+            // Any other visible AMap window (search, dialog, overlay) shares AMap's UID and would leak into captureLayers.
+            if (visible && (surfaceReady || fields.any { "mHasSurface=true" in it })) return null
+            continue
+        }
+        if (!surfaceReady || !visible || fields.any { "mObscured=true" in it }) continue
+        val userId = match.groupValues[2].toIntOrNull() ?: continue
+        matchedMaps += InstrumentMapWindow(match.groupValues[1], userId)
+    }
+    return matchedMaps.singleOrNull()
 }
 
 /** The reader must use the requested UID as a compositor layer filter. */

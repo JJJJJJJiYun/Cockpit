@@ -13,17 +13,30 @@ internal object CarWithNavigation {
 
     fun prepareConfig(json: String): String {
         CarWithInstrumentMap.invalidate()
-        return JSONObject(json).put("carwith_navigation_token", HudSourceWrites.publish(state::begin))
-            .put("carwith_navigation_enabled", HyperCarRepo.carWithHudNavigationAllowed).toString()
+        return JSONObject(json).put("carwith_navigation_token", HudSourceWrites.publish {
+            NavigationSources.resetArbiter()
+            state.begin()
+        }).put("carwith_navigation_enabled", HyperCarRepo.carWithHudNavigationAllowed).toString()
     }
 
-    fun clear() { CarWithInstrumentMap.invalidate(); HudSourceWrites.publish(state::clear) }
+    fun clear() {
+        CarWithInstrumentMap.invalidate()
+        HudSourceWrites.publish {
+            NavigationSources.resetArbiter()
+            state.clear()
+        }
+    }
 
     fun receive(sourceToken: Long, json: String) {
         if (!state.accepts(sourceToken)) return
         if (json == "{\"reset\":true}") {
             CarWithInstrumentMap.invalidate()
-            if (HudSourceWrites.publish { state.reset(sourceToken) }) HyperCarRepo.log("HUD: CarWith route=source_reset")
+            val ended = HudSourceWrites.publish {
+                val hadRoute = state.reset(sourceToken)
+                NavigationSources.onCarLifeRouteEnded(SystemClock.elapsedRealtime())
+                hadRoute
+            }
+            if (ended) HyperCarRepo.log("HUD: CarWith route=source_reset")
             return
         }
         val update = if (HyperCarRepo.carWithHudNavigationAllowed && json != "null") runCatching {
@@ -39,13 +52,19 @@ internal object CarWithNavigation {
         val loggedCue = HudSourceWrites.publish {
             if (!HyperCarRepo.carWithHudNavigationAllowed) {
                 state.reset(sourceToken)
+                NavigationSources.onCarLifeRouteEnded(SystemClock.elapsedRealtime())
                 return@publish null
             }
             val cue = update?.second
             val now = SystemClock.elapsedRealtime()
-            if (!state.update(sourceToken, cue, now, startsRoute = update?.first == 1,
-                    replaySampledAt = update?.third) { transition = it } ||
-                cue == null || now < nextLogAt) return@publish null
+            val updated = state.update(sourceToken, cue, now, startsRoute = update?.first == 1,
+                replaySampledAt = update?.third) { transition = it }
+            if (updated && (cue?.state == 0 || cue?.state == 2 ||
+                    transition == CarWithNavigationState.Transition.CANCELLED ||
+                    transition == CarWithNavigationState.Transition.ARRIVED)) {
+                NavigationSources.onCarLifeRouteEnded(now)
+            }
+            if (!updated || cue == null || now < nextLogAt) return@publish null
             nextLogAt = now + 10_000
             cue
         }
@@ -91,27 +110,175 @@ internal object CarWithCueMapper {
     }
 }
 
-internal fun resolveCarWithHudSnapshot(
-    carWithCue: NavigationCue?,
-    allowLinkFallback: Boolean,
-    linkFallback: () -> NavigationCue?,
-): NavigationCue? = carWithCue ?: if (allowLinkFallback) linkFallback() else null
+/**
+ * Stateful arbiter for OPPO Car+ HUD guidance when CarLife 0x10030 and AMap Link coexist.
+ * Guarantees:
+ * - Explicit CarLife cancel/reset suppresses any pre-existing Link route so cancelled arrows never revive.
+ * - Published routeGeneration is strictly monotonic across source transitions (never regresses).
+ * - Incomplete CarLife turns (e.g. unknown maneuver) do not starve valid AMap Link guidance.
+ */
+internal class CarWithLinkFallbackArbiter(
+    private val nextGeneration: () -> Long = NavigationRouteGenerations::next,
+) {
+    private var publishedGeneration: Long? = null
+    private var highestPublishedGeneration: Long = 0L
+    private var boundDirectGeneration: Long? = null
+    private var boundLinkGeneration: Long? = null
+    private var suppressedLinkFloor: Long = 0L
+    private var lastEndedPublished: Long? = null
 
-internal fun resolveCarWithOwnedRouteGeneration(
-    carWithGeneration: Long?,
-    allowLinkFallback: Boolean,
-    linkFallback: () -> Long?,
-): Long? = carWithGeneration ?: if (allowLinkFallback) linkFallback() else null
+    @Synchronized fun reset() {
+        publishedGeneration = null
+        boundDirectGeneration = null
+        boundLinkGeneration = null
+        suppressedLinkFloor = 0L
+        lastEndedPublished = null
+    }
+
+    @Synchronized fun onCarLifeRouteEnded(activeLinkRouteGeneration: Long?) {
+        suppressedLinkFloor = maxOf(
+            suppressedLinkFloor,
+            activeLinkRouteGeneration ?: 0L,
+            boundLinkGeneration ?: 0L,
+        )
+        if (publishedGeneration != null) lastEndedPublished = publishedGeneration
+        publishedGeneration = null
+        boundDirectGeneration = null
+        boundLinkGeneration = null
+    }
+
+    private fun isLinkSuppressed(linkGeneration: Long?): Boolean =
+        linkGeneration != null && linkGeneration <= suppressedLinkFloor
+
+    private fun nextMonotonicGeneration(): Long {
+        var next = nextGeneration()
+        while (next <= highestPublishedGeneration) next = nextGeneration()
+        highestPublishedGeneration = next
+        return next
+    }
+
+    private fun ensurePublishedForDirect(directGen: Long?): Long? {
+        if (directGen == null) return publishedGeneration
+        val current = publishedGeneration
+        if (current != null && (boundDirectGeneration == null || boundDirectGeneration == directGen)) {
+            boundDirectGeneration = directGen
+            return current
+        }
+        val allocated = nextMonotonicGeneration()
+        publishedGeneration = allocated
+        boundDirectGeneration = directGen
+        boundLinkGeneration = null
+        lastEndedPublished = null
+        return allocated
+    }
+
+    private fun ensurePublishedForLink(linkGen: Long?): Long? {
+        if (linkGen == null || isLinkSuppressed(linkGen)) return null
+        val current = publishedGeneration
+        if (current != null && (boundLinkGeneration == null || boundLinkGeneration == linkGen)) {
+            boundLinkGeneration = linkGen
+            return current
+        }
+        val allocated = nextMonotonicGeneration()
+        publishedGeneration = allocated
+        boundLinkGeneration = linkGen
+        boundDirectGeneration = null
+        lastEndedPublished = null
+        return allocated
+    }
+
+    private fun NavigationCue.isUsableDirect(): Boolean =
+        state == 1 && maneuver != null && instruction.isNotBlank()
+
+    @Synchronized fun resolveSnapshot(
+        directCue: NavigationCue?,
+        allowLinkFallback: Boolean,
+        linkCueProvider: () -> NavigationCue?,
+        linkOwnedGenerationProvider: () -> Long? = { null },
+    ): NavigationCue? {
+        if (!allowLinkFallback) return directCue
+        if (directCue != null && directCue.isUsableDirect()) {
+            val gen = ensurePublishedForDirect(directCue.routeGeneration)
+            return directCue.copy(routeGeneration = gen)
+        }
+        val linkCue = linkCueProvider()
+        val linkGen = linkCue?.routeGeneration ?: linkOwnedGenerationProvider()
+        if (linkCue != null && !isLinkSuppressed(linkCue.routeGeneration)) {
+            if (linkCue.state == 1 || linkCue.state == 5) {
+                if (linkCue.isUsableInstrumentGuidance() || directCue == null) {
+                    val gen = ensurePublishedForLink(linkCue.routeGeneration ?: linkOwnedGenerationProvider())
+                    if (gen != null) {
+                        // Track incomplete direct route if present so a later cancel/reset still suppresses cleanly.
+                        if (directCue?.routeGeneration != null) boundDirectGeneration = directCue.routeGeneration
+                        return linkCue.copy(routeGeneration = gen)
+                    }
+                }
+            } else if (linkCue.state == 0 || linkCue.state == 2) {
+                if (boundLinkGeneration != null && (linkGen == null || linkGen == boundLinkGeneration)) {
+                    val terminalGen = publishedGeneration ?: lastEndedPublished
+                    if (linkOwnedGenerationProvider() == null) {
+                        publishedGeneration = null
+                        boundLinkGeneration = null
+                        boundDirectGeneration = null
+                    }
+                    return linkCue.copy(routeGeneration = terminalGen)
+                }
+            }
+        }
+        if (directCue != null) {
+            val gen = ensurePublishedForDirect(directCue.routeGeneration)
+            return directCue.copy(routeGeneration = gen)
+        }
+        if (linkOwnedGenerationProvider()?.takeUnless(::isLinkSuppressed) == null) {
+            publishedGeneration = null
+            boundDirectGeneration = null
+            boundLinkGeneration = null
+        }
+        return null
+    }
+
+    @Synchronized fun resolveOwnedRouteGeneration(
+        directGeneration: Long?,
+        allowLinkFallback: Boolean,
+        linkGenerationProvider: () -> Long?,
+    ): Long? {
+        if (!allowLinkFallback) return directGeneration
+        if (directGeneration != null) return ensurePublishedForDirect(directGeneration)
+        val linkGen = linkGenerationProvider()
+        if (linkGen != null && !isLinkSuppressed(linkGen)) {
+            return ensurePublishedForLink(linkGen)
+        }
+        publishedGeneration = null
+        boundDirectGeneration = null
+        boundLinkGeneration = null
+        return null
+    }
+}
 
 internal object NavigationSources {
+    private val arbiter = CarWithLinkFallbackArbiter()
     @Volatile private var nextLinkFallbackLogAt = 0L
+
+    internal fun resetArbiter() {
+        arbiter.reset()
+        nextLinkFallbackLogAt = 0L
+    }
+
+    internal fun onCarLifeRouteEnded(now: Long) {
+        val activeLinkGen = AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
+        arbiter.onCarLifeRouteEnded(activeLinkGen)
+    }
 
     internal fun carWithSnapshot(now: Long = SystemClock.elapsedRealtime()): NavigationCue? {
         val direct = CarWithNavigation.snapshot()
-        val cue = resolveCarWithHudSnapshot(direct, HyperCarRepo.carWithLinkHudFallbackAllowed) {
-            AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
-        }
-        if (direct == null && cue != null && cue.state == 1 && now >= nextLinkFallbackLogAt) {
+        val cue = arbiter.resolveSnapshot(
+            directCue = direct,
+            allowLinkFallback = HyperCarRepo.carWithLinkHudFallbackAllowed,
+            linkCueProvider = { AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now)) },
+            linkOwnedGenerationProvider = { AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now)) },
+        )
+        if ((direct == null || direct.maneuver == null) && cue != null && cue.state == 1 &&
+            cue.sourceName != "CarWith" && now >= nextLinkFallbackLogAt) {
             nextLinkFallbackLogAt = now + 30_000L
             HyperCarRepo.log("HUD: Car+ 兜底使用高德 Link 导航指引 state=${cue.state} maneuver=${cue.maneuver} distance=${cue.distanceMeters}m（不记录道路文本）")
         }
@@ -138,9 +305,9 @@ internal object NavigationSources {
         if (HyperCarRepo.googleHudNavigationAllowed) return null
         val now = SystemClock.elapsedRealtime()
         if (HyperCarRepo.carWithHudNavigationAllowed) {
-            return resolveCarWithOwnedRouteGeneration(
-                CarWithNavigation.ownedRouteGeneration(),
-                HyperCarRepo.carWithLinkHudFallbackAllowed,
+            return arbiter.resolveOwnedRouteGeneration(
+                directGeneration = CarWithNavigation.ownedRouteGeneration(),
+                allowLinkFallback = HyperCarRepo.carWithLinkHudFallbackAllowed,
             ) {
                 AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
             }
@@ -149,7 +316,7 @@ internal object NavigationSources {
     }
 
     fun clear() {
-        nextLinkFallbackLogAt = 0L
+        resetArbiter()
         AmapNavigation.clear(); GoogleNavigation.clear(); AmapLinkNavigation.clear(); CarWithNavigation.clear(); AmapLinkProbe.stop()
     }
 }

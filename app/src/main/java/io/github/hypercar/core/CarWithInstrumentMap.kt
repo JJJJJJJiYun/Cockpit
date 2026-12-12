@@ -31,6 +31,8 @@ internal object CarWithInstrumentMap {
     @Volatile private var active = false
     @Volatile private var published: Binding? = null
     @Volatile private var nextProbe = 0L
+    @Volatile private var observingBinder: IBinder? = null
+    @Volatile private var nextCaptureFailLogAt = 0L
     private var emptyProbes = 0
     private var loggedOppoDiagnostics = false
 
@@ -61,6 +63,8 @@ internal object CarWithInstrumentMap {
             foreground.observe(null, null)
             state.clear()
             nextProbe = 0L
+            observingBinder = null
+            nextCaptureFailLogAt = 0L
             emptyProbes = 0
             loggedOppoDiagnostics = false
         }
@@ -81,7 +85,15 @@ internal object CarWithInstrumentMap {
     fun snapshot(binding: Binding, w: Int, h: Int): Bitmap? {
         if (!isCurrent(binding) || w !in 1..960 || h !in 1..540) return null
         val ticket = binding.ticket
-        val frame = SpikeShell.captureCarWithMap(ticket.service, ticket.source.wire(), w, h) ?: return null
+        val frame = SpikeShell.captureCarWithMap(ticket.service, ticket.source.wire(), w, h)
+        if (frame == null) {
+            val now = SystemClock.elapsedRealtime()
+            if (HyperCarRepo.carWithLinkHudFallbackAllowed && now >= nextCaptureFailLogAt) {
+                nextCaptureFailLogAt = now + 15_000L
+                HyperCarRepo.log("CARWITH-MAP: capture returned null display=${ticket.source.id} owner=${ticket.source.ownerPackage} size=${ticket.source.width}x${ticket.source.height} target=${w}x${h}")
+            }
+            return null
+        }
         if (isCurrent(binding)) return frame
         frame.recycle()
         return null
@@ -91,10 +103,16 @@ internal object CarWithInstrumentMap {
         if (!active) return
         if (!canCapture()) { invalidate(); return }
         val now = SystemClock.elapsedRealtime()
-        if (now < nextProbe || !observing.compareAndSet(false, true)) return
-        nextProbe = now + 1000L
+        if (now < nextProbe) return
         val binder = SpikeShell.userServiceBinder
-        if (binder == null) { observing.set(false); invalidate(); return }
+        if (binder == null) { invalidate(); return }
+        // If an earlier Binder died or was replaced while stalled, allow probing on the new Binder.
+        val replacedStalledBinder = observing.get() && observingBinder !== binder && observingBinder?.isBinderAlive == false
+        if (!replacedStalledBinder && !observing.compareAndSet(false, true)) return
+        observing.set(true)
+        observingBinder = binder
+        nextProbe = now + 1000L
+        val expectedOwner = HyperCarRepo.carWithInstrumentMapOwnerPackage
         val request = revisions.incrementAndGet()
         // A stalled Binder query consumes one worker only. Its late result cannot resurrect a source.
         clock.schedule({
@@ -109,13 +127,15 @@ internal object CarWithInstrumentMap {
         worker.execute {
             try {
                 val observation = CarWithMapObservation.parse(SpikeShell.observeCarWithMap(binder))
-                val source = observation.source
+                val source = observation.source?.takeIf { expectedOwner != null && it.ownerPackage == expectedOwner }
+                val focused = if (observation.source != null && source == null) null else observation.focused
+                val parentId = if (observation.source != null && source == null) null else observation.parentId
                 synchronized(lifecycle) {
                     if (revisions.get() != request || !active || !canCapture() ||
                         SpikeShell.userServiceBinder !== binder) return@synchronized
                     // Complete the request so its timeout does not retire a successful observation.
                     revisions.incrementAndGet()
-                    foreground.observe(observation.focused, observation.parentId)
+                    foreground.observe(focused, parentId)
                     if (source == null) {
                         if (published != null) HyperCarRepo.log("CARWITH-MAP: native map display no longer available")
                         published = null
@@ -135,7 +155,9 @@ internal object CarWithInstrumentMap {
                         }
                     }
                 }
-            } finally { observing.set(false) }
+            } finally {
+                if (observingBinder === binder) observing.set(false)
+            }
         }
     }
 }

@@ -20,13 +20,15 @@ internal fun carWithMapIdentity(id: Int, info: Any): CarWithMapIdentity? {
 
 /** One immutable window dump distinguishes a cached card from the active full map. */
 internal fun activeCarWithMapDisplay(candidates: List<CarWithMapIdentity>, windows: List<String>,
+    expectedOwner: String? = null,
     visibleWindows: () -> List<String> = { emptyList() }): CarWithMapIdentity? {
-    val focused = candidates.filter { source ->
+    val scoped = if (expectedOwner != null) candidates.filter { it.ownerPackage == expectedOwner } else candidates
+    val focused = scoped.filter { source ->
         instrumentMapWindow(windows.asSequence(), source.id, allowPhoneMapActivity = source.isOppo)?.userId == source.ownerUid / 100_000
     }
     if (focused.isNotEmpty()) return focused.singleOrNull()
     val details by lazy(visibleWindows)
-    return candidates.filter { source ->
+    return scoped.filter { source ->
         instrumentMapWindow(windows.asSequence(), source.id, allowPhoneMapActivity = source.isOppo) {
             visibleInstrumentMapWindow(details, source.id, allowPhoneMapActivity = source.isOppo)
         }?.userId == source.ownerUid / 100_000
@@ -35,10 +37,11 @@ internal fun activeCarWithMapDisplay(candidates: List<CarWithMapIdentity>, windo
 
 private val focusedActivity = Regex("""\bmCurrentFocus=Window\{[0-9a-fA-F]+ u(\d+) ([\w.]+)/[\w.$]+\}""")
 
-private fun parentCandidates(candidates: List<CarWithMapIdentity>): List<CarWithMapIdentity> {
-    val xiaomi = candidates.filter { it.isXiaomi }
+private fun parentCandidates(candidates: List<CarWithMapIdentity>, expectedOwner: String? = null): List<CarWithMapIdentity> {
+    val scoped = if (expectedOwner != null) candidates.filter { it.ownerPackage == expectedOwner } else candidates
+    val xiaomi = scoped.filter { it.isXiaomi }
     if (xiaomi.isNotEmpty()) return xiaomi.filter { it.name == CarWithMapIdentity.XIAOMI_OWNER }
-    val oppo = candidates.filter { it.isOppo }
+    val oppo = scoped.filter { it.isOppo }
     if (oppo.size <= 1) return oppo
     val named = oppo.filter { it.name == CarWithMapIdentity.OPPO_OWNER }
     if (named.isNotEmpty()) return named
@@ -48,8 +51,8 @@ private fun parentCandidates(candidates: List<CarWithMapIdentity>): List<CarWith
 
 /** A visible map can supply pixels while the projected launcher still owns focus. */
 internal fun carWithForeground(candidates: List<CarWithMapIdentity>,
-    windows: List<String>): Boolean? {
-    val parents = parentCandidates(candidates)
+    windows: List<String>, expectedOwner: String? = null): Boolean? {
+    val parents = parentCandidates(candidates, expectedOwner)
     if (parents.isEmpty()) return false
     val parent = parents.singleOrNull() ?: return null
     val user = parent.ownerUid / 100_000

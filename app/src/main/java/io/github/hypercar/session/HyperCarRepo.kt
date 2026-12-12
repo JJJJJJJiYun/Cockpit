@@ -950,6 +950,8 @@ object HyperCarRepo {
         !SettingsStore.carLifeMode && selfAmapOutputsAvailable
     internal val carWithInstrumentMapAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsInstrumentMap(sessionCarSource, carWithEntries.provider(connectionAttemptId))
+    internal val carWithInstrumentMapOwnerPackage: String? get() =
+        if (carWithInstrumentMapAllowed) carWithEntries.provider(connectionAttemptId)?.packageName else null
     internal val carWithLinkHudFallbackAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsHudLinkFallback(sessionCarSource, carWithEntries.provider(connectionAttemptId))
     internal val carWithBmwHudTripContinuityAllowed: Boolean get() = carWithHudNavigationAllowed && sessionCarSource == "carwith" &&
@@ -966,19 +968,22 @@ object HyperCarRepo {
     }
 
     internal fun logCarPlusMapDiscoveryDiagnostics() {
-        if (!carWithLinkHudFallbackAllowed || !ShizukuTools.isReady) return
+        if (!SettingsStore.debugLogEnabled || !carWithLinkHudFallbackAllowed || !ShizukuTools.isReady) return
+        val attempt = connectionAttemptId
         scope.launch {
-            val cmd = """
-                echo "VD:"
-                dumpsys -t 2 display | grep -E 'DisplayDeviceInfo\{.*VIRTUAL' | head -n 12
-                echo "WIN:"
-                dumpsys -t 2 window displays | grep -E 'Display: mDisplayId=|mCurrentFocus=|mImeWindow=|type=ime' | head -n 24
-                echo "AMAP:"
-                dumpsys -t 2 window windows | awk '/Window #[0-9]+ Window\{.*com\.autonavi\.minimap/{n=20} n>0{if(${'$'}0 ~ /Window #|mDisplayId=|mHasSurface=|isOnScreen=|isVisible=|mObscured=/) print; n--}' | head -n 24
-            """.trimIndent()
-            val res = ShizukuTools.exec(cmd, timeoutMs = 4_000)
-            val summary = res.out.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" | ").take(1200)
-            log("CARWITH-MAP-DIAG: ok=${res.ok} $summary")
+            if (connectionAttemptId != attempt || !SettingsStore.debugLogEnabled || !carWithLinkHudFallbackAllowed) return@launch
+            val vdCmd = "timeout 2 dumpsys -t 2 display | grep -E 'DisplayDeviceInfo\\{.*VIRTUAL' | head -n 8"
+            val winCmd = """timeout 2 dumpsys -t 2 window displays | awk '/Display: mDisplayId=/{id=${'$'}0; gsub(/.*mDisplayId=/, "", id); gsub(/[^0-9].*/, "", id); keep=(id+0 > 0)} keep && /Display: mDisplayId=|mCurrentFocus=Window\{.*(com\.autonavi\.minimap|com\.oplus\.ocar)|mImeWindow=|type=ime/{print}' | head -n 20"""
+            val amapCmd = """timeout 2 dumpsys -t 2 window windows | awk '/Window #[0-9]+ Window\{.*com\.autonavi\.minimap/{n=18} n>0{if(${'$'}0 ~ /Window #|mDisplayId=|mHasSurface=|isOnScreen=|isVisible=|mObscured=/) print; n--}' | head -n 24"""
+            val vd = ShizukuTools.exec(vdCmd, timeoutMs = 3_000)
+            val win = ShizukuTools.exec(winCmd, timeoutMs = 3_000)
+            val amap = ShizukuTools.exec(amapCmd, timeoutMs = 3_000)
+            if (connectionAttemptId != attempt || !SettingsStore.debugLogEnabled || !carWithLinkHudFallbackAllowed) return@launch
+            fun compact(res: io.github.hypercar.shizuku.ExecResult) =
+                res.out.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" | ").take(600)
+            log("CARWITH-MAP-DIAG[VD]: ok=${vd.ok} ${compact(vd)}")
+            log("CARWITH-MAP-DIAG[WIN]: ok=${win.ok} ${compact(win)}")
+            log("CARWITH-MAP-DIAG[AMAP]: ok=${amap.ok} ${compact(amap)}")
         }
     }
 
@@ -6617,6 +6622,9 @@ object HyperCarRepo {
                     )
                     // The source service already receives and caches independently.
                     val ctx = appContext()
+                    if (carWithLinkHudFallbackAllowed) {
+                        log("CARPLUS-CAP: profile=${headUnitProfile.protocolProfileId} source=$sessionCarSource provider=${carWithEntries.provider(connectionAttemptId)} hud=$hudNavigationAllowed linkFallback=$carWithLinkHudFallbackAllowed instrument=$carWithInstrumentMapAllowed shizuku=${ShizukuTools.isReady} shellBound=${io.github.hypercar.spike.SpikeShell.userServiceBinder != null}")
+                    }
                     if (ctx != null && carWithInstrumentMapAllowed) {
                         io.github.hypercar.core.CarWithInstrumentMap.refresh()
                     }

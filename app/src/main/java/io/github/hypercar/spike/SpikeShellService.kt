@@ -656,9 +656,13 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                     allowUnfocusedMap = true, allowPhoneMapActivity = source.isOppo) {
                     owner.isBinderAlive && ShellCarWithMap.matches(ctx, source)
                 }
-            } catch (_: Exception) { null }
-            catch (_: LinkageError) { null }
-            finally { android.os.Binder.restoreCallingIdentity(token) }
+            } catch (error: Exception) {
+                ShellInstrumentMap.noteFailure("exception", source.id, error.cause?.javaClass?.simpleName ?: error.javaClass.simpleName)
+                null
+            } catch (error: LinkageError) {
+                ShellInstrumentMap.noteFailure("linkage", source.id, error.javaClass.simpleName)
+                null
+            } finally { android.os.Binder.restoreCallingIdentity(token) }
         }
     }
 

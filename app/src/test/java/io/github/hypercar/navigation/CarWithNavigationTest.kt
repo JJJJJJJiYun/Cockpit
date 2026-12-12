@@ -111,7 +111,27 @@ class CarWithNavigationTest {
         assertNull(s.snapshot(100_001))
     }
 
-    @Test fun oppoCarPlusFallsBackToLinkHudWhenCarLifeTurnIsAbsent() {
+    private fun tlvFields(frame: Iap2Csm.Frame) = Iap2Csm.parseParams(frame.body).associate { it.id to it.value }
+
+    private fun u32(bytes: ByteArray?): Long {
+        assertNotNull(bytes)
+        assertEquals(4, bytes!!.size)
+        return ((bytes[0].toLong() and 0xff) shl 24) or
+            ((bytes[1].toLong() and 0xff) shl 16) or
+            ((bytes[2].toLong() and 0xff) shl 8) or
+            (bytes[3].toLong() and 0xff)
+    }
+
+    private fun u64(bytes: ByteArray?): Long {
+        assertNotNull(bytes)
+        assertEquals(8, bytes!!.size)
+        var value = 0L
+        for (b in bytes) value = (value shl 8) or (b.toLong() and 0xff)
+        return value
+    }
+
+    @Test fun oppoCarPlusArbiterFallsBackToLinkOnlyWhenAllowed() {
+        val arbiter = CarWithLinkFallbackArbiter()
         val direct = CarWithCueMapper.map(2, 7, 120, "人民路")!!.copy(routeGeneration = 11L)
         val link = NavigationCue(
             instruction = "右转 科技路",
@@ -124,45 +144,46 @@ class CarWithNavigationTest {
             lanes = listOf(NavigationLane(0, true, 0)),
             routeGeneration = 22L,
         )
-        assertEquals(direct, resolveCarWithHudSnapshot(direct, allowLinkFallback = true) { link })
-        assertEquals(link, resolveCarWithHudSnapshot(null, allowLinkFallback = true) { link })
-        assertNull(resolveCarWithHudSnapshot(null, allowLinkFallback = false) {
+        assertNull(arbiter.resolveSnapshot(null, allowLinkFallback = false, linkCueProvider = {
+            error("fallback must not run when disallowed")
+        }))
+        assertNull(arbiter.resolveOwnedRouteGeneration(null, allowLinkFallback = false) {
             error("fallback must not run when disallowed")
         })
-        assertEquals(11L, resolveCarWithOwnedRouteGeneration(11L, allowLinkFallback = true) { 22L })
-        assertEquals(22L, resolveCarWithOwnedRouteGeneration(null, allowLinkFallback = true) { 22L })
-        assertNull(resolveCarWithOwnedRouteGeneration(null, allowLinkFallback = false) {
-            error("fallback must not run when disallowed")
-        })
+        val fallbackCue = arbiter.resolveSnapshot(null, allowLinkFallback = true, linkCueProvider = { link }, linkOwnedGenerationProvider = { 22L })!!
+        assertEquals(2, fallbackCue.maneuver)
+        assertNotNull(fallbackCue.routeGeneration)
+        val directCue = arbiter.resolveSnapshot(direct, allowLinkFallback = true, linkCueProvider = { link }, linkOwnedGenerationProvider = { 22L })!!
+        assertEquals("CarWith", directCue.sourceName)
+        assertEquals(fallbackCue.routeGeneration, directCue.routeGeneration)
     }
 
-    @Test fun oppoCarPlusEndToEndLinkFallbackDrivesBmwHudAndClusterRouteLifecycle() {
-        val carWith = CarWithNavigationState().also { it.begin() }
+    @Test fun carLifeCancelAndResetSuppressOldLinkAndKeepGenerationMonotonic() {
+        val carWith = CarWithNavigationState()
+        val carWithToken = carWith.begin()
         val link = AmapLinkNavigationState(wallClockMillis = { 1_700_000_000_000L })
-        val token = link.begin()
+        val linkToken = link.begin()
         val noNotification = ClusterRouteObservation(null, null, null)
-        val clusterRoute = CarWithClusterRoute()
+        val arbiter = CarWithLinkFallbackArbiter()
         val hud = RouteGuidanceSession {}
         hud.declareReceiveSupport(true, laneGuidanceSupported = true, maneuverTextLimits = mapOf(
             42 to Iap2Messages.GuidanceTextLimits(null, null, null, maneuverCapacity = 2),
         ))
         hud.handle(Iap2Csm.Frame(0x5200, Iap2Csm.u16(0, 42)))
 
-        fun sample(now: Long): NavigationCue? = resolveCarWithHudSnapshot(carWith.snapshot(now), allowLinkFallback = true) {
-            link.hudSnapshot(now, noNotification)
-        }
-        fun routeGen(now: Long): Long? = resolveCarWithOwnedRouteGeneration(carWith.ownedRouteGeneration(now), allowLinkFallback = true) {
-            link.ownedRouteGeneration(now, noNotification)
-        }
+        fun sample(now: Long): NavigationCue? = arbiter.resolveSnapshot(
+            directCue = carWith.snapshot(now, link.clusterRoute(now), allowRouteContinuity = true),
+            allowLinkFallback = true,
+            linkCueProvider = { link.hudSnapshot(now, noNotification) },
+            linkOwnedGenerationProvider = { link.ownedRouteGeneration(now, noNotification) },
+        )
+        fun routeGen(now: Long): Long? = arbiter.resolveOwnedRouteGeneration(
+            directGeneration = carWith.ownedRouteGeneration(now),
+            allowLinkFallback = true,
+            linkGenerationProvider = { link.ownedRouteGeneration(now, noNotification) },
+        )
 
-        // Before navigation starts: neither HUD nor cluster map activates.
-        assertNull(sample(1_000))
-        assertNull(routeGen(1_000))
-        assertFalse(clusterRoute.update(sample(1_000)).active)
-
-        // AMap Link pushes route plan (type=2), turn guidance (type=4), and lanes (type=14).
-        val plan = JSONObject("""{"highlightRoute":88,"info":{"88":{"segmentInfo":[{"iconType":3,"length":200},{"iconType":2,"length":150}]}}}""")
-        assertTrue(link.accept(token, 2, plan, 2_000))
+        // 1. Link starts full navigation.
         val turn = JSONObject()
             .put("curManeuverID", 3)
             .put("segmentRemainDist", 120)
@@ -170,37 +191,164 @@ class CarWithNavigationTest {
             .put("routeRemainTime", 420)
             .put("curRouteName", "深南大道")
             .put("nextRouteName", "科技南路")
+        assertTrue(link.accept(linkToken, 4, turn, 2_400))
+        val firstCue = sample(2_400)!!
+        val firstGen = firstCue.routeGeneration!!
+        assertEquals(firstGen, routeGen(2_400))
+        assertTrue(hud.updates(2_400, true, firstCue).any { it.messageId == 0x5201 && tlvFields(it)[1]?.contentEquals(byteArrayOf(1)) == true })
+
+        // 2. CarLife starts sending turns on the same logical trip: published generation stays stable (no jump/regression).
+        val directTurn = CarWithCueMapper.map(2, 3, 115, "科技南路")!!
+        assertTrue(carWith.update(carWithToken, directTurn, 3_600, startsRoute = true))
+        val directCue = sample(3_600)!!
+        assertEquals("CarWith", directCue.sourceName)
+        assertEquals(firstGen, directCue.routeGeneration)
+        assertEquals(firstGen, routeGen(3_600))
+
+        // 3. CarLife explicitly cancels (action=3): old Link route must NOT revive even though Link has not sent type=200 yet.
+        assertTrue(carWith.update(carWithToken, CarWithCueMapper.map(3, null, null, ""), 6_100))
+        arbiter.onCarLifeRouteEnded(link.ownedRouteGeneration(6_100, noNotification))
+        assertNull(sample(6_200))
+        assertNull(routeGen(6_200))
+        val stopFrames = hud.updates(6_200, true, sample(6_200))
+        assertTrue("expected inactive 0x5201 after cancel", stopFrames.any { it.messageId == 0x5201 && tlvFields(it)[1]?.contentEquals(byteArrayOf(0)) == true })
+
+        // 4. Subsequent CarLife reset also keeps old Link suppressed.
+        carWith.reset(carWithToken)
+        arbiter.onCarLifeRouteEnded(link.ownedRouteGeneration(7_300, noNotification))
+        assertNull(sample(7_300))
+        assertNull(routeGen(7_300))
+
+        // 5. Link finally ends (type=200), then a brand-new Link route starts later: generation must strictly increase.
+        assertTrue(link.accept(linkToken, 200, JSONObject().put("action", 0).put("isArrived", false), 9_500))
+        assertNull(sample(9_600))
+        assertTrue(link.accept(linkToken, 4, JSONObject(turn.toString()).put("segmentRemainDist", 260), 12_000))
+        val secondCue = sample(12_100)!!
+        val secondGen = secondCue.routeGeneration!!
+        assertTrue("expected monotonic generation > $firstGen, got $secondGen", secondGen > firstGen)
+        assertEquals(secondGen, routeGen(12_100))
+    }
+
+    @Test fun incompleteCarLifeTurnDoesNotStarveValidAmapLink() {
+        val carWith = CarWithNavigationState()
+        val carWithToken = carWith.begin()
+        val link = AmapLinkNavigationState(wallClockMillis = { 1_700_000_000_000L })
+        val linkToken = link.begin()
+        val noNotification = ClusterRouteObservation(null, null, null)
+        val arbiter = CarWithLinkFallbackArbiter()
+
+        val turn = JSONObject()
+            .put("curManeuverID", 2)
+            .put("segmentRemainDist", 95)
+            .put("routeRemainDist", 2100)
+            .put("routeRemainTime", 240)
+            .put("nextRouteName", "滨海大道")
+        assertTrue(link.accept(linkToken, 4, turn, 1_000))
+        val initialGen = arbiter.resolveSnapshot(carWith.snapshot(1_000), true,
+            { link.hudSnapshot(1_000, noNotification) }, { link.ownedRouteGeneration(1_000, noNotification) })!!.routeGeneration!!
+
+        // CarLife emits an unknown turn (turn=99 -> maneuver=null): Link must keep driving HUD without going inactive.
+        val unknownTurn = CarWithCueMapper.map(2, 99, 90, "滨海大道")!!
+        assertNull(unknownTurn.maneuver)
+        assertTrue(carWith.update(carWithToken, unknownTurn, 1_500))
+        val kept = arbiter.resolveSnapshot(carWith.snapshot(1_500), true,
+            { link.hudSnapshot(1_500, noNotification) }, { link.ownedRouteGeneration(1_500, noNotification) })!!
+        assertEquals(1, kept.maneuver) // LEFT from AMap Link
+        assertEquals(initialGen, kept.routeGeneration)
+        assertEquals(2100L, kept.remainingDistanceMeters)
+
+        // Once CarLife sends a valid turn, direct takes over with the same monotonic generation.
+        val validDirect = CarWithCueMapper.map(2, 7, 85, "滨海大道")!!
+        assertTrue(carWith.update(carWithToken, validDirect, 2_000))
+        val promoted = arbiter.resolveSnapshot(carWith.snapshot(2_000), true,
+            { link.hudSnapshot(2_000, noNotification) }, { link.ownedRouteGeneration(2_000, noNotification) })!!
+        assertEquals("CarWith", promoted.sourceName)
+        assertEquals(1, promoted.maneuver)
+        assertEquals(initialGen, promoted.routeGeneration)
+    }
+
+    @Test fun oppoCarPlusEndToEndBmwQueuedUpdatesVerifyLaneGrantTlvFieldsAndExpiry() {
+        val carWith = CarWithNavigationState().also { it.begin() }
+        val link = AmapLinkNavigationState(wallClockMillis = { 1_700_000_000_000L })
+        val token = link.begin()
+        val noNotification = ClusterRouteObservation(null, null, null)
+        val arbiter = CarWithLinkFallbackArbiter()
+        val clusterRoute = CarWithClusterRoute()
+        val hud = RouteGuidanceSession {}
+        hud.declareReceiveSupport(true, laneGuidanceSupported = true, maneuverTextLimits = mapOf(
+            42 to Iap2Messages.GuidanceTextLimits(null, null, null, maneuverCapacity = 2),
+        ))
+        hud.handle(Iap2Csm.Frame(0x5200, Iap2Csm.u16(0, 42)))
+
+        fun sample(now: Long): NavigationCue? = arbiter.resolveSnapshot(
+            directCue = carWith.snapshot(now),
+            allowLinkFallback = true,
+            linkCueProvider = { link.hudSnapshot(now, noNotification) },
+            linkOwnedGenerationProvider = { link.ownedRouteGeneration(now, noNotification) },
+        )
+        fun routeGen(now: Long): Long? = arbiter.resolveOwnedRouteGeneration(
+            directGeneration = carWith.ownedRouteGeneration(now),
+            allowLinkFallback = true,
+            linkGenerationProvider = { link.ownedRouteGeneration(now, noNotification) },
+        )
+
+        // Before navigation starts: neither HUD nor cluster map activates.
+        assertNull(sample(1_000))
+        assertNull(routeGen(1_000))
+        assertFalse(clusterRoute.update(sample(1_000)).active)
+
+        // Feed raw JSON through LinkPayload -> AmapLinkNavigationState.
+        val payload = LinkPayload()
+        val planRaw = payload.accept("""{"highlightRoute":88,"info":{"88":{"segmentInfo":[{"iconType":3,"length":200},{"iconType":2,"length":150}]}}}""", 2_000)!!
+        assertTrue(link.accept(token, 2, JSONObject(planRaw), 2_000))
+        val turnRaw = payload.accept(JSONObject()
+            .put("curManeuverID", 3)
+            .put("segmentRemainDist", 120)
+            .put("routeRemainDist", 3500)
+            .put("routeRemainTime", 420)
+            .put("curRouteName", "深南大道")
+            .put("nextRouteName", "科技南路")
             .put("pathID", 88)
-            .put("curSegIdx", 0)
-        assertTrue(link.accept(token, 4, turn, 2_100))
-        val lanes = JSONObject("""{"laneCount":2,"backLane":[0,2],"frontLane":[255,2]}""")
-        assertTrue(link.accept(token, 14, lanes, 2_150))
+            .put("curSegIdx", 0).toString(), 2_100)!!
+        assertTrue(link.accept(token, 4, JSONObject(turnRaw), 2_100))
+        val lanesRaw = payload.accept("""{"laneCount":2,"backLane":[0,2],"frontLane":[255,2]}""", 2_150)!!
+        assertTrue(link.accept(token, 14, JSONObject(lanesRaw), 2_150))
 
         val activeCue = sample(2_200)!!
-        assertEquals(1, activeCue.state)
-        assertEquals(2, activeCue.maneuver) // RIGHT
-        assertEquals(120L, activeCue.distanceMeters)
-        assertEquals(3500L, activeCue.remainingDistanceMeters)
-        assertEquals(1_700_000_420L, activeCue.estimatedArrivalEpochSeconds)
-        assertEquals(2, activeCue.lanes.size)
-        assertEquals(1, activeCue.upcomingManeuver?.maneuver) // LEFT preview
+        assertTrue(clusterRoute.update(activeCue).active)
         assertNotNull(routeGen(2_200))
 
-        val activeCluster = clusterRoute.update(activeCue)
-        assertTrue(activeCluster.active)
-        val hudFrames = hud.updates(2_200, true, activeCue)
-        val ids = hudFrames.map { it.messageId }
-        assertTrue("expected maneuver frames 0x5202, got $ids", ids.count { it == 0x5202 } == 2)
-        assertTrue("expected lane frame 0x5204, got $ids", 0x5204 in ids)
-        assertTrue("expected route guidance frame 0x5201, got $ids", 0x5201 in ids)
+        // Real BMW queuedUpdates(): lane table 0x5204 is written first under lane grant before 0x5201 references it.
+        var grantToken: Long? = null
+        val firstQueued = hud.queuedUpdates(2_200, true, activeCue, laneGrant = { grantToken })
+        assertEquals(listOf(0x5202, 0x5202, 0x5201), firstQueued.map { it.frame.messageId })
+        firstQueued.forEach { it.commitStart?.invoke(); it.onWritten?.invoke() }
 
-        // Navigation ends (type=200): HUD stops, cluster map deactivates, route ownership clears.
-        assertTrue(link.accept(token, 200, JSONObject().put("action", 0).put("isArrived", false), 5_000))
-        val endedCue = sample(5_100)!!
-        assertEquals(0, endedCue.state)
-        assertNull(routeGen(5_100))
-        assertFalse(clusterRoute.update(endedCue).active)
-        val stopFrames = hud.updates(5_100, true, endedCue)
-        assertTrue("expected stop frame 0x5201", stopFrames.any { it.messageId == 0x5201 })
+        val first5201 = tlvFields(firstQueued.last().frame)
+        assertArrayEquals(byteArrayOf(1), first5201[0x01]) // state = active
+        assertEquals(1_700_000_420L, u64(first5201[0x05])) // ETA epoch seconds
+        assertEquals(420L, u64(first5201[0x06])) // remaining time seconds
+        assertEquals(3500L, u32(first5201[0x07])) // total remaining meters
+        assertEquals(120L, u32(first5201[0x0a])) // next maneuver distance
+        assertArrayEquals(byteArrayOf(0, 0, 0, 1), first5201[0x0d]) // 2 maneuver slots (current + preview)
+        assertFalse("lane reference must not appear before 0x5204 is written", first5201.containsKey(0x10))
+
+        // Once lane grant is enabled, queuedUpdates emits 0x5204 first, then references it after commit.
+        grantToken = 1L
+        val laneBatch = hud.queuedUpdates(3_300, true, activeCue, laneGrant = { grantToken })
+        assertEquals(listOf(0x5204), laneBatch.map { it.frame.messageId })
+        laneBatch.forEach { it.commitStart?.invoke(); it.onWritten?.invoke() }
+
+        val afterLaneBatch = hud.queuedUpdates(4_400, true, activeCue, laneGrant = { grantToken })
+        val postLane5201 = afterLaneBatch.last { it.frame.messageId == 0x5201 }
+        assertTrue("0x5201 should reference lane guidance after 0x5204 commit", tlvFields(postLane5201.frame).containsKey(0x10))
+        afterLaneBatch.forEach { it.commitStart?.invoke(); it.onWritten?.invoke() }
+
+        // 15s guidance staleness clears HUD arrows while keeping route ownership during 45s grace; after 45s ownership ends.
+        val staleCue = sample(18_000)!!
+        assertEquals(0, staleCue.state)
+        assertNotNull(routeGen(18_000))
+        assertFalse(clusterRoute.update(staleCue).active)
+        assertNull(routeGen(48_000))
     }
 }

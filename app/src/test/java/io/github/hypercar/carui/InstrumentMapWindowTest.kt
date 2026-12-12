@@ -111,4 +111,31 @@ class InstrumentMapWindowTest {
         assertNull(instrumentMapWindow(phoneMap.replace("NewMapActivity", "SearchActivity").lineSequence(), 12, allowPhoneMapActivity = true))
         assertNull(instrumentMapWindow("$phoneMap\nInsetsSource id=3 type=ime visible=true".lineSequence(), 12, allowPhoneMapActivity = true))
     }
+
+    @Test fun focusedSearchActivityOrVisibleNonMapAmapOverlayBlocksVisibleMapFallback() {
+        val searchFocused = "$card\nmCurrentFocus=Window{abc99 u0 com.autonavi.minimap/com.autonavi.map.activity.SearchActivity}\nmImeWindow=null"
+        var visibleFallbackCalled = false
+        assertNull(instrumentMapWindow(searchFocused.lineSequence(), 12, allowPhoneMapActivity = true) {
+            visibleFallbackCalled = true
+            InstrumentMapWindow("bg1", 0)
+        })
+        assertFalse("visibleMap fallback must not be used when another AMap activity owns focus", visibleFallbackCalled)
+
+        val visibleMapPlusPopup = """
+            Window #0 Window{a111 u0 com.autonavi.minimap/com.autonavi.map.activity.SearchActivity}:
+              mDisplayId=12 mSession=Session{1 123:u0a314}
+              mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false
+              isOnScreen=true
+              isVisible=true
+            Window #1 Window{b123 u0 com.autonavi.minimap/com.autonavi.map.activity.NewMapActivity}:
+              mDisplayId=12 mSession=Session{1 123:u0a314}
+              mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false
+              isOnScreen=true
+              isVisible=true
+        """.trimIndent()
+        assertNull(visibleInstrumentMapWindow(visibleMapPlusPopup.lines(), 12, allowPhoneMapActivity = true))
+
+        val visibleMapWithHiddenOverlay = visibleMapPlusPopup.replaceFirst("isVisible=true", "isVisible=false")
+        assertEquals(InstrumentMapWindow("b123", 0), visibleInstrumentMapWindow(visibleMapWithHiddenOverlay.lines(), 12, allowPhoneMapActivity = true))
+    }
 }

@@ -7,7 +7,9 @@ import android.hardware.HardwareBuffer
 import android.os.Build
 import android.os.IBinder
 import android.os.SharedMemory
+import android.os.SystemClock
 import android.os.UserHandle
+import android.util.Log
 import android.view.SurfaceControl
 import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.carui.instrumentMapWindow
@@ -16,30 +18,58 @@ import io.github.hypercar.carui.visibleInstrumentMapWindow
 
 /** No composed-display readback: SurfaceFlinger filters by UID during composition. */
 internal object ShellInstrumentMap {
+    private const val TAG = "HyperCar-InstrumentMap"
+    @Volatile private var nextFailureLogAt = 0L
+
+    internal fun noteFailure(stage: String, displayId: Int, detail: String? = null) {
+        val now = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        if (now > 0L && now < nextFailureLogAt) return
+        if (now > 0L) nextFailureLogAt = now + 10_000L
+        runCatching {
+            val suffix = detail?.let { " detail=$it" }.orEmpty()
+            Log.w(TAG, "capture_failed stage=$stage display=$displayId$suffix")
+        }
+    }
+
     fun capture(
         context: Context, id: Int, width: Int, height: Int, maxWidth: Int, maxHeight: Int,
         pixels: SharedMemory, allowUnfocusedMap: Boolean = false,
         allowPhoneMapActivity: Boolean = false, bound: () -> Boolean,
     ): IntArray? {
         if (!bound() || maxWidth !in 1..960 || maxHeight !in 1..540 ||
-            width !in 1..16384 || height !in 1..16384 || pixels.size != maxWidth * maxHeight * 4) return null
+            width !in 1..16384 || height !in 1..16384 || pixels.size != maxWidth * maxHeight * 4) {
+            noteFailure("bounds_or_unbound", id)
+            return null
+        }
         val pkg = MapProvider.AMAP.packageName
         val pm = context.packageManager
         val uid = pm.getApplicationInfo(pkg, 0).uid
         // Shared UIDs cannot distinguish other packages' layers.
-        if (uid < android.os.Process.FIRST_APPLICATION_UID || pm.getPackagesForUid(uid)?.singleOrNull() != pkg) return null
+        if (uid < android.os.Process.FIRST_APPLICATION_UID || pm.getPackagesForUid(uid)?.singleOrNull() != pkg) {
+            noteFailure("amap_uid", id)
+            return null
+        }
         val user = UserHandle::class.java.getMethod("getUserId", Int::class.javaPrimitiveType).invoke(null, uid) as Int
         val scale = minOf(maxWidth.toFloat() / width, maxHeight.toFloat() / height)
         return readInstrumentMap(uid, user,
-            window = { mapWindow(id, allowUnfocusedMap, allowPhoneMapActivity)?.takeIf { bound() } },
+            window = {
+                mapWindow(id, allowUnfocusedMap, allowPhoneMapActivity)?.takeIf { bound() }
+                    ?: run { noteFailure("window_rejected", id); null }
+            },
             captureUid = { ownerUid -> captureLayers(id, width, height, maxWidth, maxHeight, scale, ownerUid) },
             publish = publish@{ image ->
-                if (image.rowBytes != image.width * 4) return@publish null
+                if (image.rowBytes != image.width * 4) {
+                    noteFailure("row_bytes", id)
+                    return@publish null
+                }
                 val buffer = pixels.mapReadWrite()
                 try {
                     image.copyPixelsToBuffer(buffer)
                     buffer.flip()
-                    if (!hasMapPixels(buffer.asIntBuffer())) return@publish null
+                    if (!hasMapPixels(buffer.asIntBuffer())) {
+                        noteFailure("blank_pixels", id)
+                        return@publish null
+                    }
                 } finally { SharedMemory.unmap(buffer) }
                 intArrayOf(image.width, image.height)
             }, release = Bitmap::recycle)
@@ -74,25 +104,43 @@ internal object ShellInstrumentMap {
         try {
             val created = windowApi.getMethod("mirrorDisplay", Int::class.javaPrimitiveType, surfaceType)
                 .invoke(wm, id, mirror)
-            if (created != true || !mirror.isValid) return null
+            if (created != true || !mirror.isValid) {
+                noteFailure("mirror_failed", id)
+                return null
+            }
             val argsType = if (Build.VERSION.SDK_INT < 34) Class.forName("android.view.SurfaceControl\$LayerCaptureArgs")
                 else try { Class.forName("android.window.ScreenCaptureInternal\$LayerCaptureArgs") }
                 catch (_: ClassNotFoundException) { Class.forName("android.window.ScreenCapture\$LayerCaptureArgs") }
-            val api = argsType.declaringClass ?: return null
+            val api = argsType.declaringClass ?: run { noteFailure("api_missing", id); return null }
             val builderType = Class.forName(argsType.name + "\$Builder")
             val builder = builderType.getConstructor(surfaceType).newInstance(mirror)
             builderType.getMethod("setSourceCrop", Rect::class.java).invoke(builder, Rect(0, 0, w, h))
             builderType.getMethod("setFrameScale", Float::class.javaPrimitiveType).invoke(builder, scale)
             val args = filteredArgs(builder, uid)
             val capture = api.getMethod("captureLayers", argsType)
-            val shot = captureLatchedMirror { capture.invoke(null, args) } ?: return null
+            val shot = captureLatchedMirror { capture.invoke(null, args) } ?: run {
+                noteFailure("capture_null", id, "api=${api.simpleName}")
+                return null
+            }
             val shotType = shot.javaClass
-            val buffer = shotType.getMethod("getHardwareBuffer").invoke(shot) as? HardwareBuffer ?: return null
+            val buffer = shotType.getMethod("getHardwareBuffer").invoke(shot) as? HardwareBuffer ?: run {
+                noteFailure("buffer_null", id)
+                return null
+            }
             buffer.use {
                 if (buffer.width !in 1..maxW || buffer.height !in 1..maxH ||
-                    kotlin.math.abs(buffer.width - w * scale) > 1f || kotlin.math.abs(buffer.height - h * scale) > 1f ||
-                    shotType.getMethod("containsSecureLayers").invoke(shot) != false) return null
-                val image = shotType.getMethod("asBitmap").invoke(shot) as? Bitmap ?: return null
+                    kotlin.math.abs(buffer.width - w * scale) > 1f || kotlin.math.abs(buffer.height - h * scale) > 1f) {
+                    noteFailure("buffer_size", id, "${buffer.width}x${buffer.height}")
+                    return null
+                }
+                if (shotType.getMethod("containsSecureLayers").invoke(shot) != false) {
+                    noteFailure("secure_layer", id)
+                    return null
+                }
+                val image = shotType.getMethod("asBitmap").invoke(shot) as? Bitmap ?: run {
+                    noteFailure("bitmap_null", id)
+                    return null
+                }
                 try { return image.copy(Bitmap.Config.ARGB_8888, false) } finally { image.recycle() }
             }
         } finally { mirror.release() }
