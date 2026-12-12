@@ -653,7 +653,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             val token = android.os.Binder.clearCallingIdentity()
             try {
                 ShellInstrumentMap.capture(ctx, source.id, source.width, source.height, maxWidth, maxHeight, memory,
-                    allowUnfocusedMap = true) {
+                    allowUnfocusedMap = true, allowPhoneMapActivity = source.isOppo) {
                     owner.isBinderAlive && ShellCarWithMap.matches(ctx, source)
                 }
             } catch (_: Exception) { null }

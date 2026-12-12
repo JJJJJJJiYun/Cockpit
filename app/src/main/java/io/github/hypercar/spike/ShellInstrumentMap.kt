@@ -18,7 +18,8 @@ import io.github.hypercar.carui.visibleInstrumentMapWindow
 internal object ShellInstrumentMap {
     fun capture(
         context: Context, id: Int, width: Int, height: Int, maxWidth: Int, maxHeight: Int,
-        pixels: SharedMemory, allowUnfocusedMap: Boolean = false, bound: () -> Boolean,
+        pixels: SharedMemory, allowUnfocusedMap: Boolean = false,
+        allowPhoneMapActivity: Boolean = false, bound: () -> Boolean,
     ): IntArray? {
         if (!bound() || maxWidth !in 1..960 || maxHeight !in 1..540 ||
             width !in 1..16384 || height !in 1..16384 || pixels.size != maxWidth * maxHeight * 4) return null
@@ -30,7 +31,7 @@ internal object ShellInstrumentMap {
         val user = UserHandle::class.java.getMethod("getUserId", Int::class.javaPrimitiveType).invoke(null, uid) as Int
         val scale = minOf(maxWidth.toFloat() / width, maxHeight.toFloat() / height)
         return readInstrumentMap(uid, user,
-            window = { mapWindow(id, allowUnfocusedMap)?.takeIf { bound() } },
+            window = { mapWindow(id, allowUnfocusedMap, allowPhoneMapActivity)?.takeIf { bound() } },
             captureUid = { ownerUid -> captureLayers(id, width, height, maxWidth, maxHeight, scale, ownerUid) },
             publish = publish@{ image ->
                 if (image.rowBytes != image.width * 4) return@publish null
@@ -44,10 +45,12 @@ internal object ShellInstrumentMap {
             }, release = Bitmap::recycle)
     }
 
-    private fun mapWindow(id: Int, allowUnfocusedMap: Boolean): io.github.hypercar.carui.InstrumentMapWindow? {
+    private fun mapWindow(id: Int, allowUnfocusedMap: Boolean, allowPhoneMapActivity: Boolean): io.github.hypercar.carui.InstrumentMapWindow? {
         val displays = windowDump("displays") ?: return null
-        return instrumentMapWindow(displays.asSequence(), id) {
-            if (allowUnfocusedMap) windowDump("windows")?.let { visibleInstrumentMapWindow(it, id) } else null
+        return instrumentMapWindow(displays.asSequence(), id, allowPhoneMapActivity = allowPhoneMapActivity) {
+            if (allowUnfocusedMap) windowDump("windows")?.let {
+                visibleInstrumentMapWindow(it, id, allowPhoneMapActivity = allowPhoneMapActivity)
+            } else null
         }
     }
 

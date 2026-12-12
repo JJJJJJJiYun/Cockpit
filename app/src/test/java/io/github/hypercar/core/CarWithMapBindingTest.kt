@@ -49,4 +49,19 @@ class CarWithMapBindingTest {
         assertFalse(state.isCurrent(before))
         assertNotEquals(before.generation, after.generation)
     }
+
+    @Test fun acceptsOppoCarPlusVirtualDisplaysAndRejectsInvalidOppoMetadata() {
+        val oppoAppUid = wire(name = "CarPlusVirtualDisplay", owner = "com.oplus.ocar")
+        val oppoSysUid = wire(name = "OCarDisplay", owner = "com.oplus.ocar").also { it[3] = "1000" }
+        assertNotNull(CarWithMapIdentity.parse(oppoAppUid))
+        assertNotNull(CarWithMapIdentity.parse(oppoSysUid))
+        assertNull(CarWithMapIdentity.parse(wire(name = "", owner = "com.oplus.ocar")))
+        assertNull(CarWithMapIdentity.parse(wire(name = "OCarDisplay", owner = "com.oplus.ocar", type = "1")))
+        assertNull(CarWithMapIdentity.parse(wire(name = "OCarDisplay", owner = "com.oplus.ocar").also { it[3] = "2000" }))
+
+        val observed = CarWithMapObservation.parse(oppoAppUid + "focused")
+        assertEquals("com.oplus.ocar", observed.source?.ownerPackage)
+        assertEquals(true, observed.focused)
+        assertEquals("virtual:carlink,17", observed.parentId)
+    }
 }

@@ -103,4 +103,12 @@ class InstrumentMapWindowTest {
             assertTrue(released)
         }
     }
+
+    @Test fun phoneAmapActivityRequiresExplicitOptInAndStillRejectsSearchAndIme() {
+        val phoneMap = "$card\nmCurrentFocus=Window{abc23 u0 com.autonavi.minimap/com.autonavi.map.activity.NewMapActivity}\nmImeWindow=null"
+        assertNull(instrumentMapWindow(phoneMap.lineSequence(), 12))
+        assertEquals(InstrumentMapWindow("abc23", 0), instrumentMapWindow(phoneMap.lineSequence(), 12, allowPhoneMapActivity = true))
+        assertNull(instrumentMapWindow(phoneMap.replace("NewMapActivity", "SearchActivity").lineSequence(), 12, allowPhoneMapActivity = true))
+        assertNull(instrumentMapWindow("$phoneMap\nInsetsSource id=3 type=ime visible=true".lineSequence(), 12, allowPhoneMapActivity = true))
+    }
 }

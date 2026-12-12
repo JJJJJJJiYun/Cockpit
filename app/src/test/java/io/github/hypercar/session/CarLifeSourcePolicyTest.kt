@@ -6,12 +6,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
-    @Test fun onlyXiaomiCarWithCanOfferItsPrivateInstrumentMap() {
+    @Test fun xiaomiCarWithAndOppoCarPlusCanOfferInstrumentMap() {
         assertTrue(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Xiaomi))
-        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Oppo))
+        assertTrue(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", null))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("system_carlife", CarWithSourceProvider.Xiaomi))
+        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("system_carlife", CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("car_ui", CarWithSourceProvider.Xiaomi))
+    }
+
+    @Test fun onlyOppoCarPlusFallsBackToAmapLinkForHudGuidance() {
+        assertTrue(CarLifeSourcePolicy.allowsHudLinkFallback("carwith", CarWithSourceProvider.Oppo))
+        assertFalse(CarLifeSourcePolicy.allowsHudLinkFallback("carwith", CarWithSourceProvider.Xiaomi))
+        assertFalse(CarLifeSourcePolicy.allowsHudLinkFallback("carwith", null))
+        assertFalse(CarLifeSourcePolicy.allowsHudLinkFallback("system_carlife", CarWithSourceProvider.Oppo))
+        assertFalse(CarLifeSourcePolicy.allowsHudLinkFallback("car_ui", CarWithSourceProvider.Oppo))
     }
 
     @Test fun profileFallbackKeepsItsOriginalCarLifeIdentityWhenTheDisplayLanguageChanges() {

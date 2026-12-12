@@ -106,4 +106,34 @@ class CarWithMapDisplaySelectionTest {
             (visibleMapWindow(12) + "\n" + visibleMapWindow(13)).lines()
         })
     }
+
+    @Test fun selectsOppoCarPlusVirtualDisplayForBothUcarAndPhoneAmapActivities() {
+        val oppo = CarWithMapIdentity(21, "virtual:ocar,1", "OCarVirtualDisplay", 10288, "com.oplus.ocar", 5, 1920, 1080)
+        val oppoMini = oppo.copy(id = 22, uniqueId = "virtual:ocar,2", name = "OCarCard", width = 800, height = 480)
+        assertEquals(listOf(oppo), listOf(oppo.id to DisplayInfo(oppo.ownerPackage, oppo)).mapNotNull { (id, info) ->
+            carWithMapIdentity(id, info)
+        })
+        val phoneMapDisplay = """
+            Display: mDisplayId=21
+            mCurrentFocus=Window{abc21 u0 com.autonavi.minimap/com.autonavi.map.activity.NewMapActivity}
+            InsetsSource type=ime visible=false
+        """.trimIndent()
+        val launcherDisplay = """
+            Display: mDisplayId=21
+            mCurrentFocus=Window{abc21 u0 com.oplus.ocar/com.oplus.ocar.CarlifeActivity}
+            InsetsSource type=ime visible=false
+        """.trimIndent()
+        val visiblePhoneMap = """
+            Window #0 Window{b123 u0 com.autonavi.minimap/com.autonavi.map.activity.NewMapActivity}:
+              mDisplayId=21 mSession=Session{1 123:u0a314}
+              mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false
+              isOnScreen=true
+              isVisible=true
+        """.trimIndent()
+        assertEquals(oppo, activeCarWithMapDisplay(listOf(oppo), phoneMapDisplay.lines()))
+        assertEquals(true, carWithForeground(listOf(oppo), phoneMapDisplay.lines()))
+        assertEquals(false, carWithForeground(listOf(oppo), launcherDisplay.lines()))
+        assertEquals(oppo, activeCarWithMapDisplay(listOf(oppo), launcherDisplay.lines()) { visiblePhoneMap.lines() })
+        assertEquals(true, carWithForeground(listOf(oppoMini, oppo), (display(22, false) + "\n" + phoneMapDisplay).lines()))
+    }
 }

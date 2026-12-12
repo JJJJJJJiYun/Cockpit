@@ -31,6 +31,8 @@ internal object CarWithInstrumentMap {
     @Volatile private var active = false
     @Volatile private var published: Binding? = null
     @Volatile private var nextProbe = 0L
+    private var emptyProbes = 0
+    private var loggedOppoDiagnostics = false
 
     init { clock.scheduleWithFixedDelay({ runCatching { probe() } }, 0, 100, TimeUnit.MILLISECONDS) }
 
@@ -59,6 +61,8 @@ internal object CarWithInstrumentMap {
             foreground.observe(null, null)
             state.clear()
             nextProbe = 0L
+            emptyProbes = 0
+            loggedOppoDiagnostics = false
         }
     }
 
@@ -116,11 +120,18 @@ internal object CarWithInstrumentMap {
                         if (published != null) HyperCarRepo.log("CARWITH-MAP: native map display no longer available")
                         published = null
                         state.clear()
+                        emptyProbes++
+                        if (!loggedOppoDiagnostics && emptyProbes >= 5 && HyperCarRepo.carWithLinkHudFallbackAllowed) {
+                            loggedOppoDiagnostics = true
+                            HyperCarRepo.logCarPlusMapDiscoveryDiagnostics()
+                        }
                     } else {
+                        emptyProbes = 0
                         val ticket = state.update(source, binder)
                         if (published?.ticket !== ticket) {
                             published = Binding(ticket)
-                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} name=${source.name} size=${source.width}x${source.height}")
+                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} owner=${source.ownerPackage} name=${source.name} size=${source.width}x${source.height}")
+                            HyperCarRepo.notifyCarWithMapDisplayReady()
                         }
                     }
                 }

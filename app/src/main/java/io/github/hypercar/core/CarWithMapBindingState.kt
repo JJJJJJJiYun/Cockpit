@@ -8,9 +8,15 @@ internal data class CarWithMapIdentity(
     val id: Int, val uniqueId: String, val name: String, val ownerUid: Int,
     val ownerPackage: String, val type: Int, val width: Int, val height: Int,
 ) {
+    val isXiaomi: Boolean get() = ownerPackage == XIAOMI_OWNER
+    val isOppo: Boolean get() = ownerPackage == OPPO_OWNER
     fun wire() = arrayOf(id.toString(), uniqueId, name, ownerUid.toString(), ownerPackage,
         type.toString(), width.toString(), height.toString())
     companion object {
+        internal const val XIAOMI_OWNER = "com.miui.carlink"
+        internal const val OPPO_OWNER = "com.oplus.ocar"
+        private val xiaomiDisplayNames = setOf("com.xiaomi.ucar.minimap", XIAOMI_OWNER)
+
         fun parse(fields: Array<String>?): CarWithMapIdentity? {
             if (fields == null || fields.size != 8) return null
             val id = fields[0].toIntOrNull() ?: return null
@@ -18,10 +24,16 @@ internal data class CarWithMapIdentity(
             val type = fields[5].toIntOrNull() ?: return null
             val w = fields[6].toIntOrNull() ?: return null
             val h = fields[7].toIntOrNull() ?: return null
-            if (id <= 0 || fields[1].isBlank() || fields[2] !in setOf("com.xiaomi.ucar.minimap", "com.miui.carlink") ||
-                fields[4] != "com.miui.carlink" || uid < 10000 || type != 5 ||
+            val owner = fields[4]
+            val name = fields[2]
+            val validOwnerAndName = when (owner) {
+                XIAOMI_OWNER -> name in xiaomiDisplayNames && uid >= 10000
+                OPPO_OWNER -> name.isNotBlank() && (uid == 1000 || uid >= 10000)
+                else -> false
+            }
+            if (id <= 0 || fields[1].isBlank() || !validOwnerAndName || type != 5 ||
                 w !in 1..16384 || h !in 1..16384) return null
-            return CarWithMapIdentity(id, fields[1], fields[2], uid, fields[4], type, w, h)
+            return CarWithMapIdentity(id, fields[1], name, uid, owner, type, w, h)
         }
     }
 }
@@ -35,7 +47,9 @@ internal data class CarWithMapObservation(
                 return CarWithMapObservation(null, true, fields[1])
             // Older shell services return just the capture identity.
             val source = CarWithMapIdentity.parse(if (fields?.size == 9) fields.copyOfRange(0, 8) else fields)
-            val parent = source?.takeIf { it.name == "com.miui.carlink" }?.uniqueId
+            val parent = source?.takeIf {
+                it.name == CarWithMapIdentity.XIAOMI_OWNER || it.isOppo
+            }?.uniqueId
             val focused = when (fields?.takeIf { it.size == 1 || it.size == 9 }?.last()) {
                 "focused" -> true.takeIf { parent != null }
                 "away" -> false

@@ -91,12 +91,38 @@ internal object CarWithCueMapper {
     }
 }
 
+internal fun resolveCarWithHudSnapshot(
+    carWithCue: NavigationCue?,
+    allowLinkFallback: Boolean,
+    linkFallback: () -> NavigationCue?,
+): NavigationCue? = carWithCue ?: if (allowLinkFallback) linkFallback() else null
+
+internal fun resolveCarWithOwnedRouteGeneration(
+    carWithGeneration: Long?,
+    allowLinkFallback: Boolean,
+    linkFallback: () -> Long?,
+): Long? = carWithGeneration ?: if (allowLinkFallback) linkFallback() else null
+
 internal object NavigationSources {
+    @Volatile private var nextLinkFallbackLogAt = 0L
+
+    internal fun carWithSnapshot(now: Long = SystemClock.elapsedRealtime()): NavigationCue? {
+        val direct = CarWithNavigation.snapshot()
+        val cue = resolveCarWithHudSnapshot(direct, HyperCarRepo.carWithLinkHudFallbackAllowed) {
+            AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
+        }
+        if (direct == null && cue != null && cue.state == 1 && now >= nextLinkFallbackLogAt) {
+            nextLinkFallbackLogAt = now + 30_000L
+            HyperCarRepo.log("HUD: Car+ 兜底使用高德 Link 导航指引 state=${cue.state} maneuver=${cue.maneuver} distance=${cue.distanceMeters}m（不记录道路文本）")
+        }
+        return cue
+    }
+
     fun snapshot(): NavigationCue? {
         // Local map guidance must survive when a receiver has no HUD subscription/support.
         if (!HyperCarRepo.hudNavigationAllowed) return null
         val cue = when {
-            HyperCarRepo.carWithHudNavigationAllowed -> CarWithNavigation.snapshot()
+            HyperCarRepo.carWithHudNavigationAllowed -> carWithSnapshot()
             HyperCarRepo.googleHudNavigationAllowed -> GoogleNavigation.snapshot()
             else -> {
                 val now = SystemClock.elapsedRealtime()
@@ -111,9 +137,19 @@ internal object NavigationSources {
         if (!HyperCarRepo.hudNavigationAllowed) return null
         if (HyperCarRepo.googleHudNavigationAllowed) return null
         val now = SystemClock.elapsedRealtime()
-        if (HyperCarRepo.carWithHudNavigationAllowed) return CarWithNavigation.ownedRouteGeneration()
+        if (HyperCarRepo.carWithHudNavigationAllowed) {
+            return resolveCarWithOwnedRouteGeneration(
+                CarWithNavigation.ownedRouteGeneration(),
+                HyperCarRepo.carWithLinkHudFallbackAllowed,
+            ) {
+                AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
+            }
+        }
         return AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
     }
 
-    fun clear() { AmapNavigation.clear(); GoogleNavigation.clear(); AmapLinkNavigation.clear(); CarWithNavigation.clear(); AmapLinkProbe.stop() }
+    fun clear() {
+        nextLinkFallbackLogAt = 0L
+        AmapNavigation.clear(); GoogleNavigation.clear(); AmapLinkNavigation.clear(); CarWithNavigation.clear(); AmapLinkProbe.stop()
+    }
 }

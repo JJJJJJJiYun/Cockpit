@@ -21,8 +21,8 @@ import io.github.hypercar.navigation.AmapLinkNavigation
 import io.github.hypercar.navigation.AmapNavigation
 import io.github.hypercar.navigation.ClusterNavigationRoute
 import io.github.hypercar.navigation.CarWithClusterRoute
-import io.github.hypercar.navigation.CarWithNavigation
 import io.github.hypercar.navigation.NavigationCue
+import io.github.hypercar.navigation.NavigationSources
 import io.github.hypercar.navigation.clusterBannerText
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.spike.SpikeCaster
@@ -73,7 +73,7 @@ class ClusterMapEncoder private constructor(
         private fun observeMap(bound: Boolean) = synchronized(navigationRoute) {
             val now = SystemClock.elapsedRealtime()
             val route = if (HyperCarRepo.carWithInstrumentMapAllowed)
-                carWithRoute.update(CarWithNavigation.snapshot())
+                carWithRoute.update(NavigationSources.carWithSnapshot(now))
             else navigationRoute.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
             videoState.observe(route, HyperCarRepo.instrumentMapAllowed, bound, CarReceiverUi.state.value.limits.blockMapApp)
         }

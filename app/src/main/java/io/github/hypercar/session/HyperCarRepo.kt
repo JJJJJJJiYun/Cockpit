@@ -950,11 +950,37 @@ object HyperCarRepo {
         !SettingsStore.carLifeMode && selfAmapOutputsAvailable
     internal val carWithInstrumentMapAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsInstrumentMap(sessionCarSource, carWithEntries.provider(connectionAttemptId))
+    internal val carWithLinkHudFallbackAllowed: Boolean get() = carWithHudNavigationAllowed &&
+        CarLifeSourcePolicy.allowsHudLinkFallback(sessionCarSource, carWithEntries.provider(connectionAttemptId))
     internal val carWithBmwHudTripContinuityAllowed: Boolean get() = carWithHudNavigationAllowed && sessionCarSource == "carwith" &&
         headUnitProfile.protocolProfileId == HeadUnitProfiles.BMW_ID85.id
     internal val carLifeLinkTripAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsLinkTrip(sessionCarSource)
     internal val instrumentMapAllowed: Boolean get() = mapNavigationAllowed || carWithInstrumentMapAllowed
+
+    internal fun notifyCarWithMapDisplayReady() {
+        val ctx = appContext() ?: return
+        if (carLifeLinkTripAllowed) {
+            io.github.hypercar.navigation.AmapLinkProbe.start(ctx, mapStarted = true)
+        }
+    }
+
+    internal fun logCarPlusMapDiscoveryDiagnostics() {
+        if (!carWithLinkHudFallbackAllowed || !ShizukuTools.isReady) return
+        scope.launch {
+            val cmd = """
+                echo "VD:"
+                dumpsys -t 2 display | grep -E 'DisplayDeviceInfo\{.*VIRTUAL' | head -n 12
+                echo "WIN:"
+                dumpsys -t 2 window displays | grep -E 'Display: mDisplayId=|mCurrentFocus=|mImeWindow=|type=ime' | head -n 24
+                echo "AMAP:"
+                dumpsys -t 2 window windows | awk '/Window #[0-9]+ Window\{.*com\.autonavi\.minimap/{n=20} n>0{if(${'$'}0 ~ /Window #|mDisplayId=|mHasSurface=|isOnScreen=|isVisible=|mObscured=/) print; n--}' | head -n 24
+            """.trimIndent()
+            val res = ShizukuTools.exec(cmd, timeoutMs = 4_000)
+            val summary = res.out.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" | ").take(1200)
+            log("CARWITH-MAP-DIAG: ok=${res.ok} $summary")
+        }
+    }
 
     internal fun connect(context: Context, systemPrompt: SystemDiscoverabilityPrompt? = null) =
         requestConnect(context, manual = true, source = "manual", systemPrompt = systemPrompt,
@@ -8170,7 +8196,7 @@ object HyperCarRepo {
         val profile = headUnitProfile.protocolProfileId
         val systemCarLife = sessionSystemCarLife
         val provider = carWithEntries.provider(diagnosticId)
-        if (provider == CarWithSourceProvider.Xiaomi && ShizukuTools.isReady) scope.launch {
+        if (CarLifeSourcePolicy.allowsInstrumentMap(sessionCarSource, provider) && ShizukuTools.isReady) scope.launch {
             val result = io.github.hypercar.spike.SpikeShell.connect(context)
             if (current()) {
                 io.github.hypercar.core.CarWithInstrumentMap.refresh()
