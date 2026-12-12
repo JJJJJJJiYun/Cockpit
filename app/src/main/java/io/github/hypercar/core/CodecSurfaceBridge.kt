@@ -15,6 +15,7 @@ import java.util.concurrent.TimeUnit
 internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private val sh: Int,
                                   private val tw: Int, private val th: Int,
                                   projectionFps: Int? = null,
+                                  private val projectionStatistics: MapProjectionStatistics? = null,
                                   private val projectionFailure: ((Exception) -> Unit)? = null) : AutoCloseable {
     private var display = EGL14.EGL_NO_DISPLAY
     private var context = EGL14.EGL_NO_CONTEXT
@@ -48,11 +49,10 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         private set
     @Volatile var firstProjectionFrameAtMs = 0L
         private set
-    @Volatile var projectionCompositeCount = 0L
-        private set
     private var failed = false
     private var thread: HandlerThread? = null
     private val available = LinkedBlockingQueue<Boolean>(1)
+    private val canvasFrames = CanvasFrameLatch()
     private var decoderSurface: Surface? = null
     val input: Surface get() = checkNotNull(decoderSurface)
     private val matrix = FloatArray(16)
@@ -134,6 +134,30 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         draw(pts * 1000, true, content, sourceWidth, sourceHeight)
     }
 
+    // Instrument maps have one synchronous canvas producer. If a draw timed out, latch
+    // that outstanding buffer without putting it into the encoder before posting another.
+    fun renderFreshCanvas(pts: Long, paint: (android.graphics.Canvas) -> Unit): Boolean {
+        if (canvasFrames.pending && !awaitCanvasFrame(pts, encode = false)) return false
+        val surface = input
+        val canvas = surface.lockCanvas(null)
+        try {
+            paint(canvas)
+        } finally {
+            surface.unlockCanvasAndPost(canvas)
+            canvasFrames.posted()
+        }
+        return awaitCanvasFrame(pts, encode = true)
+    }
+
+    private fun awaitCanvasFrame(pts: Long, encode: Boolean): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250)
+        while (true) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0 || available.poll(remaining, TimeUnit.NANOSECONDS) == null) return false
+            if (draw(pts * 1000, true, canvasFrame = true, encode = encode)) return true
+        }
+    }
+
     /** Replace toolbar geometry and its hit-test callback together, even on a static map. */
     @Synchronized fun installOverlay(bitmap: Bitmap, x: Int, y: Int, presented: (Boolean, Int, Int) -> Unit) {
         check(projectionFailure != null)
@@ -201,10 +225,10 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     }
 
     /** Wake a static map when a replacement video stream needs a fresh keyframe. */
-    fun refreshProjectionFrame() {
+    fun refreshProjectionFrame(run: MapProjectionStatistics.Run) {
         worker?.post {
             synchronized(this) {
-                if (hasFrame) renderProjection(overlayChanged = true)
+                if (hasFrame) renderProjection(overlayChanged = true, refreshRun = run)
             }
         }
     }
@@ -213,6 +237,8 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         if (projectionRetired || texture == null || failed) return
         projectionPending = true
         projectionPendingAtNs = System.nanoTime()
+        // Count source callbacks before cadence can merge them into one composition.
+        projectionStatistics?.sourceFrame(projectionPendingAtNs)
         renderPendingProjectionIfDue()
     }
 
@@ -231,21 +257,23 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         renderProjection(overlayChanged = false, interactive = interactive)
     }
 
-    private fun renderProjection(overlayChanged: Boolean, interactive: Boolean = false) {
+    private fun renderProjection(overlayChanged: Boolean, interactive: Boolean = false,
+                                 refreshRun: MapProjectionStatistics.Run? = null) {
         if (projectionRetired || texture == null || failed) return
-        worker?.removeCallbacks(drawPendingProjection)
         val newFrame = projectionPending
         val hadFrame = hasFrame
         val previousTimestamp = projectionTimestampNs
-        projectionPending = false
         try {
             val origin = requestedOrigin
             overlayBounds[0] = origin.first.toFloat()
             overlayBounds[1] = th - origin.second - overlayBounds[3]
             val now = System.nanoTime()
-            if (!draw(now, newFrame, allowUnchangedMap = overlayChanged)) return
+            val run = projectionStatistics?.runForFrame(now, refreshRun)
+            if (refreshRun != null && run == null) return
+            worker?.removeCallbacks(drawPendingProjection)
+            projectionPending = false
+            if (!draw(now, newFrame, allowUnchangedMap = overlayChanged, projectionRun = run)) return
             projectionCadence?.presented(now, immediate = overlayChanged || interactive)
-            projectionCompositeCount++
             if (newFrame && (!hadFrame || projectionTimestampNs <= 0L || projectionTimestampNs != previousTimestamp)) {
                 touchFramePriority.onPresented(projectionTimestampNs, projectionPendingAtNs, now)
                 val presentedAt = android.os.SystemClock.uptimeMillis()
@@ -264,12 +292,18 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     }
 
     private fun draw(timeNs: Long, newFrame: Boolean, content: TranscodeRect? = null,
-                     sourceWidth: Int = sw, sourceHeight: Int = sh, allowUnchangedMap: Boolean = true): Boolean {
+                     sourceWidth: Int = sw, sourceHeight: Int = sh, allowUnchangedMap: Boolean = true,
+                     canvasFrame: Boolean = false, encode: Boolean = true,
+                     projectionRun: MapProjectionStatistics.Run? = null): Boolean {
         current()
         try {
             if (newFrame) {
                 val tex = checkNotNull(texture)
                 tex.updateTexImage()
+                if (canvasFrame) {
+                    if (!canvasFrames.consume(tex.timestamp)) return false
+                    if (!encode) return true
+                }
                 if (projectionFailure != null) {
                     val timestamp = tex.timestamp
                     if (!allowUnchangedMap && hasFrame && timestamp > 0L && timestamp == projectionTimestampNs) return false
@@ -304,7 +338,12 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP,0,4)
             check(GLES20.glGetError()==GLES20.GL_NO_ERROR){"Codec GPU draw failed"}
             check(EGLExt.eglPresentationTimeANDROID(display,window,timeNs))
+            // Measure draw preparation and the possibly blocking encoder-surface swap separately.
+            // MediaCodec can report the output before eglSwapBuffers returns to the producer.
+            if (projectionRun != null) projectionStatistics?.submissionStarted(projectionRun, timeNs)
+            val submitAtNs = if (projectionRun != null) System.nanoTime() else 0L
             check(EGL14.eglSwapBuffers(display,window)){"Codec EGL swap failed"}
+            if (projectionRun != null) projectionStatistics?.submitted(projectionRun, timeNs, submitAtNs, System.nanoTime())
             return true
         } finally {detach()}
     }
@@ -339,4 +378,22 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         window=EGL14.EGL_NO_SURFACE;context=EGL14.EGL_NO_CONTEXT;display=EGL14.EGL_NO_DISPLAY
     }
 
+}
+
+internal class CanvasFrameLatch {
+    var pending = false
+        private set
+    private var timestamp = 0L
+
+    fun posted() {
+        check(!pending)
+        pending = true
+    }
+
+    fun consume(latchedTimestamp: Long): Boolean {
+        if (!pending || latchedTimestamp <= timestamp) return false
+        timestamp = latchedTimestamp
+        pending = false
+        return true
+    }
 }

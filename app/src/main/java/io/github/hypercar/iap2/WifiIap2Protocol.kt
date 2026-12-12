@@ -52,6 +52,7 @@ internal class WifiIap2Protocol(
     bluetoothProfiles: (Long) -> Iap2BluetoothProfiles? = { null },
     phoneLists: Iap2PhoneListSubscription = Iap2PhoneListSubscription(),
     private val verifyAccessory: (ByteArray) -> MfiAccessoryProof = Mfi3AccessoryVerifier::proof,
+    communicationsSampler: Iap2CommunicationsSampler? = null,
 ) {
     private class ControlPrefixDeadlines {
         private data class Prefix(val offset: Long, val controlMessage: Boolean)
@@ -87,8 +88,13 @@ internal class WifiIap2Protocol(
     private val audiMib3 = profileId == "audi_mib3"
     private val bmwId85 = profileId == "bmw_id85"
     private val requireBmwChallengeProof = bmwId85 && deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
+    private val synAckConfirmationLabel = when (deviceUuidProfileId.ifEmpty { profileId }) {
+        HeadUnitProfiles.HONDA_HFT1_ID -> "HFT1"
+        HeadUnitProfiles.BMW_ID9.id -> "ID9"
+        else -> null
+    }
     private val engine = Iap2LinkEngine(reliableTransport = true, declaredWindow = 32, socketWriteFeedback = socketWriteFeedback,
-        acceptWifiSynAckConfirmation = deviceUuidProfileId.ifEmpty { profileId } == HeadUnitProfiles.HONDA_HFT1_ID)
+        acceptWifiSynAckConfirmation = synAckConfirmationLabel != null)
     private var parser = Iap2Csm.Parser()
     private val media = Iap2MediaSession(log, keyWithRegistration = ::forwardMediaKey)
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, initializeArtworkWithEmptyFile = true,
@@ -160,6 +166,7 @@ internal class WifiIap2Protocol(
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
         detailedCalls = callControlEnabled, onWifiCallWritten = onCallStateWritten,
+        communicationsSampler = communicationsSampler,
         toyotaWildlander = profileId == io.github.hypercar.headunit.HeadUnitProfiles.TOYOTA_WILDLANDER_ID,
         confirmedToyotaRoute = confirmedToyotaRoute,
         bluetoothReceiver = bluetoothReceiver,
@@ -312,7 +319,7 @@ internal class WifiIap2Protocol(
         // Metadata only: never log CSM certificate/challenge/signature payloads.
         engine.onFrameReceived = { ctl, seq, ack, session, size -> trace("RX", ctl, seq, ack, session, size) }
         engine.onWifiSynAckConfirmation = { detail ->
-            if (tracedFrames <= 128) log("LINK HFT1 final SYN|ACK $detail")
+            if (tracedFrames <= 128) log("LINK $synAckConfirmationLabel final SYN|ACK $detail")
         }
         engine.onFrameSent = { ctl, seq, ack, session, size -> trace("TX", ctl, seq, ack, session, size) }
         engine.onPeerSynchronizationAdopted = { sync ->
@@ -713,7 +720,8 @@ internal class WifiIap2Protocol(
             return
         }
         if (subscriptions.handle(frame)) {
-            if (id == 0xae00 || id == 0xae02 || id == 0x4157 || id == 0x4159 || id == Iap2MessageIds.START_CALL_STATE_UPDATES ||
+            if (id == 0xae00 || id == 0xae02 || id == Iap2MessageIds.START_COMMUNICATIONS_UPDATES ||
+                id == Iap2MessageIds.STOP_COMMUNICATIONS_UPDATES || id == Iap2MessageIds.START_CALL_STATE_UPDATES ||
                 id == Iap2MessageIds.STOP_CALL_STATE_UPDATES || id == Iap2MessageIds.STOP_BLUETOOTH_CONNECTION_UPDATES) {
                 cancelStaleOutput()
             }
@@ -905,9 +913,9 @@ internal class WifiIap2Protocol(
         navigation.declareReceiveSupport(peer)
         declareDestinationReceiveSupport(peer)
         subscriptions.identifyLibraryPeer(peer)
+        subscriptions.identify(peer.model, peer.manufacturer)
         cancelStaleOutput()
         updateDestinationTarget()
-        subscriptions.identify(peer.model, peer.manufacturer)
         media.identify(peer.hidComponents)
     }
 

@@ -32,12 +32,15 @@ internal object ShellInstrumentMap {
     }
 
     fun capture(
-        context: Context, id: Int, width: Int, height: Int, maxWidth: Int, maxHeight: Int,
-        pixels: SharedMemory, allowUnfocusedMap: Boolean = false,
+        context: Context, id: Int, width: Int, height: Int, areaWidth: Int, areaHeight: Int,
+        fillBackground: Boolean, pixels: SharedMemory, allowUnfocusedMap: Boolean = false,
         allowPhoneMapActivity: Boolean = false, bound: () -> Boolean,
     ): IntArray? {
-        if (!bound() || maxWidth !in 1..960 || maxHeight !in 1..540 ||
-            width !in 1..16384 || height !in 1..16384 || pixels.size != maxWidth * maxHeight * 4) {
+        val plan = InstrumentMapCapture.plan(width, height, areaWidth, areaHeight, fillBackground) ?: run {
+            noteFailure("plan_invalid", id, "${width}x${height}->${areaWidth}x${areaHeight}")
+            return null
+        }
+        if (!bound() || pixels.size != plan.byteCount) {
             noteFailure("bounds_or_unbound", id)
             return null
         }
@@ -50,13 +53,12 @@ internal object ShellInstrumentMap {
             return null
         }
         val user = UserHandle::class.java.getMethod("getUserId", Int::class.javaPrimitiveType).invoke(null, uid) as Int
-        val scale = minOf(maxWidth.toFloat() / width, maxHeight.toFloat() / height)
         return readInstrumentMap(uid, user,
             window = {
                 mapWindow(id, allowUnfocusedMap, allowPhoneMapActivity)?.takeIf { bound() }
                     ?: run { noteFailure("window_rejected", id); null }
             },
-            captureUid = { ownerUid -> captureLayers(id, width, height, maxWidth, maxHeight, scale, ownerUid) },
+            captureUid = { ownerUid -> captureLayers(id, plan, ownerUid) },
             publish = publish@{ image ->
                 if (image.rowBytes != image.width * 4) {
                     noteFailure("row_bytes", id)
@@ -93,7 +95,7 @@ internal object ShellInstrumentMap {
         } finally { process.destroy() }
     }
 
-    private fun captureLayers(id: Int, w: Int, h: Int, maxW: Int, maxH: Int, scale: Float, uid: Int): Bitmap? {
+    private fun captureLayers(id: Int, plan: InstrumentMapCapture, uid: Int): Bitmap? {
         val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
             .invoke(null, "window") as IBinder
         val windowApi = Class.forName("android.view.IWindowManager")
@@ -114,8 +116,9 @@ internal object ShellInstrumentMap {
             val api = argsType.declaringClass ?: run { noteFailure("api_missing", id); return null }
             val builderType = Class.forName(argsType.name + "\$Builder")
             val builder = builderType.getConstructor(surfaceType).newInstance(mirror)
-            builderType.getMethod("setSourceCrop", Rect::class.java).invoke(builder, Rect(0, 0, w, h))
-            builderType.getMethod("setFrameScale", Float::class.javaPrimitiveType).invoke(builder, scale)
+            val crop = Rect(plan.left, plan.top, plan.left + plan.width, plan.top + plan.height)
+            builderType.getMethod("setSourceCrop", Rect::class.java).invoke(builder, crop)
+            builderType.getMethod("setFrameScale", Float::class.javaPrimitiveType).invoke(builder, plan.scale)
             val args = filteredArgs(builder, uid)
             val capture = api.getMethod("captureLayers", argsType)
             val shot = captureLatchedMirror { capture.invoke(null, args) } ?: run {
@@ -128,8 +131,7 @@ internal object ShellInstrumentMap {
                 return null
             }
             buffer.use {
-                if (buffer.width !in 1..maxW || buffer.height !in 1..maxH ||
-                    kotlin.math.abs(buffer.width - w * scale) > 1f || kotlin.math.abs(buffer.height - h * scale) > 1f) {
+                if (!plan.accepts(buffer.width, buffer.height)) {
                     noteFailure("buffer_size", id, "${buffer.width}x${buffer.height}")
                     return null
                 }

@@ -82,15 +82,15 @@ internal object CarWithInstrumentMap {
     }
     fun releaseWrite(stamp: Long) = state.releaseWrite(stamp)
 
-    fun snapshot(binding: Binding, w: Int, h: Int): Bitmap? {
-        if (!isCurrent(binding) || w !in 1..960 || h !in 1..540) return null
+    fun snapshot(binding: Binding, w: Int, h: Int, fillBackground: Boolean): Bitmap? {
+        if (!isCurrent(binding)) return null
         val ticket = binding.ticket
-        val frame = SpikeShell.captureCarWithMap(ticket.service, ticket.source.wire(), w, h)
+        val frame = SpikeShell.captureCarWithMap(ticket.service, ticket.source, w, h, fillBackground)
         if (frame == null) {
             val now = SystemClock.elapsedRealtime()
             if (HyperCarRepo.carWithLinkHudFallbackAllowed && now >= nextCaptureFailLogAt) {
                 nextCaptureFailLogAt = now + 15_000L
-                HyperCarRepo.log("CARWITH-MAP: capture returned null display=${ticket.source.id} owner=${ticket.source.ownerPackage} size=${ticket.source.width}x${ticket.source.height} target=${w}x${h}")
+                HyperCarRepo.log("CARWITH-MAP: capture returned null display=${ticket.source.id} owner=${ticket.source.ownerPackage} size=${ticket.source.width}x${ticket.source.height} target=${w}x${h} fill=$fillBackground")
             }
             return null
         }
