@@ -1,0 +1,654 @@
+package io.github.hypercar.session
+
+import io.github.hypercar.carui.CarVoiceAssistant
+import io.github.hypercar.core.PipelineDiagnostics
+import io.github.hypercar.core.VideoStats
+import io.github.hypercar.ui.screens.showId85MacWarning
+import io.github.hypercar.shizuku.ExecResult
+import io.github.hypercar.shizuku.ShizukuTools
+import kotlinx.coroutines.*
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class OppoColorOsControllerTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test fun oplusBrandDetection() {
+        for (brand in listOf("OPPO", "OnePlus", "realme")) {
+            assertTrue(OplusDeviceBrand.isOplus(brand, ""))
+            assertTrue(OplusDeviceBrand.isOplus("", brand))
+        }
+        assertFalse(OplusDeviceBrand.isOplus("Xiaomi", "Redmi"))
+        assertFalse(OplusDeviceBrand.isOplus("Google", "google"))
+    }
+
+    @Test fun probeRunsEntirelyOnIoAndBoundsChild() = runBlocking {
+        val caller = Thread.currentThread()
+        val result = ShizukuTools.probeShellHealth({
+            assertNotSame(caller, Thread.currentThread())
+            true
+        }) { command, timeout ->
+            assertNotSame(caller, Thread.currentThread())
+            assertTrue(command.startsWith("timeout 2 sh -c "))
+            assertEquals(2_500L, timeout)
+            ExecResult(0, "", "")
+        }
+        assertTrue(result.ok)
+    }
+
+    @Test fun probeConvertsReadinessAndExecErrorsButPropagatesCancellation() = runBlocking {
+        assertFalse(ShizukuTools.probeShellHealth({ error("binder") }) { _, _ -> error("unexpected") }.ok)
+        assertFalse(ShizukuTools.probeShellHealth({ true }) { _, _ -> error("failure") }.ok)
+        try {
+            ShizukuTools.probeShellHealth({ true }) { _, _ -> throw CancellationException() }
+            fail("cancel swallowed")
+        } catch (_: CancellationException) { }
+    }
+
+    @Test fun cancellationBeforeFirstDispatchReleasesPreparedInboundAndConnectingFlag() = runTest {
+        val connecting = AtomicLong(1)
+        val cancelled = mutableListOf<Long>()
+        val job = launchConnectionAttempt(1, { cancelled.add(it) }, { connecting.compareAndSet(it, 0) }) {
+            fail("cancelled before dispatch")
+        }
+        job.cancelAndJoin()
+        assertEquals(listOf(1L), cancelled)
+        assertEquals(0L, connecting.get())
+    }
+
+    @Test fun cancelDuringQuickConnectReleasesOnlyOwningAttempt() = runTest {
+        val connecting = AtomicLong(1)
+        val cancelled = mutableListOf<Long>()
+        val entered = CompletableDeferred<Unit>()
+        val guard = OppoQuickConnectGuard(
+            exec = { _, _ -> entered.complete(Unit); awaitCancellation() },
+            shizukuReady = { true }, readBackup = { "" }, debugLogEnabled = { false }, worker = backgroundScope,
+        )
+        val job = launchConnectionAttempt(1, { cancelled.add(it) }, { connecting.compareAndSet(it, 0) }) {
+            guard.suspendIfEnabled(1, true) {}
+            fail("must not enter runConnect")
+        }
+        entered.await()
+        connecting.set(2)
+        job.cancelAndJoin()
+        assertEquals(listOf(1L), cancelled)
+        assertEquals(2L, connecting.get())
+    }
+
+    // Execute the actual batched shell, including quotes, comparisons and per-key receipts.
+    private inner class Quick {
+        val dir = temp.newFolder()
+        val key = File(dir, "secure.oplus_quick_connect_switch")
+        var backup = ""
+        var ready = true
+        var debug = false
+        var persist = true
+        val logs = mutableListOf<String>()
+        val commands = mutableListOf<String>()
+        val puts get() = File(dir, "writes").takeIf { it.exists() }?.readLines().orEmpty()
+        val guard = OppoQuickConnectGuard(
+            exec = { command, ms ->
+                assertTrue(command.startsWith("timeout 2 sh -c "))
+                assertEquals(2_000L, ms)
+                commands.add(command)
+                if ("settings put" in command) assertTrue(backup.isNotEmpty())
+                val builder = ProcessBuilder("sh", "-c", command).directory(dir)
+                builder.environment()["PATH"] = "$dir:" + System.getenv("PATH")
+                val child = builder.start()
+                ExecResult(child.waitFor(), child.inputStream.bufferedReader().readText(),
+                    child.errorStream.bufferedReader().readText())
+            },
+            shizukuReady = { ready }, readBackup = { backup },
+            writeBackup = { if (persist) backup = it; persist }, debugLogEnabled = { debug },
+        )
+
+        init {
+            key.writeText("1")
+            val settings = File(dir, "settings")
+            settings.writeText("""#!/bin/sh
+                case "$1" in
+                  list) for f in "$2".*; do
+                    [ -f "${'$'}f" ] && echo "${'$'}{f#*.}=$(cat "${'$'}f")"
+                  done ;;
+                  get) if [ -f fail-next ]; then rm fail-next; echo "$(cat "$2.$3")"; exit 1; fi
+                    cat "$2.$3" ;;
+                  put) echo "$2.$3=$4" >> writes
+                    [ ! -f denied ] || exit 1
+                    printf %s "$4" > "$2.$3"
+                    if [ -f fail-verify ]; then touch fail-next; fi ;;
+                esac
+            """)
+            check(settings.setExecutable(true))
+        }
+
+        suspend fun pause(attempt: Long = 1) = guard.suspendIfEnabled(attempt, true, logs::add)
+        suspend fun restore(attempt: Long = 1) = guard.restoreIfNeeded(attempt, "disconnect", logs::add)
+    }
+
+    @Test fun batchesMultipleKnownKeysAndConfirmsRestore() = runBlocking {
+        val q = Quick()
+        val second = File(q.dir, "global.coloros_quick_connect_enable").apply { writeText("true") }
+        assertEquals(2, q.pause())
+        assertEquals(2, q.commands.size)
+        assertEquals("0", q.key.readText())
+        assertEquals("false", second.readText())
+        assertEquals(2, OppoQuickConnectGuard.parseBackup(q.backup).size)
+        assertEquals(2, q.restore())
+        assertEquals("1", q.key.readText())
+        assertEquals("true", second.readText())
+        assertEquals("", q.backup)
+    }
+
+    @Test fun dynamicKeysAreDiagnosticsOnlyAndOnlyWhenDebugEnabled() = runBlocking {
+        val q = Quick()
+        q.key.delete()
+        val dynamic = File(q.dir, "secure.coloros_fast_connect_switch").apply { writeText("1") }
+        File(q.dir, "secure.wifi_quick_connect").writeText("1")
+        assertEquals(0, q.pause())
+        assertTrue(q.logs.isEmpty())
+        assertEquals(1, q.commands.size)
+        assertTrue("settings list" in q.commands.single())
+        assertFalse("settings get" in q.commands.single())
+        q.debug = true
+        assertEquals(0, q.pause())
+        assertTrue(q.logs.single().contains("secure/coloros_fast_connect_switch=1"))
+        assertFalse("wifi" in q.logs.single())
+        assertEquals("1", dynamic.readText())
+        assertEquals("", q.backup)
+        assertTrue(q.puts.isEmpty())
+    }
+
+    @Test fun restoreAcceptsOnlyExactNamespacesKeysAndEnabledBooleanValues() = runBlocking {
+        val q = Quick()
+        q.backup = """
+            secure|unrelated|1
+            system|oplus_bt_quick_connect|1
+            global|bluetooth_on|1
+            secure|quick_connect_switch;echo bad|1
+            secure|oplus_quick_connect_switch|0
+            secure|coloros_fast_connect_switch|true
+            secure|quick_connect_switch|1;echo bad
+        """.trimIndent()
+        assertEquals(0, q.restore())
+        assertTrue(q.commands.isEmpty())
+        for ((ns, key) in OppoQuickConnectGuard.KNOWN_CANDIDATES) {
+            assertEquals(1, OppoQuickConnectGuard.parseBackup("$ns|$key|1").size)
+        }
+    }
+
+    @Test fun noMutationWhenDisabledOfflineOrCommitFails() = runBlocking {
+        val q = Quick()
+        assertEquals(0, q.guard.suspendIfEnabled(1, false) {})
+        q.ready = false
+        assertEquals(0, q.pause())
+        assertTrue(q.commands.isEmpty())
+        q.ready = true
+        q.persist = false
+        assertEquals(0, q.pause())
+        assertTrue(q.puts.isEmpty())
+        assertEquals("1", q.key.readText())
+    }
+
+    @Test fun failedReadbackEvenWithCorrectStdoutRetainsBackupUntilVerified() = runBlocking {
+        val q = Quick()
+        File(q.dir, "fail-verify").createNewFile()
+        assertEquals(0, q.pause())
+        assertEquals("0", q.key.readText())
+        assertEquals("secure|oplus_quick_connect_switch|1", q.backup)
+        q.ready = false
+        assertEquals(0, q.restore())
+        q.ready = true
+        assertEquals(0, q.restore())
+        assertEquals("1", q.key.readText())
+        assertTrue(q.backup.isNotBlank())
+        assertEquals(1, q.restore())
+        assertEquals("", q.backup)
+        assertEquals(2, q.puts.size)
+    }
+
+    @Test fun deniedWriteKeepsRecordUntilOriginalValueIsConfirmed() = runBlocking {
+        val q = Quick()
+        File(q.dir, "denied").createNewFile()
+        assertEquals(0, q.pause())
+        assertTrue(q.backup.isNotEmpty())
+        assertEquals(1, q.restore())
+        assertEquals("", q.backup)
+        assertEquals(1, q.puts.size)
+    }
+
+    @Test fun restoreSkipsManualChangesAndDropsOnlyConfirmedEntries() = runBlocking {
+        val q = Quick()
+        File(q.dir, "global.quick_connect_switch").writeText("1")
+        assertEquals(2, q.pause())
+        q.key.writeText("manual")
+        assertEquals(1, q.restore())
+        assertEquals("manual", q.key.readText())
+        assertEquals("secure|oplus_quick_connect_switch|1", q.backup)
+    }
+
+    @Test fun lateOldDisconnectCannotRestoreNewQuickConnectOwner() = runBlocking {
+        val q = Quick()
+        assertEquals(1, q.pause(1))
+        assertEquals(0, q.pause(2))
+        assertEquals(0, q.restore(1))
+        assertEquals("0", q.key.readText())
+        assertEquals(1, q.restore(2))
+        assertEquals("1", q.key.readText())
+    }
+
+    @Test fun staleIdleRestoreDoesNotRunAndBinderFailureRetainsBackup() = runTest {
+        var calls = 0
+        var backup = "secure|quick_connect_switch|1"
+        val guard = OppoQuickConnectGuard(
+            exec = { _, _ -> calls++; error("binder died") },
+            shizukuReady = { true }, readBackup = { backup }, writeBackup = { backup = it; true },
+            debugLogEnabled = { false }, worker = backgroundScope,
+        )
+        assertEquals(0, guard.restoreIfNeeded(0, "idle", {}) { false })
+        assertEquals(0, calls)
+        assertEquals(0, guard.restoreIfNeeded(0, "idle", {}))
+        assertEquals(1, calls)
+        assertEquals("secure|quick_connect_switch|1", backup)
+    }
+
+    @Test fun totalQuickConnectBudgetIncludesBothBatches() = runTest {
+        var backup = ""
+        val guard = OppoQuickConnectGuard(
+            exec = { _, _ -> delay(1_600); ExecResult(0, "secure/quick_connect_switch=1", "") },
+            shizukuReady = { true }, readBackup = { backup }, writeBackup = { backup = it; true },
+            debugLogEnabled = { false }, worker = backgroundScope,
+        )
+        assertEquals(0, guard.suspendIfEnabled(1, true) {})
+        assertEquals(2_500L, testScheduler.currentTime)
+        assertEquals("secure|quick_connect_switch|1", backup)
+    }
+
+    private class Night(scope: CoroutineScope) {
+        var mode = "auto"
+        var backup = ""
+        var persist = true
+        var ready = true
+        var denyWrites = false
+        var failVerify = false
+        private var afterPut = false
+        val writes = mutableListOf<String>()
+        val bridge = CarPlusNightModeBridge(
+            scope, {}, exec = { command, ms ->
+                assertEquals(2_000L, ms)
+                assertTrue(command.startsWith("timeout 2 cmd uimode night"))
+                if (command == "timeout 2 cmd uimode night") {
+                    val fail = afterPut && failVerify
+                    afterPut = false
+                    ExecResult(if (fail) 1 else 0, "Night mode: $mode", "")
+                } else {
+                    assertTrue(backup.isNotEmpty())
+                    val target = command.substringAfterLast(' ')
+                    writes.add(target)
+                    if (!denyWrites) mode = target
+                    afterPut = true
+                    ExecResult(0, "", "")
+                }
+            },
+            shizukuReady = { ready }, readBackup = { backup },
+            writeBackup = { if (persist) backup = it; persist },
+        )
+        fun apply(night: Boolean, attempt: Long = 1) = bridge.apply(attempt, night) { true }
+        fun restore(attempt: Long = 1) = bridge.restoreIfNeeded(attempt, "toggle off")
+    }
+
+    @Test fun nightTransitionsStayOrderedAndDeduplicateWrites() = runTest {
+        val n = Night(backgroundScope)
+        n.apply(true)
+        n.apply(true)
+        n.apply(false)
+        n.apply(true)
+        testScheduler.runCurrent()
+        assertEquals(listOf("yes", "no", "yes"), n.writes)
+        assertEquals("auto|yes", n.backup)
+        n.restore()
+        testScheduler.runCurrent()
+        assertEquals("auto", n.mode)
+        assertEquals("", n.backup)
+    }
+
+    @Test fun nightSkipsCustomDisabledAndFailedCommit() = runTest {
+        val n = Night(backgroundScope)
+        n.mode = "custom (bedtime)"
+        n.apply(true)
+        testScheduler.runCurrent()
+        n.mode = "no"
+        n.apply(true)
+        n.bridge.apply(2, true) { false }
+        testScheduler.runCurrent()
+        assertTrue(n.writes.isEmpty())
+        n.persist = false
+        n.apply(true, 2)
+        testScheduler.runCurrent()
+        assertTrue(n.writes.isEmpty())
+        assertEquals("", n.backup)
+    }
+
+    @Test fun manualOverrideStopsSubsequentUpdatesAndRestore() = runTest {
+        for (manual in listOf("custom (schedule)", "no", "auto")) {
+            val n = Night(backgroundScope)
+            n.apply(true)
+            testScheduler.runCurrent()
+            n.mode = manual
+            n.apply(false)
+            n.apply(true)
+            n.restore()
+            testScheduler.runCurrent()
+            assertEquals(manual, n.mode)
+            assertEquals(listOf("yes"), n.writes)
+            assertEquals("", n.backup)
+        }
+    }
+
+    @Test fun nextSessionRecoversAfterPriorSessionManualOverride() = runTest {
+        val n = Night(backgroundScope)
+        n.apply(true, attempt = 1)
+        testScheduler.runCurrent()
+        assertEquals("yes", n.mode)
+        // User takes over dark mode mid-session
+        n.mode = "no"
+        n.apply(false, attempt = 1)
+        n.restore(attempt = 1)
+        testScheduler.runCurrent()
+        assertEquals("", n.backup)
+        // Next session must NOT stay locked out by stale backup
+        n.apply(true, attempt = 2)
+        testScheduler.runCurrent()
+        assertEquals("yes", n.mode)
+        assertEquals("no|yes", n.backup)
+        n.restore(attempt = 2)
+        testScheduler.runCurrent()
+        assertEquals("no", n.mode)
+        assertEquals("", n.backup)
+    }
+
+    @Test fun disconnectChecksManualOverrideEvenWithoutAnotherHeadlightEvent() = runTest {
+        val n = Night(backgroundScope)
+        n.apply(true)
+        testScheduler.runCurrent()
+        n.mode = "no"
+        n.restore()
+        testScheduler.runCurrent()
+        assertEquals("no", n.mode)
+        assertEquals(listOf("yes"), n.writes)
+    }
+
+    @Test fun nightRestoreRetainsBackupThroughOfflineDeniedAndUnverifiedResults() = runTest {
+        val n = Night(backgroundScope)
+        n.apply(true)
+        testScheduler.runCurrent()
+        n.ready = false
+        n.restore()
+        testScheduler.runCurrent()
+        assertEquals("auto|yes", n.backup)
+        n.ready = true
+        n.denyWrites = true
+        n.restore()
+        testScheduler.runCurrent()
+        assertEquals("auto|yes", n.backup)
+        n.denyWrites = false
+        n.failVerify = true
+        n.restore()
+        testScheduler.runCurrent()
+        assertEquals("auto|yes", n.backup)
+        assertEquals("auto", n.mode)
+        n.restore()
+        testScheduler.runCurrent()
+        assertEquals("", n.backup)
+    }
+
+    @Test fun lateOldNightEventsAndStaleIdleRetryCannotOverwriteSuccessor() = runTest {
+        val n = Night(backgroundScope)
+        n.apply(true, 1)
+        n.apply(false, 2)
+        n.restore(1)
+        n.apply(true, 1)
+        n.bridge.restoreIfNeeded(2, "idle") { false }
+        testScheduler.runCurrent()
+        assertEquals(listOf("yes", "no"), n.writes)
+        assertEquals("auto|no", n.backup)
+        n.restore(2)
+        testScheduler.runCurrent()
+        assertEquals("auto", n.mode)
+    }
+
+    @Test fun recoversLegacyNightBackupAndRejectsInvalidBackup() = runTest {
+        val n = Night(backgroundScope)
+        n.backup = "invalid"
+        n.mode = "yes"
+        n.restore()
+        testScheduler.runCurrent()
+        assertTrue(n.writes.isEmpty())
+        n.backup = "auto"
+        n.restore()
+        testScheduler.runCurrent()
+        assertEquals("auto", n.mode)
+        assertEquals("", n.backup)
+    }
+
+    @Test fun controlConnectionAloneCannotAuthorizeScreenOff() {
+        val ready = PipelineDiagnostics(generation = 1, active = true, recordAccepted = true,
+            controlReady = true, screenOwned = true, videoChannelReady = true,
+            videoStream = "READY", writtenFrames = 1)
+        assertTrue(ready.hasCarPlusVideo())
+        for (invalid in listOf(ready.copy(screenOwned = null), ready.copy(screenOwned = false),
+            ready.copy(active = false), ready.copy(writtenFrames = 0), ready.copy(videoChannelReady = false),
+            ready.copy(recordAccepted = false), ready.copy(videoStream = "PAUSED"),
+            ready.copy(videoProjectionFailed = true), ready.copy(activationFailure = "failed"))) {
+            assertFalse(invalid.hasCarPlusVideo())
+        }
+    }
+
+    private class Screen(scope: CoroutineScope) {
+        val calls = mutableListOf<Boolean>()
+        var ready = true
+        var pending = false
+        var requestedShell = 0
+        var allow = true
+        var persist = true
+        var beforeOff: () -> Unit = {}
+        var result: (Boolean) -> Boolean = { true }
+        val guard = CarPlusScreenPowerGuard(scope, {}, setPower = {
+            assertTrue(pending)
+            calls.add(it)
+            result(it)
+        }, shellReady = { ready }, readPending = { pending }, writePending = {
+            if (persist) pending = it
+            if (it) beforeOff()
+            persist
+        }, graceDelayMs = 100, onShellNeeded = { requestedShell++ })
+        fun off(video: Long = 1) = guard.scheduleOff(video) { allow }
+    }
+
+    @Test fun repeatedFramesDoNotResetDelayAndResourceLossRestoresOnce() = runTest {
+        val s = Screen(backgroundScope)
+        s.off()
+        testScheduler.advanceTimeBy(80)
+        s.off()
+        assertTrue(s.calls.isEmpty())
+        testScheduler.advanceTimeBy(21)
+        assertEquals(listOf(false), s.calls)
+        s.guard.retryPending("refresh while projecting")
+        testScheduler.runCurrent()
+        assertEquals(listOf(false), s.calls)
+        s.guard.videoLost()
+        s.guard.restore("disconnect")
+        testScheduler.runCurrent()
+        assertEquals(listOf(false, true), s.calls)
+        assertFalse(s.pending)
+    }
+
+    @Test fun cancellationAndFinalGenerationCheckPreventLateOff() = runTest {
+        val s = Screen(backgroundScope)
+        s.off()
+        testScheduler.advanceTimeBy(50)
+        s.guard.restore("disconnect")
+        testScheduler.advanceTimeBy(100)
+        s.beforeOff = { s.guard.restore("off during persistence") }
+        s.off(2)
+        testScheduler.advanceTimeBy(101)
+        s.beforeOff = { s.allow = false }
+        s.off(3)
+        testScheduler.advanceTimeBy(101)
+        s.allow = true
+        s.persist = false
+        s.off(4)
+        testScheduler.advanceTimeBy(101)
+        assertTrue(s.calls.isEmpty())
+        assertFalse(s.pending)
+    }
+
+    @Test fun restoreDuringBlockingOffIsNonBlockingAndSerializesOnAfterOff() = runBlocking {
+        val caller = Thread.currentThread()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val restored = CountDownLatch(1)
+        val calls = mutableListOf<Boolean>()
+        val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val guard = CarPlusScreenPowerGuard(worker, {}, setPower = { on ->
+            assertNotSame(caller, Thread.currentThread())
+            calls.add(on)
+            if (!on) {
+                entered.countDown()
+                assertTrue(release.await(3, TimeUnit.SECONDS))
+            } else restored.countDown()
+            true
+        }, shellReady = { true }, readPending = { false }, writePending = { true }, graceDelayMs = 0)
+        try {
+            guard.scheduleOff(1) { true }
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            guard.restore("disconnect while in Binder")
+            assertEquals(listOf(false), calls)
+            release.countDown()
+            assertTrue(restored.await(3, TimeUnit.SECONDS))
+            assertEquals(listOf(false, true), calls)
+        } finally {
+            release.countDown()
+            worker.cancel()
+        }
+    }
+
+    @Test fun offErrorAfterInvocationRetainsPendingUntilRebind() = runTest {
+        val s = Screen(backgroundScope)
+        s.result = { on -> if (!on) { s.ready = false; error("binder died") }; true }
+        s.off()
+        testScheduler.advanceTimeBy(101)
+        assertTrue(s.pending)
+        s.guard.restore("disconnect")
+        testScheduler.runCurrent()
+        assertTrue(s.pending)
+        s.ready = true
+        s.guard.retryPending("bound")
+        testScheduler.runCurrent()
+        assertEquals(listOf(false, true), s.calls)
+        assertFalse(s.pending)
+    }
+
+    @Test fun failedOnAndProcessRestartKeepPendingUntilSuccessfulRetry() = runTest {
+        val s = Screen(backgroundScope)
+        s.off()
+        testScheduler.advanceTimeBy(101)
+        s.result = { s.ready = false; false }
+        s.guard.restore("disconnect")
+        testScheduler.runCurrent()
+        assertEquals(listOf(false, true), s.calls)
+        assertTrue(s.pending)
+        val restarted = Screen(backgroundScope)
+        restarted.pending = s.pending
+        restarted.guard.retryPending("startup")
+        testScheduler.runCurrent()
+        assertEquals(listOf(true), restarted.calls)
+        assertFalse(restarted.pending)
+    }
+
+    @Test fun zeroFrameTimerReportsOnceAndIgnoresRetiredEngine() = runTest {
+        val logs = mutableListOf<String>()
+        scheduleCarPlusVideoDiagnostic({ VideoStats() }, logs::add)
+        scheduleCarPlusVideoDiagnostic({ null }, logs::add)
+        testScheduler.advanceTimeBy(9_999)
+        assertTrue(logs.isEmpty())
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("CARPLUS-VIDEO: 连接 10s frames=0 fps=0 kbps=0"), logs)
+    }
+
+    @Test fun id85WarningRequiresAllAddressSourcesUnavailable() {
+        assertTrue(showId85MacWarning(true, null, null, false))
+        assertFalse(showId85MacWarning(true, null, "known", false))
+        assertFalse(showId85MacWarning(true, "saved", null, false))
+        assertFalse(showId85MacWarning(true, null, null, true))
+        assertFalse(showId85MacWarning(false, null, null, false))
+    }
+
+    @Test fun cancelWhilePausedClearsConnectingWithoutSuccessor() = runTest {
+        val connecting = AtomicLong(5)
+        val cancelled = mutableListOf<Long>()
+        val job = launchConnectionAttempt(5, { cancelled.add(it) }, { connecting.compareAndSet(it, 0) }) {
+            awaitCancellation()
+        }
+        testScheduler.runCurrent()
+        job.cancelAndJoin()
+        assertEquals(listOf(5L), cancelled)
+        assertEquals(0L, connecting.get())
+    }
+
+    @Test fun failedOffWithLiveBinderIsCompensatedImmediately() = runTest {
+        val s = Screen(backgroundScope)
+        s.result = { on -> on }
+        s.off()
+        testScheduler.advanceTimeBy(101)
+        assertEquals(listOf(false, true), s.calls)
+        assertFalse(s.pending)
+    }
+
+    @Test fun offlineAtRestoreDoesNotDiscardPendingOn() = runTest {
+        val s = Screen(backgroundScope)
+        s.off()
+        testScheduler.advanceTimeBy(101)
+        s.ready = false
+        s.guard.restore("binder died")
+        testScheduler.runCurrent()
+        assertTrue(s.pending)
+        assertEquals(1, s.requestedShell)
+        s.ready = true
+        s.guard.retryPending("rebound")
+        testScheduler.runCurrent()
+        assertEquals(listOf(false, true), s.calls)
+        assertFalse(s.pending)
+    }
+
+    @Test fun voiceFallbackPreservesSuccessStderrAndNonOppoUsesOnlyKeyEvent() = runBlocking {
+        assertEquals(listOf("input keyevent 219"), CarVoiceAssistant.buildWakeCommands(false))
+        val tried = mutableListOf<String>()
+        val logs = mutableListOf<String>()
+        assertTrue(CarVoiceAssistant.wakeWith(true, { true }, { true }, { cmd, _ ->
+            tried.add(cmd)
+            if (tried.size == 1) ExecResult(1, "", "blocked") else ExecResult(0, "", "warning")
+        }, logs::add))
+        assertEquals(listOf("input keyevent 219", "am start -a android.intent.action.VOICE_COMMAND"), tried)
+        assertTrue("exit=0 err=warning" in logs.last())
+    }
+
+    @Test fun voiceCancellationDoesNotTryAnotherAssistant() = runBlocking {
+        var calls = 0
+        try {
+            CarVoiceAssistant.wakeWith(true, { true }, { true }, { _, _ ->
+                calls++
+                throw CancellationException()
+            }, {})
+            fail("cancellation swallowed")
+        } catch (_: CancellationException) { }
+        assertEquals(1, calls)
+    }
+}

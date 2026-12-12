@@ -447,4 +447,16 @@
     <string name="phone_show_developer_menu">Show developer menu</string>
     <string name="phone_show_developer_menu_hint">Show the developer menu on the main Settings page</string>
     <string name="phone_no_developer_options">No developer options available</string>
+    <string name="phone_open_carplus_settings">Open OPPO Car+ settings</string>
+    <string name="phone_carplus_shortcut_unavailable">Cannot open OPPO Car+ directly. Open Settings → Connection &amp; sharing → Car+.</string>
+    <string name="phone_oppo_auto_pause_quick_connect">Auto-pause Quick Connect</string>
+    <string name="phone_oppo_auto_pause_quick_connect_hint">Temporarily disable ColorOS Quick Connect via Shizuku before connecting so BMW Bluetooth is not preempted, and restore on disconnect.</string>
+    <string name="phone_carplus_sync_night_mode">Sync headlight day/night mode</string>
+    <string name="phone_carplus_sync_night_mode_hint">Follow head unit headlight dark/light transitions via Shizuku during Car+ projection and restore on disconnect.</string>
+    <string name="phone_carplus_auto_screen_off">Auto-turn off phone screen</string>
+    <string name="phone_carplus_auto_screen_off_hint">Turn off the phone display after 5 seconds of active Car+ video. It turns back on when projection stops.</string>
+    <string name="phone_coloros_shizuku_restricted">Shell capability check failed. Check Shizuku authorization and try again.</string>
+    <string name="phone_coloros_shizuku_tip">On ColorOS, start Shizuku and authorize HyperCar to check Shell capabilities.</string>
+    <string name="phone_bmw_id85_mac_warning">A missing phone Bluetooth MAC address may affect the first connection or reconnection to BMW iDrive 8.5. Authorize Shizuku or enter the address manually.</string>
+    <string name="phone_resolution_preset_bmw_wide">1920×720 (BMW)</string>
 </resources>

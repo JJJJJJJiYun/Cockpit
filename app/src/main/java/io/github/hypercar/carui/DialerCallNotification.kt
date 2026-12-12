@@ -19,9 +19,22 @@ import android.service.notification.StatusBarNotification
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import io.github.hypercar.iap2.Iap2CallState
+import io.github.hypercar.session.OplusDeviceBrand
 import java.util.Locale
 
-private const val XIAOMI_IN_CALL_UI = "com.android.incallui"
+private const val OEM_IN_CALL_UI = "com.android.incallui"
+
+internal enum class TrustedInCallUi { Xiaomi, Oplus }
+
+internal fun trustedInCallUi(
+    manufacturer: String,
+    brand: String,
+    verifiedService: () -> Boolean,
+): TrustedInCallUi? = when {
+    manufacturer.equals("Xiaomi", ignoreCase = true) -> TrustedInCallUi.Xiaomi
+    OplusDeviceBrand.isOplus(manufacturer, brand) -> TrustedInCallUi.Oplus
+    else -> null
+}?.takeIf { verifiedService() }
 
 internal data class XiaomiCallActions(val state: Iap2CallState, val answer: Int?, val end: Int?)
 
@@ -73,11 +86,13 @@ internal data class DialerCallNotification(
             val telecom = context.getSystemService(TelecomManager::class.java) ?: return null
             val systemDialer = telecom.systemDialerPackage
             val dialers = setOfNotNull(telecom.defaultDialerPackage, systemDialer)
-            val xiaomi = notifications.any { it.packageName == XIAOMI_IN_CALL_UI } &&
-                isTrustedXiaomiInCallUi(context.packageManager, systemDialer)
+            val hasOemInCall = notifications.any { it.packageName == OEM_IN_CALL_UI }
+            val trusted = if (hasOemInCall) trustedInCallUi(Build.MANUFACTURER.orEmpty(), Build.BRAND.orEmpty()) {
+                isSignatureMatchedInCallUi(context.packageManager, systemDialer, OEM_IN_CALL_UI)
+            } else null
             return notifications.asSequence().filter { it.user == Process.myUserHandle() &&
-                (it.packageName in dialers || xiaomi && it.packageName == XIAOMI_IN_CALL_UI) }
-                .mapNotNull { runCatching { fromNotification(context, it, xiaomi) }.getOrNull() }
+                (it.packageName in dialers || trusted != null && it.packageName == OEM_IN_CALL_UI) }
+                .mapNotNull { runCatching { fromNotification(context, it, trusted == TrustedInCallUi.Xiaomi) }.getOrNull() }
                 .sortedWith(compareByDescending<DialerCallNotification> { it.popup.state == Iap2CallState.RINGING }
                     .thenByDescending { it.postedAt })
                 .firstOrNull()
@@ -91,7 +106,7 @@ internal data class DialerCallNotification(
             val notification = sbn.notification
             if (notification.visibility == Notification.VISIBILITY_SECRET) return null
             if (!isCallStyle(notification)) {
-                return if (xiaomi && sbn.packageName == XIAOMI_IN_CALL_UI) fromXiaomiLegacy(context, sbn) else null
+                return if (xiaomi && sbn.packageName == OEM_IN_CALL_UI) fromXiaomiLegacy(context, sbn) else null
             }
             val extras = notification.extras
             fun intent(key: String): PendingIntent? =
@@ -114,7 +129,7 @@ internal data class DialerCallNotification(
             }
             val person = extras.getParcelable<Person>(Notification.EXTRA_CALL_PERSON)
             val number = person?.uri.telNumber() ?: notification.peopleNumber() ?: person?.name.asPhoneNumber()
-                ?: notification.xiaomiNumber().takeIf { xiaomi && sbn.packageName == XIAOMI_IN_CALL_UI }
+                ?: notification.xiaomiNumber().takeIf { xiaomi && sbn.packageName == OEM_IN_CALL_UI }
             return build(sbn, state, number, answer, end)
         }
 
@@ -182,10 +197,10 @@ internal data class DialerCallNotification(
             intent.creatorPackage == packageName && intent.creatorUserHandle == user && intent.creatorUid == uid
 
         @Suppress("DEPRECATION") // ResolveInfoFlags requires API 33.
-        private fun isTrustedXiaomiInCallUi(packages: PackageManager, systemDialer: String?): Boolean {
-            if (systemDialer == null || !android.os.Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true) ||
-                packages.checkSignatures(systemDialer, XIAOMI_IN_CALL_UI) != PackageManager.SIGNATURE_MATCH) return false
-            return packages.queryIntentServices(Intent("android.telecom.InCallService").setPackage(XIAOMI_IN_CALL_UI),
+        private fun isSignatureMatchedInCallUi(packages: PackageManager, systemDialer: String?, inCallPkg: String): Boolean {
+            if (systemDialer == null ||
+                packages.checkSignatures(systemDialer, inCallPkg) != PackageManager.SIGNATURE_MATCH) return false
+            return packages.queryIntentServices(Intent("android.telecom.InCallService").setPackage(inCallPkg),
                 PackageManager.MATCH_SYSTEM_ONLY or PackageManager.GET_META_DATA)
                 .any { service -> service.serviceInfo?.let {
                     it.exported && it.permission == Manifest.permission.BIND_INCALL_SERVICE &&

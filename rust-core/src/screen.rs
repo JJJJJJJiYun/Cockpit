@@ -99,6 +99,8 @@ const SCREEN_FLAG_ENCRYPTED: u8 = 0x04;
 const KEEPALIVE_INTERVAL_MS: u64 = 1_000;
 // Diagnostic threshold only. Scheduling is based exclusively on KEEPALIVE_INTERVAL_MS.
 const KEEPALIVE_GAP_MS: u128 = 1_500;
+/** 主屏 TCP 发送队列积压超过该阈值时丢弃非关键 P 帧并请求 IDR，防止 2.4GHz 拥塞饿死控制心跳。 */
+const CONGESTION_SHED_OUTQ_BYTES: u32 = 768 * 1024;
 
 pub(crate) fn observe_receiver_keyframe_request(
     pipeline: &parking_lot::Mutex<crate::pipeline::Pipeline>, control: u64, reason: &'static str,
@@ -179,6 +181,9 @@ pub struct ScreenSender {
     source_frames: u64,
     ownership_skips: u64,
     sync_skips: u64,
+    congestion_skips: u64,
+    congestion_shed_outq_bytes: Option<u32>,
+    last_congestion_log: Option<tokio::time::Instant>,
     written_idrs: u64,
     wire_bytes: u64,
     last_source: Option<tokio::time::Instant>,
@@ -238,6 +243,9 @@ impl ScreenSender {
             source_frames: 0,
             ownership_skips: 0,
             sync_skips: 0,
+            congestion_skips: 0,
+            congestion_shed_outq_bytes: Some(CONGESTION_SHED_OUTQ_BYTES),
+            last_congestion_log: None,
             written_idrs: 0,
             wire_bytes: 0,
             last_source: None,
@@ -249,7 +257,30 @@ impl ScreenSender {
         }
     }
 
-    pub(crate) fn mark_instrument_map(&mut self) { self.instrument_map = true; }
+    pub(crate) fn mark_instrument_map(&mut self) {
+        self.instrument_map = true;
+        self.congestion_shed_outq_bytes = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_congestion_shed_threshold(&mut self, bytes: Option<u32>) {
+        self.congestion_shed_outq_bytes = bytes;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn tcp_outq_bytes(&self) -> Option<u32> {
+        let mut queued: libc::c_int = 0;
+        if unsafe { libc::ioctl(self.w.as_ref().as_raw_fd(), libc::TIOCOUTQ, &mut queued) } == 0 && queued >= 0 {
+            Some(queued as u32)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn tcp_outq_bytes(&self) -> Option<u32> {
+        None
+    }
 
     pub(crate) fn mark_instrument_probe(&mut self, trace: u64, connection: i64) {
         self.mark_instrument_map();
@@ -466,8 +497,8 @@ impl ScreenSender {
     pub fn diagnostics(&self) -> String {
         self.sample_tcp();
         let age = |t: Option<tokio::time::Instant>| t.map(|v| v.elapsed().as_millis() as i64).unwrap_or(-1);
-        format!("source_units={} skipped_owner={} skipped_sync={} tcp_written_frames={} tcp_written_bytes={} payload_bytes={} written_idrs={} config={} waiting_idr={} phone_owned={:?} source_age_ms={} write_age_ms={} {} receiver_display=unknown",
-            self.source_frames, self.ownership_skips, self.sync_skips, self.frames, self.wire_bytes,
+        format!("source_units={} skipped_owner={} skipped_sync={} skipped_congestion={} tcp_written_frames={} tcp_written_bytes={} payload_bytes={} written_idrs={} config={} waiting_idr={} phone_owned={:?} source_age_ms={} write_age_ms={} {} receiver_display=unknown",
+            self.source_frames, self.ownership_skips, self.sync_skips, self.congestion_skips, self.frames, self.wire_bytes,
             self.bytes, self.written_idrs, self.config_sent, self.waiting_idr, self.last_owner,
             age(self.last_source), age(self.last_write), self.keepalive_summary())
     }
@@ -710,6 +741,27 @@ impl ScreenSender {
                 self.video_log(format_args!("awaiting config/IDR config={} idr={is_idr}; requested sync frame", self.config_sent));
             }
             return Ok(true);
+        }
+        if !is_idr && !self.instrument_map {
+            if let (Some(limit), Some(outq)) = (self.congestion_shed_outq_bytes, self.tcp_outq_bytes()) {
+                if outq >= limit {
+                    self.congestion_skips = self.congestion_skips.saturating_add(1);
+                    self.waiting_idr = true;
+                    if self.last_sync_request.map(|t| t.elapsed() >= Duration::from_secs(1)).unwrap_or(true) {
+                        self.last_sync_request = Some(tokio::time::Instant::now());
+                        self.note_keyframe_request("tcp_congestion_shed");
+                        crate::emit_force_keyframe();
+                    }
+                    if self.last_congestion_log.map(|t| t.elapsed() >= Duration::from_secs(2)).unwrap_or(true) {
+                        self.last_congestion_log = Some(tokio::time::Instant::now());
+                        self.video_log(format_args!(
+                            "TCP congestion outq={outq}B >= {limit}B; shed non-IDR frame (skipped_congestion={}) and requested IDR to protect control channel",
+                            self.congestion_skips
+                        ));
+                    }
+                    return Ok(true);
+                }
+            }
         }
         let resuming = self.waiting_idr;
         if self.waiting_idr {
@@ -1366,6 +1418,68 @@ mod tests {
         let mut body = vec![0;n]; peer.read_exact(&mut body).await.unwrap();
         assert!(crate::bplist::parse(&body).unwrap().get("encoderCurrentFPS").is_some());
         assert_eq!(s.frame_counter, 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn tcp_congestion_sheds_non_idr_and_recovers_cleanly_on_next_idr() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (_, write) = client.into_split();
+        let mut sender = ScreenSender::new(write, ScreenCipher::ChaCha([7; 32]), 1920, 560, false);
+        // Set a low congestion threshold so a single unread frame creates measurable TIOCOUTQ backlog.
+        sender.set_congestion_shed_threshold(Some(1024));
+        let mut idr = vec![0, 0, 0, 1, 0x67, 0x42, 0, 0x1f, 0, 0, 0, 1, 0x68, 1, 0, 0, 0, 1, 0x65];
+        idr.extend(std::iter::repeat(0xAA).take(4096));
+        sender.send_video_annexb(&idr, 1000).await.unwrap();
+        assert_eq!(sender.frames_sent(), 1);
+        assert_eq!(sender.congestion_skips, 0);
+
+        // Peer hasn't drained yet; write a few P-frames until kernel outq crosses threshold.
+        let mut p_frame = vec![0, 0, 0, 1, 0x41];
+        p_frame.extend(std::iter::repeat(0xBB).take(8192));
+        for i in 0..64u64 {
+            sender.send_video_annexb(&p_frame, 2000 + i * 1000).await.unwrap();
+            if sender.congestion_skips > 0 {
+                break;
+            }
+        }
+        // Even if loopback socket drained quickly into peer's rcvbuf, simulate real stalled peer by filling peer rcvbuf.
+        if sender.congestion_skips == 0 {
+            let big = vec![0, 0, 0, 1, 0x41, 0xCC].into_iter().chain(std::iter::repeat(0xCC).take(65536)).collect::<Vec<_>>();
+            for i in 0..64u64 {
+                sender.send_video_annexb(&big, 100_000 + i * 1000).await.unwrap();
+                if sender.congestion_skips > 0 {
+                    break;
+                }
+            }
+        }
+        assert!(sender.congestion_skips >= 1, "stalled TCP peer must trigger non-IDR congestion shedding");
+        assert!(sender.waiting_idr, "after shedding a P-frame, sender must wait for an IDR to avoid decode corruption");
+        let frames_before_skip = sender.frames_sent();
+
+        // Subsequent P-frame while waiting_idr must be skipped via sync_skips, not sent.
+        sender.send_video_annexb(&p_frame, 500_000).await.unwrap();
+        assert_eq!(sender.frames_sent(), frames_before_skip);
+
+        // Drain peer and send a fresh IDR; stream must resume cleanly with valid ChaCha decryption.
+        let drain = tokio::spawn(async move {
+            let mut total = 0usize;
+            let mut buf = vec![0u8; 65536];
+            loop {
+                match tokio::time::timeout(Duration::from_millis(200), peer.read(&mut buf)).await {
+                    Ok(Ok(0)) | Err(_) => break total,
+                    Ok(Ok(n)) => total += n,
+                    Ok(Err(e)) => panic!("peer read failed: {e}"),
+                }
+            }
+        });
+        sender.send_video_annexb(&idr, 600_000).await.unwrap();
+        assert_eq!(sender.frames_sent(), frames_before_skip + 1);
+        assert!(!sender.waiting_idr);
+        let drained = drain.await.unwrap();
+        assert!(drained > 0);
     }
 }
 

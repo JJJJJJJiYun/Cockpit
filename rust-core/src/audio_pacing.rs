@@ -590,6 +590,25 @@ impl Drop for PacingTrace {
 
 pub(crate) fn period(rate: u32) -> Duration { Duration::from_nanos(352 * 1_000_000_000 / u64::from(rate)) }
 
+/// 提升音频实时线程调度优先级（对齐 Android THREAD_PRIORITY_URGENT_AUDIO=-19 / AUDIO=-16），
+/// 避免在 ColorOS 等系统后台被压到省电核导致 7.33ms 节拍抖动与 AAC 过期丢帧。
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn elevate_audio_thread_priority(role: &str) -> Option<i32> {
+    for target in [-19, -16, -10] {
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, target) } == 0 {
+            crate::emit_log(&format!("AUDIO-THREAD: elevated {role} tid={} nice={target}", thread_id()));
+            return Some(target);
+        }
+    }
+    crate::emit_log(&format!("AUDIO-THREAD: {role} tid={} kept default nice (setpriority denied)", thread_id()));
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn elevate_audio_thread_priority(_role: &str) -> Option<i32> {
+    None
+}
+
 pub(crate) fn current_pcm_due(scheduled: Instant, missed_frames: u64, rate: u32) -> Instant {
     let missed_slots = missed_frames / crate::audio_out::SAMPLES_PER_PACKET as u64;
     let slot_ns = period(rate).as_nanos() as u64;

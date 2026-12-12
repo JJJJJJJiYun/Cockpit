@@ -579,7 +579,7 @@ fn preview_wire(cipher: &SharedCipher, plaintext: Vec<u8>) -> (Vec<u8>, Option<u
 pub(crate) enum FeedbackFailure { Timeout, Rejected, EmptyServerError }
 
 enum RequestPurpose<'a> {
-    Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff,
+    Ordinary, SessionSetup, FeedbackRetry { previous: FeedbackFailure, terminal: bool }, BluetoothHandoff,
     InstrumentSetup(&'a DeferredReply, Option<ReplyCancellation<'a>>), NavigationDuck(&'a DeferredReply),
     Metrics, RealtimeFlush, CheckedModes(ModeWriteCondition<'a>),
 }
@@ -1122,8 +1122,19 @@ impl RtspChannel {
             .map_err(|error| error.to_string())
     }
 
+    #[cfg(test)]
     pub(crate) async fn request_feedback(&self, previous_failure: Option<FeedbackFailure>) -> Result<RtspMessage, RequestError> {
-        let purpose = previous_failure.map_or(RequestPurpose::Ordinary, RequestPurpose::FeedbackRetry);
+        self.request_feedback_with_terminal(previous_failure, previous_failure.is_some()).await
+    }
+
+    pub(crate) async fn request_feedback_with_terminal(
+        &self,
+        previous_failure: Option<FeedbackFailure>,
+        terminal_on_failure: bool,
+    ) -> Result<RtspMessage, RequestError> {
+        let purpose = previous_failure.map_or(RequestPurpose::Ordinary, |previous| {
+            RequestPurpose::FeedbackRetry { previous, terminal: terminal_on_failure }
+        });
         self.request_resolved("POST", "/feedback", &[], "application/octet-stream", &[],
             Duration::from_secs(3), None, purpose, None).await
     }
@@ -1312,8 +1323,8 @@ impl RtspChannel {
         if feedback {
             feedback_log("feedback_queued",
                 format!("RTSP#{} CSeq={cseq} afterRejection={} afterTimeout={}", self.trace_id,
-                    matches!(purpose, RequestPurpose::FeedbackRetry(FeedbackFailure::Rejected | FeedbackFailure::EmptyServerError)),
-                    matches!(purpose, RequestPurpose::FeedbackRetry(FeedbackFailure::Timeout))));
+                    matches!(purpose, RequestPurpose::FeedbackRetry { previous: FeedbackFailure::Rejected | FeedbackFailure::EmptyServerError, .. }),
+                    matches!(purpose, RequestPurpose::FeedbackRetry { previous: FeedbackFailure::Timeout, .. })));
         }
         let result = self.request_transaction(method, path, body, content_type, extra_headers,
             timeout, written, purpose, deadline, cseq, check, queue, idc23_trace.as_ref().map(|trace| &trace.0)).await;
@@ -1519,7 +1530,10 @@ impl RtspChannel {
         let reply_deadline = if matches!(purpose, RequestPurpose::NavigationDuck(_)) {
             deadline.min(tokio::time::Instant::now() + Duration::from_millis(100))
         } else { deadline };
-        let feedback_retry = match &purpose { RequestPurpose::FeedbackRetry(previous) => Some(*previous), _ => None };
+        let feedback_retry = match &purpose {
+            RequestPurpose::FeedbackRetry { previous, terminal } => Some((*previous, *terminal)),
+            _ => None,
+        };
         let reply = match purpose {
             RequestPurpose::InstrumentSetup(late, cancel) => {
                 let retire_at = deadline + Self::INSTRUMENT_LATE_REPLY_GRACE;
@@ -1577,10 +1591,10 @@ impl RtspChannel {
                 Err(RequestError::ReplyTimeout(format!("RTSP 超时（{timeout:?}，CSeq={cseq} {method} {path}）")))
             }
         };
-        if let Some(previous) = feedback_retry {
+        if let Some((previous, terminal)) = feedback_retry {
             let transport_confirmed = result.as_ref().is_ok_and(|reply| reply.status() == 200 ||
                 (previous == FeedbackFailure::EmptyServerError && reply.is_empty_server_error()));
-            if !transport_confirmed {
+            if !transport_confirmed && terminal {
                 self.record_feedback_failure();
             }
         }

@@ -853,9 +853,10 @@ async fn negotiate_connection(
     // 激活等待与后续音频协商期间也必须保持会话存活。
     // 句柄由协商结果持有；协商失败/取消时 Drop 自动停止本轮任务。
     let idle_only = crate::udp_keepalive::idle_only(&p.head_unit_profile, p.id9_screen_bootstrap, mbux_media_compat, desktop);
-    let mut heartbeat_tasks = spawn_keepalive_loops(
+    let feedback_timeout_retries = if p.head_unit_profile == "bmw_id85" { BMW_ID85_FEEDBACK_TIMEOUT_RETRIES } else { 1 };
+    let mut heartbeat_tasks = spawn_keepalive_loops_with_retries(
         channel.clone(), factory.clone(), keep_alive_port, p.car_ip.clone(), stop.clone(), Some(wifi_iap_id), idle_only,
-        p.pipeline.clone(), p.head_unit_profile == "bmw_id9",
+        p.pipeline.clone(), p.head_unit_profile == "bmw_id9", feedback_timeout_retries,
     );
     keepalive.0.append(&mut heartbeat_tasks.0);
     if p.head_unit_profile == "bmw_id85" && !desktop && p.request_receiver_stats {
@@ -1573,6 +1574,56 @@ mod shutdown_tests {
         }
         tokio::time::timeout(Duration::from_secs(4), &mut tasks.0[0]).await
             .expect("two consecutive unanswered feedback requests must end the worker").unwrap();
+    }
+
+    #[tokio::test]
+    async fn bmw_id85_feedback_survives_three_consecutive_timeouts_and_recovers() {
+        let (control, mut peer) = pair().await;
+        let tasks = spawn_keepalive_loops_with_retries(
+            control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
+            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), false,
+            BMW_ID85_FEEDBACK_TIMEOUT_RETRIES,
+        );
+        let mut previous = 0;
+        for attempt in 1..=4 {
+            let request = read_request_with_timeout(&mut peer, Duration::from_secs(6)).await;
+            assert_eq!(request.first_line, "POST /feedback RTSP/1.0");
+            let cseq = request.cseq().unwrap();
+            assert!(cseq > previous);
+            // Let attempts 1..=3 time out; respond 200 OK on attempt 4 (3rd retry).
+            if attempt == 4 {
+                peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await.unwrap();
+            }
+            previous = cseq;
+        }
+        // Session must remain live and send attempt 5 after recovery.
+        let request5 = read_request_with_timeout(&mut peer, Duration::from_secs(3)).await;
+        assert_eq!(request5.first_line, "POST /feedback RTSP/1.0");
+        assert!(request5.cseq().unwrap() > previous);
+        assert!(control.session_is_live());
+        assert!(!tasks.0[0].is_finished());
+        tasks.0[0].abort();
+    }
+
+    #[tokio::test]
+    async fn bmw_id85_feedback_stops_after_fourth_consecutive_timeout() {
+        let (control, mut peer) = pair().await;
+        let mut tasks = spawn_keepalive_loops_with_retries(
+            control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
+            Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), false,
+            BMW_ID85_FEEDBACK_TIMEOUT_RETRIES,
+        );
+        let mut previous = 0;
+        for _ in 1..=4 {
+            let request = read_request_with_timeout(&mut peer, Duration::from_secs(6)).await;
+            assert_eq!(request.first_line, "POST /feedback RTSP/1.0");
+            let cseq = request.cseq().unwrap();
+            assert!(cseq > previous);
+            previous = cseq;
+        }
+        tokio::time::timeout(Duration::from_secs(4), &mut tasks.0[0]).await
+            .expect("four consecutive unanswered feedback requests must end BMW ID8.5 worker").unwrap();
     }
 
     #[tokio::test]
@@ -5723,6 +5774,10 @@ impl Drop for KeepaliveTasks {
     }
 }
 
+/// BMW ID8.5 在 2.4GHz 路口瞬时干扰下允许连续 3 次超时重试（共 4 次超时 ≈ 15s）再判保活失败。
+const BMW_ID85_FEEDBACK_TIMEOUT_RETRIES: u8 = 3;
+
+#[cfg(test)]
 fn spawn_keepalive_loops(
     channel: Arc<RtspChannel>,
     factory: Arc<dyn SocketProvider>,
@@ -5733,6 +5788,24 @@ fn spawn_keepalive_loops(
     idle_only: bool,
     pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
     trace_buffered_recovery: bool,
+) -> KeepaliveTasks {
+    spawn_keepalive_loops_with_retries(
+        channel, factory, keep_alive_port, car_ip, stop, wifi_iap_id, idle_only,
+        pipeline, trace_buffered_recovery, 1,
+    )
+}
+
+fn spawn_keepalive_loops_with_retries(
+    channel: Arc<RtspChannel>,
+    factory: Arc<dyn SocketProvider>,
+    keep_alive_port: u16,
+    car_ip: String,
+    stop: Arc<Notify>,
+    wifi_iap_id: Option<u64>,
+    idle_only: bool,
+    pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
+    trace_buffered_recovery: bool,
+    max_timeout_retries: u8,
 ) -> KeepaliveTasks {
     let mut tasks = Vec::new();
     if keep_alive_port != 0 {
@@ -5751,7 +5824,7 @@ fn spawn_keepalive_loops(
             biased;
             _ = stop.notified() => return,
             cause = &mut teardown => cause,
-            failure = run_feedback(&channel, wifi_iap_id, &pipeline, trace_buffered_recovery) => {
+            failure = run_feedback_with_timeout_retries(&channel, wifi_iap_id, &pipeline, trace_buffered_recovery, max_timeout_retries) => {
                 if channel.peer_teardown_pending() {
                     tokio::select! {
                         _ = stop.notified() => return,
@@ -5768,14 +5841,26 @@ fn spawn_keepalive_loops(
     KeepaliveTasks(tasks, None, None)
 }
 
+#[cfg(test)]
 pub(crate) async fn run_feedback(
     channel: &RtspChannel,
     wifi_iap_id: Option<u64>,
     pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>,
     trace_buffered_recovery: bool,
 ) -> RtspEndCause {
+    run_feedback_with_timeout_retries(channel, wifi_iap_id, pipeline, trace_buffered_recovery, 1).await
+}
+
+pub(crate) async fn run_feedback_with_timeout_retries(
+    channel: &RtspChannel,
+    wifi_iap_id: Option<u64>,
+    pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>,
+    trace_buffered_recovery: bool,
+    max_timeout_retries: u8,
+) -> RtspEndCause {
     let mut first_reply = true;
     let mut previous_failure = None;
+    let mut consecutive_timeouts: u8 = 0;
     let mut audio_trace = crate::audio_diagnostics::FeedbackTrace::new(trace_buffered_recovery);
     let mut video_trace = crate::video_feedback::FeedbackTrace::default();
     let (nav_probe_tx, mut nav_probe_rx) = tokio::sync::mpsc::channel(crate::nav_recovery_diagnostics::FEEDBACK_QUEUE);
@@ -5806,7 +5891,12 @@ pub(crate) async fn run_feedback(
             let Ok(event) = nav_probe_rx.try_recv() else { break; };
             nav_probes.push((event, 1));
         }
-        let reply = channel.request_feedback(previous_failure).await;
+        let terminal_on_failure = match previous_failure {
+            Some(FeedbackFailure::Timeout) => consecutive_timeouts >= max_timeout_retries,
+            Some(_) => true,
+            None => false,
+        };
+        let reply = channel.request_feedback_with_terminal(previous_failure, terminal_on_failure).await;
         nav_probes.retain_mut(|(event, poll)| {
             event.log_feedback(rtsp, *poll, &reply);
             *poll += 1;
@@ -5823,8 +5913,10 @@ pub(crate) async fn run_feedback(
                         crate::media_log::offer(line);
                     }
                 }
+                let recovered_timeouts = consecutive_timeouts;
+                consecutive_timeouts = 0;
                 if previous_failure.take().is_some() {
-                    channel.log_idc23(format!("AIRPLAY: feedback 应答恢复 status=200 CSeq={:?}", reply.cseq()));
+                    channel.log_idc23(format!("AIRPLAY: feedback 应答恢复 status=200 CSeq={:?} after_timeouts={recovered_timeouts}", reply.cseq()));
                 }
                 if first_reply {
                     channel.log_idc23(format!("AIRPLAY: feedback 首次成功应答 status=200 CSeq={:?}", reply.cseq()));
@@ -5845,15 +5937,26 @@ pub(crate) async fn run_feedback(
                     }
                     return RtspEndCause::FeedbackFailed;
                 }
+                consecutive_timeouts = 0;
                 previous_failure = Some(if empty_server_error { FeedbackFailure::EmptyServerError }
                     else { FeedbackFailure::Rejected });
             }
-            Err(crate::rtsp::RequestError::ReplyTimeout(detail)) if previous_failure.is_none() && !channel.is_closed() => {
+            Err(crate::rtsp::RequestError::ReplyTimeout(detail))
+                if !channel.is_closed()
+                    && (previous_failure.is_none()
+                        || (previous_failure == Some(FeedbackFailure::Timeout)
+                            && consecutive_timeouts < max_timeout_retries)) =>
+            {
+                consecutive_timeouts = consecutive_timeouts.saturating_add(1);
                 previous_failure = Some(FeedbackFailure::Timeout);
-                channel.log_idc23(format!("AIRPLAY: feedback 首次应答超时，下个周期使用新 CSeq 再发：{detail}"));
+                if consecutive_timeouts == 1 {
+                    channel.log_idc23(format!("AIRPLAY: feedback 首次应答超时（预算 {consecutive_timeouts}/{max_timeout_retries}），下个周期使用新 CSeq 再发：{detail}"));
+                } else {
+                    channel.log_idc23(format!("AIRPLAY: feedback 连续应答超时（第 {consecutive_timeouts}/{max_timeout_retries} 次重试），下个周期使用新 CSeq 再发：{detail}"));
+                }
             }
             Err(error) => {
-                channel.log_idc23(format!("AIRPLAY: feedback stopped: {error}"));
+                channel.log_idc23(format!("AIRPLAY: feedback stopped (timeouts={consecutive_timeouts}/{max_timeout_retries}): {error}"));
                 return RtspEndCause::FeedbackFailed;
             }
         }

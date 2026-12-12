@@ -36,6 +36,37 @@ use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
 
+/// 为实时音频 UDP 套接字标记 DSCP EF（0xB8 → Wi-Fi WMM AC_VO），在 2.4GHz 并发高码率视频时优先保音频。
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn configure_audio_udp_qos(socket: &UdpSocket) {
+    use std::os::fd::AsRawFd;
+    const DSCP_EF_TOS: libc::c_int = 0xB8;
+    let fd = socket.as_raw_fd();
+    let is_v6 = socket.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    unsafe {
+        if is_v6 {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_TCLASS,
+                (&DSCP_EF_TOS as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        } else {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                (&DSCP_EF_TOS as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn configure_audio_udp_qos(_socket: &UdpSocket) {}
+
 /** 每包样本帧数 = AirPlay 标准 SPF 352（48000/352 ≈ 136 包/秒）。 */
 pub const SAMPLES_PER_PACKET: usize = 352;
 /** 立体声。 */
@@ -409,6 +440,12 @@ impl AudioOut {
     }
 
     fn with_transport(transport: AudioTransport, sync: Option<UdpSocket>, stream_key: [u8; 32], payload_type: u8) -> Self {
+        if let AudioTransport::Realtime(ref data) = transport {
+            configure_audio_udp_qos(data);
+        }
+        if let Some(ref sync_sock) = sync {
+            configure_audio_udp_qos(sync_sock);
+        }
         Self {
             transport,
             sync: sync.map(std::sync::Arc::new),

@@ -103,11 +103,26 @@ object WifiIap2Bridge {
         }
     }
 
+    private var nextCarPlusGpsLogAtMs = 0L
+
     @Synchronized private fun publishVehicleLocation(worker: Worker, location: Iap2VehicleLocation?) {
         if (active !== worker || worker.closed) return
         liveVehicleLocation.value = location
         if (location == null || System.nanoTime() / 1_000_000 - location.receivedAtMillis < 2_000) {
-            RustCoreBridge.nativePublishCarWithGps(worker.id, location?.carLifeGpsFields(System.currentTimeMillis()))
+            val fields = location?.carLifeGpsFields(System.currentTimeMillis())
+            RustCoreBridge.nativePublishCarWithGps(worker.id, fields)
+            if (fields != null &&
+                io.github.hypercar.settings.SettingsStore.debugLogEnabled &&
+                HyperCarRepo.carWithLinkHudFallbackAllowed
+            ) {
+                val now = System.nanoTime() / 1_000_000L
+                if (now >= nextCarPlusGpsLogAtMs) {
+                    nextCarPlusGpsLogAtMs = now + 60_000L
+                    HyperCarRepo.log(
+                        "CARPLUS-GPS: submitted fixQuality=${location.fixQuality} sats=${location.satellitesUsed} heading=${location.bearingDegrees != null}",
+                    )
+                }
+            }
         }
     }
 
@@ -119,6 +134,7 @@ object WifiIap2Bridge {
         if (active !== worker) return
         liveVehicleStatus.value = Iap2VehicleStatus()
         liveVehicleLocation.value = null
+        nextCarPlusGpsLogAtMs = 0L
         RustCoreBridge.nativePublishCarWithGps(worker.id, null)
         liveWheelSpeed.value = null
     }

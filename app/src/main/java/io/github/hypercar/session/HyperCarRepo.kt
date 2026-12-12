@@ -70,6 +70,7 @@ import io.github.hypercar.yadea.YadeaP2p
 import io.github.hypercar.yadea.YadeaProjectionService
 import io.github.hypercar.yadea.YadeaScanHandoff
 import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.spike.SpikeShell
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -125,6 +126,55 @@ object HyperCarRepo {
         val network: Network, val peer: String, val credentials: CarWifiRequestIdentity, val bssid: String,
     )
     private val carWithEntries = CarWithEntryGate { RustCoreBridge.nativeStopCarWith(it) }
+    private val oppoQuickConnectGuard = OppoQuickConnectGuard()
+    private var carPlusZeroFrameWatchdogJob: Job? = null
+
+    internal fun restoreCarPlusScreenPowerNow() {
+        carPlusScreenPowerGuard.restore("用户关闭自动息屏开关")
+    }
+
+    internal fun restoreCarPlusNightModeNow() {
+        carPlusNightModeBridge.restoreIfNeeded(connectionAttemptId, "用户关闭日夜同步")
+    }
+
+    private fun retireCarPlusVideo(reason: String) {
+        carPlusZeroFrameWatchdogJob?.cancel()
+        carPlusZeroFrameWatchdogJob = null
+        carPlusScreenPowerGuard.restore(reason)
+    }
+
+    private val screenRebinding = AtomicBoolean()
+
+    private fun rebindForScreenRestore() {
+        val context = appContext() ?: return
+        if (!ShizukuTools.isReady || !screenRebinding.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                if (!SpikeShell.isConnected()) SpikeShell.connect(context)
+                if (SpikeShell.isConnected()) carPlusScreenPowerGuard.retryPending("Shell 恢复可用")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                log("CARPLUS-SCREEN: 重新绑定失败 ${error.javaClass.simpleName}")
+            } finally {
+                screenRebinding.set(false)
+            }
+        }
+    }
+
+    private fun retryCarPlusRecovery() {
+        val attempt = connectionAttemptId
+        scope.launch {
+            if (!ShizukuTools.isReady) return@launch
+            carPlusScreenPowerGuard.retryPending("系统状态刷新")
+            fun idle() = !sessionLive.get() && connectionAttemptId == attempt
+            carPlusNightModeBridge.restoreIfNeeded(attempt, "系统状态刷新") {
+                idle() || (connectionAttemptId == attempt && !SettingsStore.carPlusSyncNightMode)
+            }
+            if (!idle()) return@launch
+            oppoQuickConnectGuard.restoreIfNeeded(attempt, "空闲恢复", ::log, ::idle)
+        }
+    }
 
     private fun finishDiagnostic(outcome: String, reason: String) {
         connectionDiagnostics.finish(connectionAttemptId, outcome, reason, endedUptime = SystemClock.uptimeMillis())
@@ -136,6 +186,8 @@ object HyperCarRepo {
     val snapshots: StateFlow<SessionSnapshot> = _snapshots.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val carPlusNightModeBridge = CarPlusNightModeBridge(scope, ::log)
+    private val carPlusScreenPowerGuard = CarPlusScreenPowerGuard(scope, ::log, onShellNeeded = ::rebindForScreenRestore)
     private val mediaLog = MediaDiagnosticLog(eventClock = System::currentTimeMillis, write = ::writeLog)
     private val hfpLog = MediaDiagnosticLog(overflowLabel = "HFP-TIMELINE coverage=unknown", write = ::writeLog)
     private val authenticationLog = MediaDiagnosticLog(overflowLabel = "AUTH-LOG", eventClock = System::currentTimeMillis, write = ::writeLog)
@@ -460,6 +512,7 @@ object HyperCarRepo {
                     }
                 } catch (cancelled: CancellationException) {
                     engineCallbacks.retire()
+                    retireCarPlusVideo("引擎退出")
                     hfpTimeline.retire(callbackOwner)
                     SettingsStore.videoCapabilities.clear()
                     throw cancelled
@@ -512,8 +565,8 @@ object HyperCarRepo {
     private fun stageMs(): Long =
         if (sessionStageStart == 0L) 0L else System.currentTimeMillis() - sessionStageStart
 
-    @Volatile
-    private var connecting = false
+    private val connectingAttempt = AtomicLong()
+    private val connecting get() = connectingAttempt.get() != 0L
 
     /** 在途连接协程：下车/停止时必须取消，否则它会一直等 iAP2 端点（`connecting` 卡 true）。 */
     @Volatile
@@ -732,6 +785,11 @@ object HyperCarRepo {
             // 恢复日志记录开关（诊断页切换过则沿用）
             logRecording = SettingsStore.debugLogEnabled
             _snapshots.value = _snapshots.value.copy(logRecording = logRecording)
+            SpikeShell.onServiceReady = {
+                carPlusScreenPowerGuard.retryPending("Shell 重新绑定")
+            }
+            runCatching { rikka.shizuku.Shizuku.addBinderReceivedListener { retryCarPlusRecovery() } }
+            retryCarPlusRecovery()
             // 落盘日志 + 崩溃兜底：环形缓冲只在内存里，进程一死（原生崩溃 / 被 OOM 杀）
             // 现场就全没了——2026-10-23 20:30 那次崩溃就是这么丢的。这里把日志逐行
             // 追加到 filesDir/hypercar-session.log（每行 flush），重启后先把上一轮的尾部
@@ -1281,7 +1339,7 @@ object HyperCarRepo {
             stopOrigin = "app_retry")
         reconnectJob?.cancel()
         reconnectJob = null
-        connecting = false
+        connectingAttempt.compareAndSet(attempt, 0L)
         if (carSelection == projectionTargetEpoch.captureCarSelection() &&
             AutomaticConnectionPolicy.mayStart(true, SettingsStore.autoConnect, automaticPauseRemaining > 0)) {
             beginConnect(context, "manual-retry", manual = true, systemPrompt = systemPrompt,
@@ -1359,14 +1417,14 @@ object HyperCarRepo {
         retiredSsidAirplayAddresses.set(emptySet())
         airplayHost = null
         airplayPort = 0
-        connecting = true
         lastConnectInviteNudgeAt = 0L
         lastHandoffInviteNudgeAt = 0L
-        io.github.hypercar.carui.MusicNotificationListener.sync(context)
         wifiLosses = WifiLossSnapshots(connectionDiagnostics.begin(source,
             "${profile.id} remote=${selection.remote} " +
                 "activation=${profile.requireAirplayActivation} outbound=${profile.allowOutboundIap2} " +
                 "profileGuard=${profile.dropProfilesBeforeIap2}", SystemClock.uptimeMillis(), aclWake))
+        connectingAttempt.set(connectionAttemptId)
+        io.github.hypercar.carui.MusicNotificationListener.sync(context)
         if (profile.id == HeadUnitProfiles.TOYOTA_WILDLANDER_ID) {
             mediaLog.offer("TOYOTA-SESSION: attempt=$connectionAttemptId start source=$source")
         }
@@ -1379,10 +1437,9 @@ object HyperCarRepo {
         sessionLive.set(true)
         val inboundPeer = sessionTargetCar() ?: wakePeer ?:
             if (sessionCarLifeMode) connectionDiagnostics.currentAclWakePeer(connectionAttemptId) else null
-        if (profile.matchesCoordinatorProfile(coordinatorProfile) &&
-            CarLifeSourcePolicy.canPrepareBmwInbound(sessionCarSource, profile, inboundPeer)) {
-            iap2?.prepareInbound(connectionAttemptId, inboundPeer)
-        }
+        val prepared = if (profile.matchesCoordinatorProfile(coordinatorProfile) &&
+            CarLifeSourcePolicy.canPrepareBmwInbound(sessionCarSource, profile, inboundPeer)) iap2 else null
+        prepared?.prepareInbound(connectionAttemptId, inboundPeer)
         // Readers that observe the published successor must also see its live flag and ID.
         discoveryHandoff = moving?.let { DiscoverabilityHandoff(it.origin, connectionAttemptId) }
         standbyEndpoint.get()?.takeIf { it.sourceIsCurrent }?.bluetoothHotspot?.let {
@@ -1397,7 +1454,25 @@ object HyperCarRepo {
         sessionStageStart = System.currentTimeMillis()
         push(link = LinkState.Negotiating("检查 Shizuku"))
         connectJob?.cancel()
-        connectJob = scope.launch {
+        connectJob = scope.launchConnectionAttempt(attempt,
+            cancelInbound = { prepared?.cancelPreparedInbound(it) },
+            finish = { completed ->
+                if (connectingAttempt.compareAndSet(completed, 0L) && !hasCurrentSession) {
+                    wifiReconnectMonitor?.signals?.replayForIdle()
+                }
+                appContext()?.let { io.github.hypercar.carui.MusicNotificationListener.sync(it) }
+            },
+        ) {
+            if (OplusDeviceBrand.isOplus() && carWithProvider == CarWithSourceProvider.Oppo) {
+                try {
+                    oppoQuickConnectGuard.suspendIfEnabled(attempt, SettingsStore.oppoAutoPauseQuickConnect, ::log)
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    log("CARPLUS-QC: 暂停异常（忽略并继续连接）：${t.message}")
+                }
+            }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             runConnect(context.applicationContext, attempt, wakePeer, manual, systemPrompt, suppressManualWindow)
         }
     }
@@ -4255,6 +4330,7 @@ object HyperCarRepo {
                     if (!sessionLive.get() || connectionAttemptId != diagnosticId || sessionSockets !== sockets) return
                     hfpTimeline.retire(engineCallbacks.current())
                     engineCallbacks.retire()
+                    retireCarPlusVideo("引擎退出")
                     SettingsStore.receiverMaxFps = null
                     io.github.hypercar.carui.CarDisplayLayout.viewAreaChoices.value = null
                     io.github.hypercar.carui.CarReceiverUi.reset()
@@ -4396,18 +4472,12 @@ object HyperCarRepo {
         } catch (t: Throwable) {
             fail("会话异常: ${t.message}")
         } finally {
-            iap2?.cancelPreparedInbound(diagnosticId)
             connectionEndpoints?.let {
                 activeEndpointInbox.compareAndSet(it, null)
                 it.second.close()
             }
             caff.close(invited.get())
             discoveryJob?.cancel()
-            if (connectionAttemptId == diagnosticId) {
-                connecting = false
-                if (!hasCurrentSession) wifiReconnectMonitor?.signals?.replayForIdle()
-            }
-            appContext()?.let { io.github.hypercar.carui.MusicNotificationListener.sync(it) }
         }
     }
 
@@ -4615,6 +4685,10 @@ object HyperCarRepo {
         // Display and encoder cleanup can block in shell calls, so it runs asynchronously.
         sessionUiJob?.cancel()
         sessionUiJob = null
+        retireCarPlusVideo("会话结束")
+        val releasedAttempt = connectionAttemptId
+        carPlusNightModeBridge.restoreIfNeeded(releasedAttempt, "会话结束")
+        scope.launch { oppoQuickConnectGuard.restoreIfNeeded(releasedAttempt, "会话结束", ::log) }
         CarUiCaster.stopAsync(io.github.hypercar.navigation.AmapLinkNavigation::routeInProgress)
         io.github.hypercar.navigation.NavigationSources.clear()
         sessionSockets?.invalidate() // 阻止旧引擎继续创建/移交 socket，先于 nativeStop。
@@ -6551,6 +6625,18 @@ object HyperCarRepo {
                 else s.copy(pipeline = next)
             }
             if (_snapshots.value.pipeline == next) {
+                if (carWithLinkHudFallbackAllowed && SettingsStore.carPlusAutoScreenOff && next.hasCarPlusVideo()) {
+                    val attempt = connectionAttemptId
+                    val engine = engineCallbacks.current()
+                    carPlusScreenPowerGuard.scheduleOff(next.generation) {
+                        sessionLive.get() && streaming && connectionAttemptId == attempt &&
+                            engineCallbacks.isCurrent(engine) && carWithLinkHudFallbackAllowed &&
+                            SettingsStore.carPlusAutoScreenOff && proactiveActivation.get()?.rejected != true &&
+                            _snapshots.value.pipeline.let { it.generation == next.generation && it.hasCarPlusVideo() }
+                    }
+                } else {
+                    carPlusScreenPowerGuard.videoLost()
+                }
                 next.videoTcpEvidence?.let { connectionDiagnostics.videoSample(connectionAttemptId, engineCallbacks.current(), it) }
                 // Bounded observation only: no retry, ownership claim or success inference.
                 val key = "${next.activationLabel}/${next.wifiIap2}/${next.audioReady}"
@@ -6592,6 +6678,7 @@ object HyperCarRepo {
             val engineNetwork = sockets?.network
             if ((state == "failed" || state == "ended") && sessionSockets === sockets &&
                 engineCallbacks.isCurrent(callbackOwner)) sockets?.noteTransportEnded()
+            if (state in setOf("failed", "ended", "error", "stopping")) retireCarPlusVideo("引擎状态 $state")
             val activation = proactiveActivation.get()
             if (state in setOf("failed", "ended", "error") && activation?.interceptTerminal(detail) == true) {
                 if (sessionSockets === sockets && engineCallbacks.isCurrent(callbackOwner)) sockets?.noteTransportEnded()
@@ -6747,7 +6834,18 @@ object HyperCarRepo {
                     // The source service already receives and caches independently.
                     val ctx = appContext()
                     if (carWithLinkHudFallbackAllowed) {
-                        log("CARPLUS-CAP: profile=${headUnitProfile.protocolProfileId} source=$sessionCarSource provider=${carWithEntries.provider(connectionAttemptId)} hud=$hudNavigationAllowed linkFallback=$carWithLinkHudFallbackAllowed instrument=$carWithInstrumentMapAllowed shizuku=${ShizukuTools.isReady} shellBound=${io.github.hypercar.spike.SpikeShell.userServiceBinder != null}")
+                        log("CARPLUS-CAP: profile=${headUnitProfile.protocolProfileId} source=$sessionCarSource provider=${carWithEntries.provider(connectionAttemptId)} hud=$hudNavigationAllowed linkFallback=$carWithLinkHudFallbackAllowed instrument=$carWithInstrumentMapAllowed shizuku=${ShizukuTools.isReady} shellBound=${io.github.hypercar.spike.SpikeShell.userServiceBinder != null} codec=${SettingsStore.videoCodec} fps=${SettingsStore.videoFps} qcPause=${SettingsStore.oppoAutoPauseQuickConnect} nightSync=${SettingsStore.carPlusSyncNightMode} autoScreenOff=${SettingsStore.carPlusAutoScreenOff}")
+                        if (SettingsStore.debugLogEnabled) {
+                            val np = MusicBridge.state.value
+                            log("CARPLUS-MEDIA: available=${np.available} status=${np.playbackStatus} hasTitle=${np.title.isNotBlank()} hasArt=${np.albumArt != null}")
+                        }
+                        carPlusZeroFrameWatchdogJob?.cancel()
+                        carPlusZeroFrameWatchdogJob = scope.scheduleCarPlusVideoDiagnostic({
+                            _snapshots.value.video.takeIf {
+                                sessionLive.get() && streaming && connectionAttemptId == diagnosticId &&
+                                    engineCallbacks.isCurrent(callbackOwner)
+                            }
+                        }, ::log)
                     }
                     if (ctx != null && carWithInstrumentMapAllowed) {
                         io.github.hypercar.core.CarWithInstrumentMap.refresh()
@@ -6867,6 +6965,13 @@ object HyperCarRepo {
         override fun onNightMode(night: Boolean) {
             io.github.hypercar.carui.CarReceiverUi.setLegacyNight(night)
             log("CARUI: 车机日夜模式 night=$night")
+            if (carWithLinkHudFallbackAllowed && SettingsStore.carPlusSyncNightMode) {
+                val attempt = connectionAttemptId
+                carPlusNightModeBridge.apply(attempt, night) {
+                    sessionLive.get() && connectionAttemptId == attempt && carWithLinkHudFallbackAllowed &&
+                        SettingsStore.carPlusSyncNightMode
+                }
+            }
         }
 
         override fun onReceiverUi(kind: String, payload: String) {
@@ -7927,6 +8032,7 @@ object HyperCarRepo {
      */
     fun refreshSystemState() {
         push()
+        retryCarPlusRecovery()
     }
 
     internal fun clearVideoAssessment() {

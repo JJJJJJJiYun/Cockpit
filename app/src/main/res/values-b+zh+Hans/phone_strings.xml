@@ -447,4 +447,16 @@
     <string name="phone_show_developer_menu">显示开发者菜单</string>
     <string name="phone_show_developer_menu_hint">在设置首页显示开发者菜单</string>
     <string name="phone_no_developer_options">暂无开发者选项</string>
+    <string name="phone_open_carplus_settings">打开 OPPO Car+ 设置</string>
+    <string name="phone_carplus_shortcut_unavailable">无法直接打开 Car+，请在系统「设置 → 连接与共享 → Car+ 车联」中查看。</string>
+    <string name="phone_oppo_auto_pause_quick_connect">自动暂停「设备快连」</string>
+    <string name="phone_oppo_auto_pause_quick_connect_hint">连车前通过 Shizuku 临时关闭 ColorOS 设备快连，避免抢占宝马 CarPlay 蓝牙通道；断开后自动恢复。</string>
+    <string name="phone_carplus_sync_night_mode">同步车机大灯日夜模式</string>
+    <string name="phone_carplus_sync_night_mode_hint">Car+ 投屏期间通过 Shizuku 随宝马大灯/隧道自动切换深浅色，断开后恢复手机原设置。</string>
+    <string name="phone_carplus_auto_screen_off">投屏后自动息屏省电</string>
+    <string name="phone_carplus_auto_screen_off_hint">Car+ 视频开始输出 5 秒后关闭手机物理屏，投屏停止时自动亮屏。</string>
+    <string name="phone_coloros_shizuku_restricted">Shell 能力检测失败。请检查 Shizuku 运行状态和授权后重试。</string>
+    <string name="phone_coloros_shizuku_tip">在 ColorOS 上，请先启动 Shizuku 并授权 HyperCar，以便检测 Shell 能力。</string>
+    <string name="phone_bmw_id85_mac_warning">未获取本机蓝牙 MAC，可能影响首次连接或重连宝马 ID8.5。请授权 Shizuku 或手动填写本机蓝牙 MAC。</string>
+    <string name="phone_resolution_preset_bmw_wide">1920×720 宝马宽屏</string>
 </resources>

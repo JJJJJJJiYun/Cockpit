@@ -938,8 +938,8 @@ async fn audio_pump(
     let mut inherit_startup_media = false;
     let mut realtime_startup_at = None;
     let mut audio_rx = audio_rx;
-    // 源格式余数缓冲（重采样跨包连续）
-    let mut media_remain = PcmToStereo::default();
+    // 源格式余数缓冲（媒体流使用 4 点 Catmull-Rom 三次插值降 44.1k->48k 高频混叠；同采样率零拷贝直通）
+    let mut media_remain = PcmToStereo::cubic();
     let mut tts_remain = PcmToStereo::default();
     let mut media_fmt: (u32, u8) = (44_100, 2);
     let mut tts_fmt: (u32, u8) = (16_000, 1);
@@ -2410,6 +2410,7 @@ impl AudioPumpThread {
         let (complete, done) = tokio::sync::oneshot::channel();
         let (started, ready) = tokio::sync::oneshot::channel();
         let pump = crate::callback_context::inherit(async move {
+            crate::audio_pacing::elevate_audio_thread_priority("hypercar-audio");
             emit_log(&format!("AUDIO-THREAD: dedicated pump tid={}", crate::audio_pacing::thread_id()));
             tokio::select! { biased; _ = cancelled => {}, _ = pump => {} }
         });

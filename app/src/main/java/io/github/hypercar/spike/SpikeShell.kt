@@ -95,6 +95,7 @@ object SpikeShell {
         ConnectedBinding(ticket, bound, broker)
     }
 
+    @Volatile internal var onServiceReady: (() -> Unit)? = null
     internal val userServiceBinder: IBinder? get() = currentBinding()?.service?.asBinder()
 
     fun isConnected(): Boolean = userServiceBinder != null
@@ -348,6 +349,7 @@ object SpikeShell {
                             outputJournalDelivery?.request()
                             deferred.complete("connected")
                         }
+                        onServiceReady?.invoke()
                     }
                 }
             }

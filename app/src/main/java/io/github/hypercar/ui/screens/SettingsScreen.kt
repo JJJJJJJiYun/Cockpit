@@ -51,6 +51,7 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.key
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -76,6 +77,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.headunit.displayText
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -234,7 +237,7 @@ fun SettingsScreen(
                     }
                     SettingsPage.Appearance -> AppearanceSection()
                     SettingsPage.Advanced -> {
-                        IdentitySection()
+                        IdentitySection(startup.shizukuReady)
                         ResetPairingSection()
                         if (developerMode) {
                             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
@@ -325,6 +328,16 @@ private fun ShizukuSection(startup: io.github.hypercar.session.StartupReadiness)
     val context = LocalContext.current
     var version by remember { mutableIntStateOf(0) }
     val state = remember(version, startup.shizukuReady) { ShizukuTools.state(context) }
+    val isOplus = remember { io.github.hypercar.session.OplusDeviceBrand.isOplus() }
+    var oplusShellCheckFailed by remember { mutableStateOf(false) }
+
+    LaunchedEffect(version, state, isOplus) {
+        oplusShellCheckFailed = if (isOplus && state == ShizukuState.Ready) {
+            withContext(Dispatchers.IO) { !ShizukuTools.probeShellHealth().ok }
+        } else {
+            false
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -375,6 +388,21 @@ private fun ShizukuSection(startup: io.github.hypercar.session.StartupReadiness)
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (oplusShellCheckFailed) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.phone_coloros_shizuku_restricted),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AmberWarning,
+                )
+            } else if (isOplus && state != ShizukuState.Ready) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.phone_coloros_shizuku_tip),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AmberWarning,
+                )
+            }
             Spacer(modifier = Modifier.height(12.dp))
 
             when (state) {
@@ -446,6 +474,9 @@ private fun ShizukuState.hint(): String = when (this) {
 
 /* ---------- 设备身份（蓝牙 MAC） ---------- */
 
+internal fun showId85MacWarning(id85: Boolean, saved: String?, observed: String?, shizukuReady: Boolean) =
+    id85 && saved == null && observed == null && !shizukuReady
+
 /**
  * 本机蓝牙 MAC：免 Shizuku 的手动入口。
  *
@@ -454,7 +485,7 @@ private fun ShizukuState.hint(): String = when (this) {
  * 未收到车机邀请时，可填写本机真实蓝牙地址后重新连接。
  */
 @Composable
-private fun IdentitySection() {
+private fun IdentitySection(shizukuReady: Boolean) {
     var dialogVisible by remember { mutableStateOf(false) }
     val version = SettingsRevision.value
     val saved = remember(version) { SettingsStore.savedPhoneMac.selection() }
@@ -501,6 +532,14 @@ private fun IdentitySection() {
                 )
             }
             Spacer(modifier = Modifier.height(8.dp))
+            if (showId85MacWarning(id85, saved.address, SettingsStore.id85ObservedHardwareMac, shizukuReady)) {
+                Text(
+                    text = stringResource(R.string.phone_bmw_id85_mac_warning),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AmberWarning,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+            }
             Text(
                 text = if (id85) stringResource(R.string.phone_automatic_address_reconnect_hint)
                     else stringResource(R.string.phone_automatic_address_hint),
@@ -1188,6 +1227,22 @@ private fun ResolutionSection() {
                     Text(stringResource(R.string.phone_restore_defaults), style = MaterialTheme.typography.labelMedium)
                 }
             }
+            Spacer(modifier = Modifier.height(8.dp))
+            AdaptiveChoiceGroup(
+                options = listOf(
+                    (1920 to 1080) to "1920×1080",
+                    (1920 to 720) to stringResource(R.string.phone_resolution_preset_bmw_wide),
+                    (2560 to 960) to "2560×960",
+                ),
+                selected = (widthText.toIntOrNull() ?: 0) to (heightText.toIntOrNull() ?: 0),
+                onSelect = { (w, h) ->
+                    SettingsStore.videoWidth = w
+                    SettingsStore.videoHeight = h
+                    widthText = w.toString()
+                    heightText = h.toString()
+                },
+                labelStyle = MaterialTheme.typography.labelSmall,
+            )
             Spacer(modifier = Modifier.height(12.dp))
             FpsSegment(fps) { selected ->
                 fps = selected
@@ -1484,6 +1539,9 @@ fun CarSourceSection(
                 if (current == "carwith" && carWithProvider == CarWithSourceProvider.Xiaomi) {
                     CarWithSettingsShortcut()
                 }
+                if (current == "carwith" && carWithProvider == CarWithSourceProvider.Oppo) {
+                    OppoCarPlusOptions(enabled = !connected)
+                }
                 if (current == "system_carlife") {
                     SystemCarLifeSettingsShortcut(!connected)
                     SystemCarLifeCallAudioSwitch(!connected)
@@ -1552,6 +1610,7 @@ fun CarSourceSection(
                     onClick = { selectSource("carwith") }, enabled = !connected,
                     modifier = Modifier.fillMaxWidth(), filled = current == "carwith")
                 if (carWithProvider == CarWithSourceProvider.Xiaomi) CarWithSettingsShortcut()
+                if (carWithProvider == CarWithSourceProvider.Oppo) OppoCarPlusOptions(enabled = !connected)
             } else if (current == "carwith") {
                 Text(stringResource(R.string.phone_carwith_unavailable), color = AmberWarning,
                     style = MaterialTheme.typography.bodySmall)
@@ -1673,5 +1732,69 @@ internal fun CarWithSettingsShortcut() {
         }
     }) {
         Text(stringResource(R.string.phone_open_carwith_settings), color = ElectricCyan)
+    }
+}
+
+@Composable
+internal fun OppoCarPlusOptions(enabled: Boolean) {
+    val revision = SettingsRevision.value
+    var autoPauseQuickConnect by remember(revision) { mutableStateOf(SettingsStore.oppoAutoPauseQuickConnect) }
+    var syncNightMode by remember(revision) { mutableStateOf(SettingsStore.carPlusSyncNightMode) }
+    var autoScreenOff by remember(revision) { mutableStateOf(SettingsStore.carPlusAutoScreenOff) }
+    Spacer(Modifier.height(6.dp))
+    SwitchRow(
+        title = stringResource(R.string.phone_oppo_auto_pause_quick_connect),
+        subtitle = stringResource(R.string.phone_oppo_auto_pause_quick_connect_hint),
+        checked = autoPauseQuickConnect,
+        onCheckedChange = {
+            SettingsStore.oppoAutoPauseQuickConnect = it
+            autoPauseQuickConnect = it
+        },
+        enabled = enabled,
+    )
+    SwitchRow(
+        title = stringResource(R.string.phone_carplus_sync_night_mode),
+        subtitle = stringResource(R.string.phone_carplus_sync_night_mode_hint),
+        checked = syncNightMode,
+        onCheckedChange = {
+            SettingsStore.carPlusSyncNightMode = it
+            syncNightMode = it
+            if (!it) HyperCarRepo.restoreCarPlusNightModeNow()
+        },
+        enabled = true,
+    )
+    SwitchRow(
+        title = stringResource(R.string.phone_carplus_auto_screen_off),
+        subtitle = stringResource(R.string.phone_carplus_auto_screen_off_hint),
+        checked = autoScreenOff,
+        onCheckedChange = {
+            SettingsStore.carPlusAutoScreenOff = it
+            autoScreenOff = it
+            if (!it) HyperCarRepo.restoreCarPlusScreenPowerNow()
+        },
+        enabled = true,
+    )
+    CarPlusSettingsShortcut(enabled)
+}
+
+@Composable
+internal fun CarPlusSettingsShortcut(enabled: Boolean) {
+    val ctx = LocalContext.current
+    TextButton(enabled = enabled, onClick = {
+        val pkg = CarWithSourceProvider.Oppo.packageName
+        val launchIntent = ctx.packageManager.getLaunchIntentForPackage(pkg)
+            ?: android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = android.net.Uri.fromParts("package", pkg, null)
+            }
+        runCatching { ctx.startActivity(launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            .onFailure {
+                android.widget.Toast.makeText(
+                    ctx,
+                    ctx.getString(R.string.phone_carplus_shortcut_unavailable),
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+            }
+    }) {
+        Text(stringResource(R.string.phone_open_carplus_settings), color = if (enabled) ElectricCyan else TextSecondary)
     }
 }

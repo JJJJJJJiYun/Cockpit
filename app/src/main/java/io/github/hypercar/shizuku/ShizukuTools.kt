@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Looper
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import moe.shizuku.server.IShizukuService
@@ -175,6 +176,23 @@ object ShizukuTools {
         val command = "timeout 2 content query --uri content://settings/secure/bluetooth_address"
         assertNotMainThread(command)
         return doExec(command, 2_000)
+    }
+
+    /** Compose may invoke this on Main. Keep the readiness check and exec's thread guard on IO. */
+    suspend fun probeShellHealth(): ExecResult = probeShellHealth({ isReady }) { cmd, ms -> exec(cmd, ms) }
+
+    internal suspend fun probeShellHealth(
+        ready: () -> Boolean,
+        execute: suspend (String, Long) -> ExecResult,
+    ): ExecResult = withContext(Dispatchers.IO) {
+        try {
+            if (!ready()) ExecResult(-1, "", "Shizuku 未就绪")
+            else execute("timeout 2 sh -c 'id && settings get global device_name >/dev/null'", 2_500)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            ExecResult(-1, "", "Shell 能力检测失败：${error.javaClass.simpleName}")
+        }
     }
 
     private fun doExec(command: String, timeoutMs: Long, canStart: (() -> Boolean)? = null): ExecResult {

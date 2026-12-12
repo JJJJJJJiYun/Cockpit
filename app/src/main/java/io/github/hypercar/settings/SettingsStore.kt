@@ -79,6 +79,11 @@ object SettingsStore {
     private const val KEY_PAIRING_IDENTITY = "pairing_identity"
     private const val KEY_PAIRED_CARS = "paired_cars"
     private const val KEY_BMW_ID85_PHONE_IDENTITY = "bmw_id85_phone_identity_"
+    private const val KEY_OPPO_AUTO_PAUSE_QUICK_CONNECT = "oppo_auto_pause_quick_connect"
+    private const val KEY_OPPO_QUICK_CONNECT_BACKUP = "oppo_quick_connect_backup"
+    private const val KEY_CARPLUS_SYNC_NIGHT_MODE = "carplus_sync_night_mode"
+    private const val KEY_CARPLUS_NIGHT_MODE_BACKUP = "carplus_night_mode_backup"
+    private const val KEY_CARPLUS_AUTO_SCREEN_OFF = "carplus_auto_screen_off"
 
     /** The retired manual target field could leave malformed addresses in existing installs. */
     val targetCarMac: String?
@@ -534,12 +539,54 @@ object SettingsStore {
     val hasManualBtMac: Boolean
         get() = manualBtMac != null
 
-    /**
-     * 无 Shizuku 降级模式下，是否已完成过一次「前台首连」（系统确认框已批准）。
-     */
+    /** 无 Shizuku 降级模式下，是否已完成过一次「前台首连」（系统确认框已批准）。 */
     var degradedFirstConnectDone: Boolean
         get() = p().getBoolean(KEY_DEGRADED_FIRST_CONNECT, false)
         set(v) = p().edit().putBoolean(KEY_DEGRADED_FIRST_CONNECT, v).apply()
+
+    /** OPPO/ColorOS：连车机前通过 Shizuku 自动暂停「设备快连」，断开后恢复。 */
+    var oppoAutoPauseQuickConnect: Boolean
+        get() = p().getBoolean(KEY_OPPO_AUTO_PAUSE_QUICK_CONNECT, false)
+        set(v) {
+            p().edit().putBoolean(KEY_OPPO_AUTO_PAUSE_QUICK_CONNECT, v).apply()
+            SettingsRevision.bump()
+        }
+
+    /** 待恢复的 OPPO「设备快连」原始设置键值（多行 `namespace|key|value`，崩溃重启后可兜底恢复）。 */
+    internal val oppoQuickConnectBackup: String
+        get() = p().getString(KEY_OPPO_QUICK_CONNECT_BACKUP, "").orEmpty()
+
+    internal fun commitOppoQuickConnectBackup(value: String): Boolean =
+        p().edit().putString(KEY_OPPO_QUICK_CONNECT_BACKUP, value).commit()
+
+    /** Car+ 投屏期间同步宝马车机大灯日夜模式到手机深浅色（Shizuku，断开后恢复原状）。 */
+    var carPlusSyncNightMode: Boolean
+        get() = p().getBoolean(KEY_CARPLUS_SYNC_NIGHT_MODE, false)
+        set(v) {
+            p().edit().putBoolean(KEY_CARPLUS_SYNC_NIGHT_MODE, v).apply()
+            SettingsRevision.bump()
+        }
+
+    /** 原模式和最后一次请求的目标模式，以 | 分隔。 */
+    internal val carPlusNightModeBackup: String
+        get() = p().getString(KEY_CARPLUS_NIGHT_MODE_BACKUP, "").orEmpty()
+
+    internal fun commitCarPlusNightModeBackup(value: String): Boolean =
+        p().edit().putString(KEY_CARPLUS_NIGHT_MODE_BACKUP, value).commit()
+
+    internal val carPlusScreenRestorePending: Boolean
+        get() = p().getBoolean("carplus_screen_restore_pending", false)
+
+    internal fun commitCarPlusScreenRestorePending(value: Boolean): Boolean =
+        p().edit().putBoolean("carplus_screen_restore_pending", value).commit()
+
+    /** Car+ 投屏稳定后自动关闭手机物理屏电源省电控温（Shizuku，断开后自动恢复）。 */
+    var carPlusAutoScreenOff: Boolean
+        get() = p().getBoolean(KEY_CARPLUS_AUTO_SCREEN_OFF, false)
+        set(v) {
+            p().edit().putBoolean(KEY_CARPLUS_AUTO_SCREEN_OFF, v).apply()
+            SettingsRevision.bump()
+        }
 
     /**
      * 引擎配置 JSON（Rust `EngineConfig::from_json` 消费）。

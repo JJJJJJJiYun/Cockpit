@@ -1,0 +1,472 @@
+package io.github.hypercar.session
+
+import android.os.Build
+import io.github.hypercar.core.PipelineDiagnostics
+import io.github.hypercar.core.VideoStats
+import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.shizuku.ExecResult
+import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.shizuku.shellQuote
+import io.github.hypercar.spike.SpikeShell
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal object OplusDeviceBrand {
+    fun isOplus(
+        manufacturer: String = Build.MANUFACTURER.orEmpty(),
+        brand: String = Build.BRAND.orEmpty(),
+    ): Boolean {
+        val m = manufacturer.lowercase(Locale.ROOT)
+        val b = brand.lowercase(Locale.ROOT)
+        return m in setOf("oppo", "oneplus", "realme") || b in setOf("oppo", "oneplus", "realme")
+    }
+}
+
+/**
+ * OPPO / ColorOS「设备快连」自动暂停与恢复（Shizuku）。
+ *
+ * 原则：
+ * 1. 只修改严格白名单内的布尔快连开关，绝不触碰蓝牙总开关、Wi-Fi、定位、Car+ 等核心键；
+ * 2. 修改前先将原值持久化落盘，应用异常退出后下次启动仍可兜底恢复；
+ * 3. 若 ROM 禁止 shell 写入或未找到已知键，只记录不含隐私的键名诊断，绝不阻断连接。
+ */
+internal class OppoQuickConnectGuard(
+    private val exec: suspend (String, Long) -> ExecResult = { cmd, timeout -> ShizukuTools.exec(cmd, timeout) },
+    private val shizukuReady: () -> Boolean = { ShizukuTools.isReady },
+    private val readBackup: () -> String = { SettingsStore.oppoQuickConnectBackup },
+    private val writeBackup: (String) -> Boolean = SettingsStore::commitOppoQuickConnectBackup,
+    private val debugLogEnabled: () -> Boolean = { SettingsStore.debugLogEnabled },
+    private val worker: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+) {
+    internal data class SettingEntry(val namespace: String, val key: String, val originalValue: String) {
+        fun serialize(): String = "$namespace|$key|$originalValue"
+    }
+
+    private val lock = Mutex()
+    private var owner = 0L
+
+    // doExec reads stdout before waitForTimeout. Bound the shell itself and the connection's
+    // wait independently. An overdue Binder transaction retains the mutex until it returns.
+    suspend fun suspendIfEnabled(attempt: Long, enabled: Boolean, log: (String) -> Unit): Int {
+        if (!enabled) return 0
+        val pending = worker.async {
+            lock.withLock {
+                if (attempt < owner) return@withLock 0
+                owner = attempt
+                if (!shizukuReady()) return@withLock 0
+                val existing = readBackup()
+                if (parseBackup(existing).isNotEmpty()) {
+                    log("CARPLUS-QC: 沿用待恢复备份，未再次写入")
+                    return@withLock 0
+                }
+                val debug = debugLogEnabled()
+                // Run only 3 namespace dumps instead of 16 sequential `settings get` CLI spawns
+                // so the 2s shell timeout is never exhausted by per-command Binder startup cost.
+                val script = ALLOWED_NAMESPACES.joinToString("\n") { ns ->
+                    """settings list $ns | grep -iE 'connect|discover' | sed 's|^|$ns/|'"""
+                }
+                val result = batch(script)
+                if (!result.ok) return@withLock 0
+                val listedByNs = ALLOWED_NAMESPACES.associateWith { ns ->
+                    result.out.lineSequence()
+                        .filter { it.startsWith("$ns/") }
+                        .joinToString("\n") { it.removePrefix("$ns/") }
+                }
+                if (debug) {
+                    val candidates = ALLOWED_NAMESPACES.flatMap { ns ->
+                        scanDynamicCandidates(ns, listedByNs[ns].orEmpty())
+                    }
+                    log("CARPLUS-QC: 候选=" + candidates.take(12).joinToString {
+                        "${it.namespace}/${it.key}=${it.originalValue}"
+                    })
+                }
+                // Write path strictly accepts ONLY exact KNOWN_CANDIDATES with truthy boolean values.
+                val targets = extractKnownActiveTargets(listedByNs)
+                if (targets.isEmpty()) return@withLock 0
+                currentCoroutineContext().ensureActive()
+                if (!writeBackup(serializeBackup(targets))) {
+                    writeBackup(existing) // commit may have updated the in-memory preference
+                    log("CARPLUS-QC: 备份提交失败，跳过暂停")
+                    return@withLock 0
+                }
+                // Retain the whole backup even if the write or its readback was interrupted.
+                val paused = change(targets, restore = false)
+                log("CARPLUS-QC: 已确认暂停 ${paused.size}/${targets.size} 项")
+                paused.size
+            }
+        }
+        return try {
+            withTimeoutOrNull(2_500) { pending.await() } ?: 0
+        } finally {
+            pending.cancel()
+        }
+    }
+
+    suspend fun restoreIfNeeded(
+        attempt: Long,
+        reason: String,
+        log: (String) -> Unit,
+        valid: () -> Boolean = { true },
+    ): Int = lock.withLock {
+        if (!valid() || attempt < owner) return@withLock 0
+        owner = attempt
+        val entries = parseBackup(readBackup())
+        if (entries.isEmpty() || !shizukuReady()) return@withLock 0
+        val restored = try {
+            change(entries, restore = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            log("CARPLUS-QC: 恢复异常 ${error.javaClass.simpleName}，保留备份")
+            return@withLock 0
+        }
+        if (restored.isNotEmpty()) writeBackup(serializeBackup(entries - restored))
+        log("CARPLUS-QC: 已确认恢复 ${restored.size}/${entries.size} 项（$reason）")
+        restored.size
+    }
+
+    private suspend fun batch(script: String): ExecResult {
+        currentCoroutineContext().ensureActive()
+        return exec("timeout 2 sh -c ${shellQuote(script)}", 2_000)
+    }
+
+    // Only literals from KNOWN_CANDIDATES and validated boolean values enter this script.
+    // Emit a receipt only for a successful get of the exact target, including an already
+    // restored key. Any third value belongs to the user. Leave it untouched.
+    private suspend fun change(entries: List<SettingEntry>, restore: Boolean): Set<SettingEntry> {
+        val script = entries.mapIndexed { index, entry ->
+            require(isSafeKey(entry.namespace, entry.key))
+            val off = requireNotNull(offValueFor(entry.originalValue))
+            val from = if (restore) off else entry.originalValue
+            val to = if (restore) entry.originalValue else off
+            val address = "${entry.namespace} ${entry.key}"
+            """
+                if value=$(settings get $address); then
+                    if [ "${'$'}value" = "$from" ]; then
+                        settings put $address $to >/dev/null
+                        if value=$(settings get $address) && [ "${'$'}value" = "$to" ]; then echo ok:$index; fi
+                    elif [ "${'$'}value" = "$to" ]; then echo ok:$index
+                    fi
+                fi
+            """.trimIndent()
+        }.joinToString("\n")
+        val result = batch(script)
+        if (!result.ok) return emptySet()
+        val receipts = result.out.lineSequence().toSet()
+        return entries.filterIndexed { index, _ -> "ok:$index" in receipts }.toSet()
+    }
+
+    companion object {
+        private val ALLOWED_NAMESPACES = listOf("secure", "global", "system")
+        private val SAFE_KEY_REGEX = Regex("^[a-zA-Z0-9._-]+$")
+        private val MATCH_KEYWORD_REGEX = Regex("(quick[_-]?connect|fast[_-]?connect|nearby[_-]?device[_-]?discover|device[_-]?quick[_-]?discover|synergy[_-]?discover)", RegexOption.IGNORE_CASE)
+        private val FORBIDDEN_KEYWORD_REGEX = Regex("(bluetooth_on|bluetooth_name|wifi|airplane|usb|adb|location|nfc|ocar|carlife|hotspot|tether|mobile_data|keyguard|lock|screen)", RegexOption.IGNORE_CASE)
+
+        internal val KNOWN_CANDIDATES: List<Pair<String, String>> = listOf(
+            "secure" to "oplus_quick_connect_switch",
+            "global" to "oplus_quick_connect_switch",
+            "system" to "oplus_quick_connect_switch",
+            "secure" to "quick_connect_switch",
+            "global" to "quick_connect_switch",
+            "system" to "quick_connect_switch",
+            "secure" to "heytap_quick_connect_switch",
+            "global" to "heytap_quick_connect_switch",
+            "secure" to "oplus_device_quick_connect",
+            "global" to "oplus_device_quick_connect",
+            "secure" to "oplus_bt_quick_connect",
+            "global" to "oplus_bt_quick_connect",
+            "secure" to "nearby_device_discover_switch",
+            "global" to "nearby_device_discover_switch",
+            "secure" to "coloros_quick_connect_enable",
+            "global" to "coloros_quick_connect_enable",
+        )
+
+        internal fun isSafeKey(namespace: String, key: String): Boolean =
+            (namespace to key) in KNOWN_CANDIDATES
+
+        private fun diagnosticKey(key: String): Boolean =
+                key.length in 3..96 &&
+                SAFE_KEY_REGEX.matches(key) &&
+                !FORBIDDEN_KEYWORD_REGEX.containsMatchIn(key)
+
+        internal fun isTruthySwitch(value: String): Boolean = value == "1" || value.equals("true", ignoreCase = true)
+
+        internal fun isAllowedSwitchValue(value: String): Boolean =
+            value == "0" || value == "1" || value.equals("true", ignoreCase = true) || value.equals("false", ignoreCase = true)
+
+        internal fun offValueFor(originalValue: String): String? = when {
+            originalValue == "1" -> "0"
+            originalValue.equals("true", ignoreCase = true) -> "false"
+            else -> null
+        }
+
+        internal fun scanDynamicCandidates(namespace: String, settingsListOutput: String): List<SettingEntry> {
+            if (namespace !in ALLOWED_NAMESPACES) return emptyList()
+            val out = mutableListOf<SettingEntry>()
+            for (rawLine in settingsListOutput.lineSequence()) {
+                val sep = rawLine.indexOf('=')
+                if (sep <= 0) continue
+                val key = rawLine.substring(0, sep).trim()
+                val value = rawLine.substring(sep + 1).trim()
+                if (!diagnosticKey(key)) continue
+                if (!isSafeKey(namespace, key) && !MATCH_KEYWORD_REGEX.containsMatchIn(key)) continue
+                if (!isAllowedSwitchValue(value)) continue
+                out.add(SettingEntry(namespace, key, value))
+            }
+            return out
+        }
+
+        internal fun extractKnownActiveTargets(listedByNamespace: Map<String, String>): List<SettingEntry> {
+            val found = mutableListOf<SettingEntry>()
+            for ((ns, output) in listedByNamespace) {
+                if (ns !in ALLOWED_NAMESPACES) continue
+                for (rawLine in output.lineSequence()) {
+                    val sep = rawLine.indexOf('=')
+                    if (sep <= 0) continue
+                    val key = rawLine.substring(0, sep).trim()
+                    val value = rawLine.substring(sep + 1).trim()
+                    if (isSafeKey(ns, key) && isTruthySwitch(value)) {
+                        found.add(SettingEntry(ns, key, value))
+                    }
+                }
+            }
+            return found.distinctBy { it.namespace to it.key }
+        }
+
+        internal fun serializeBackup(entries: List<SettingEntry>): String =
+            entries.joinToString("\n") { it.serialize() }
+
+        internal fun parseBackup(raw: String): List<SettingEntry> =
+            raw.lineSequence().mapNotNull { line ->
+                val parts = line.trim().split('|')
+                if (parts.size != 3) return@mapNotNull null
+                val (ns, key, value) = parts
+                if (!isSafeKey(ns, key) || !isTruthySwitch(value)) return@mapNotNull null
+                SettingEntry(ns, key, value)
+            }.distinctBy { it.namespace to it.key }.toList()
+    }
+}
+
+/** Submit from the callback thread in arrival order. Only the IO consumer touches system mode. */
+internal class CarPlusNightModeBridge(
+    scope: CoroutineScope,
+    private val log: (String) -> Unit,
+    private val exec: suspend (String, Long) -> ExecResult = { cmd, timeout -> ShizukuTools.exec(cmd, timeout) },
+    private val shizukuReady: () -> Boolean = { ShizukuTools.isReady },
+    private val readBackup: () -> String = { SettingsStore.carPlusNightModeBackup },
+    private val writeBackup: (String) -> Boolean = SettingsStore::commitCarPlusNightModeBackup,
+) {
+    private val events = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private var owner = 0L
+    private var overridden = false
+    private var lastObserved: String? = null
+
+    init {
+        scope.launch {
+            for (event in events) {
+                try {
+                    event()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    log("CARPLUS-NIGHT: 同步异常 ${error.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    private suspend fun currentMode(): String? {
+        val res = exec("timeout 2 cmd uimode night", 2_000)
+        if (!res.ok) return null
+        return MODE_REGEX.find(res.out)?.groupValues?.get(1)?.lowercase(Locale.ROOT)
+    }
+
+    private fun accept(attempt: Long): Boolean {
+        if (attempt < owner) return false
+        if (attempt != owner) {
+            overridden = false
+            lastObserved = null
+        }
+        owner = attempt
+        return true
+    }
+
+    fun apply(attempt: Long, night: Boolean, enabled: () -> Boolean) {
+        events.trySend {
+            if (!enabled() || !accept(attempt) || overridden || !shizukuReady()) return@trySend
+            val current = currentMode() ?: return@trySend
+            val backup = readBackup()
+            val original = backup.substringBefore('|').ifEmpty { current }
+            val expected = backup.substringAfter('|', lastObserved ?: current)
+            if (current !in RESTORABLE_MODES || current != expected) {
+                overridden = true
+                if (backup.isNotEmpty()) writeBackup("")
+                log("CARPLUS-NIGHT: 用户已调整系统模式，停止本轮同步")
+                return@trySend
+            }
+            lastObserved = current
+            val target = if (night) "yes" else "no"
+            if (current == target || original !in RESTORABLE_MODES || !enabled()) return@trySend
+            if (!writeBackup("$original|$target")) {
+                writeBackup(backup)
+                log("CARPLUS-NIGHT: 备份提交失败，跳过同步")
+                return@trySend
+            }
+            if (!enabled()) {
+                writeBackup(backup)
+                return@trySend
+            }
+            val result = exec("timeout 2 cmd uimode night $target", 2_000)
+            val verified = currentMode()
+            lastObserved = verified ?: target
+            if (verified == current) writeBackup(backup) // request was ignored, keep prior ownership
+            log("CARPLUS-NIGHT: 同步目标=$target exit=${result.code} verified=${verified == target}")
+        }
+    }
+
+    fun restoreIfNeeded(attempt: Long, reason: String, valid: () -> Boolean = { true }) {
+        events.trySend {
+            if (!valid() || !accept(attempt)) return@trySend
+            val backup = readBackup()
+            val original = backup.substringBefore('|')
+            if (original !in RESTORABLE_MODES || !shizukuReady()) return@trySend
+            val current = currentMode() ?: return@trySend
+            if (current != original) {
+                if (!valid()) return@trySend
+                // Legacy backups contained only the original. We only ever wrote yes or no.
+                if (current !in setOf("yes", "no") || current != backup.substringAfter('|', current) || overridden) {
+                    writeBackup("")
+                    return@trySend
+                }
+                exec("timeout 2 cmd uimode night $original", 2_000)
+                if (currentMode() != original) return@trySend
+            }
+            lastObserved = original
+            if (writeBackup("")) log("CARPLUS-NIGHT: 已确认恢复=$original（$reason）")
+        }
+    }
+
+    companion object {
+        private val RESTORABLE_MODES = setOf("yes", "no", "auto")
+        private val MODE_REGEX = Regex("""Night mode:\s*(yes|no|auto|custom)\b""", RegexOption.IGNORE_CASE)
+    }
+}
+
+/** A missing first frame is diagnostic only. Source reopens belong to CarWithEntryGate. */
+internal fun CoroutineScope.scheduleCarPlusVideoDiagnostic(
+    currentVideo: () -> VideoStats?,
+    log: (String) -> Unit,
+): Job = launch {
+    delay(10_000L)
+    val video = currentVideo() ?: return@launch
+    log("CARPLUS-VIDEO: 连接 10s frames=${video.frames} fps=${video.fps} kbps=${video.kbps}")
+}
+
+internal fun PipelineDiagnostics.hasCarPlusVideo(): Boolean =
+    active && recordAccepted && screenOwned == true && videoChannelReady &&
+        videoStream == "READY" && writtenFrames > 0 && !videoProjectionFailed && activationFailure == null
+
+/** Delay is cancellable. Binder calls are serialized by the consumer, never under the scheduling lock. */
+internal class CarPlusScreenPowerGuard(
+    private val scope: CoroutineScope,
+    private val log: (String) -> Unit,
+    private val setPower: (Boolean) -> Boolean = { on -> SpikeShell.setPhysicalScreenPower(on) },
+    private val shellReady: () -> Boolean = { SpikeShell.userServiceBinder != null },
+    private val readPending: () -> Boolean = { SettingsStore.carPlusScreenRestorePending },
+    private val writePending: (Boolean) -> Boolean = SettingsStore::commitCarPlusScreenRestorePending,
+    private val graceDelayMs: Long = 5_000L,
+    private val onShellNeeded: () -> Unit = {},
+) {
+    private val work = Channel<() -> Unit>(Channel.UNLIMITED)
+    private val generation = AtomicLong()
+    private var scheduled: Job? = null
+    private var video: Long? = null
+    // Worker-only. An uncertain OFF must be treated like an actual OFF until ON succeeds.
+    private var dimmedByGuard = false
+    private var activeOff = false
+
+    init {
+        scope.launch {
+            for (operation in work) {
+                try {
+                    operation()
+                } catch (error: Exception) {
+                    log("CARPLUS-SCREEN: 电源操作异常 ${error.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    @Synchronized fun scheduleOff(videoGeneration: Long, stillCurrent: () -> Boolean) {
+        if (video == videoGeneration) return
+        if (video != null) restore("视频代次变化")
+        video = videoGeneration
+        val ticket = generation.incrementAndGet()
+        scheduled = scope.launch {
+            delay(graceDelayMs)
+            work.trySend {
+                fun valid() = stillCurrent() && generation.get() == ticket
+                if (!valid() || !shellReady()) return@trySend
+                if (dimmedByGuard || readPending()) {
+                    turnOn("上轮息屏尚未恢复")
+                    if (dimmedByGuard) return@trySend
+                }
+                if (!writePending(true)) {
+                    writePending(false)
+                    return@trySend
+                }
+                if (!valid()) {
+                    writePending(false)
+                    return@trySend
+                }
+                dimmedByGuard = true
+                val ok = runCatching { setPower(false) }.getOrDefault(false)
+                activeOff = ok && valid()
+                log("CARPLUS-SCREEN: 自动息屏 ok=$ok")
+                if (!activeOff) turnOn("息屏失败或请求已失效")
+            }
+        }
+    }
+
+    @Synchronized fun videoLost() {
+        if (video != null) restore("主屏资源或视频通道丢失")
+    }
+
+    @Synchronized fun restore(reason: String) {
+        generation.incrementAndGet()
+        video = null
+        scheduled?.cancel()
+        scheduled = null
+        work.trySend {
+            activeOff = false
+            turnOn(reason)
+        }
+    }
+
+    fun retryPending(reason: String) {
+        work.trySend { if (!activeOff) turnOn(reason) }
+    }
+
+    private fun turnOn(reason: String) {
+        if (!dimmedByGuard && !readPending()) return
+        dimmedByGuard = true
+        val ok = shellReady() && runCatching { setPower(true) }.getOrDefault(false)
+        if (ok && writePending(false)) dimmedByGuard = false
+        if (!ok && !shellReady()) onShellNeeded()
+        log("CARPLUS-SCREEN: 恢复物理屏电源 ok=$ok（$reason）")
+    }
+}

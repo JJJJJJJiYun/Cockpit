@@ -411,6 +411,7 @@ impl AacWorker {
             // the captured codec must finish stop/delete before acknowledging
             // engine retirement. Dropping AacWorker itself never joins here.
             let _retirement = retirement;
+            crate::audio_pacing::elevate_audio_thread_priority("hypercar-aac");
             let mut encode = encode;
             let mut generation = None;
             let mut pcm = AacInput::default();
