@@ -8,6 +8,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithNavigationTest {
+    @Test fun lateResetCannotInvalidateTheNextEnginesInstrumentBinding() {
+        val state = CarWithNavigationState()
+        val old = state.begin()
+        assertTrue(state.accepts(old))
+        val current = state.begin()
+        var cleared = 0
+        assertFalse(state.reset(old) { cleared++ })
+        assertEquals(0, cleared)
+        // A reset also retires a cruise map when there was no active guidance.
+        assertFalse(state.reset(current) { cleared++ })
+        assertEquals(1, cleared)
+    }
+
     @Test fun replayKeepsItsOriginalDeadlineWhileLiveGuidanceRemainsEventDriven() {
         val state = CarWithNavigationState()
         val cue = CarWithCueMapper.map(2, 7, 35, "测试路")!!
@@ -350,5 +363,42 @@ class CarWithNavigationTest {
         assertNotNull(routeGen(18_000))
         assertFalse(clusterRoute.update(staleCue).active)
         assertNull(routeGen(48_000))
+    }
+
+    @Test fun carPlusLinkFallbackWithdrawsOldRouteImmediatelyOnRerouteUntilNewPathTurnArrives() {
+        val link = AmapLinkNavigationState(wallClockMillis = { 1_700_000_000_000L })
+        val token = link.begin()
+        val noNotification = ClusterRouteObservation(null, null, null)
+        val routeA = JSONObject()
+            .put("curManeuverID", 3)
+            .put("segmentRemainDist", 120)
+            .put("routeRemainDist", 3500)
+            .put("routeRemainTime", 420)
+            .put("nextRouteName", "旧路线A")
+            .put("pathID", 101)
+            .put("curSegIdx", 0)
+        assertTrue(link.accept(token, 4, routeA, 1_000, carPlus = true))
+        assertEquals(2, link.carPlusHudSnapshot(1_100, noNotification)?.maneuver)
+
+        // AMap selects rerouted path 202 via type=1 before path 202's first type=4 arrives.
+        assertTrue(link.accept(token, 1, JSONObject().put("highlightPathID", 202), 2_000, carPlus = true))
+        val withdrawn = link.carPlusHudSnapshot(2_100, noNotification)
+        assertEquals(0, withdrawn?.state)
+        assertNull(withdrawn?.maneuver)
+
+        // Once path 202's full type=4 arrives, guidance immediately resumes with path 202's turn.
+        val routeB = JSONObject()
+            .put("curManeuverID", 2)
+            .put("segmentRemainDist", 260)
+            .put("routeRemainDist", 4100)
+            .put("routeRemainTime", 480)
+            .put("nextRouteName", "新路线B")
+            .put("pathID", 202)
+            .put("curSegIdx", 0)
+        assertTrue(link.accept(token, 4, routeB, 3_000, carPlus = true))
+        val resumed = link.carPlusHudSnapshot(3_100, noNotification)!!
+        assertEquals(1, resumed.state)
+        assertEquals(1, resumed.maneuver) // LEFT
+        assertEquals(260L, resumed.distanceMeters)
     }
 }

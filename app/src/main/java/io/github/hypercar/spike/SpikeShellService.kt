@@ -311,6 +311,45 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         } finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
+    @Synchronized override fun startWechatSplitCapture(owner: IBinder, navigationUid: Int, wechatUid: Int,
+                                                       offer: IWechatAudioOffer): Array<ParcelFileDescriptor>? {
+        val context = appContext ?: return null
+        if (android.os.Binder.getCallingUid() != context.applicationInfo.uid || !acceptsCallAudio() ||
+            Build.VERSION.SDK_INT < 37 || Process.myUid() != 2000 || wechatUid < 10000) return null
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            if (context.packageManager.getApplicationInfo("com.tencent.mm", 0).uid != wechatUid) return null
+            playbackAudio.stop()
+            splitPlaybackAudio.stop()
+            splitCaptureRequested = true
+            splitPlaybackAudio.start(context, owner, navigationUid, timedMedia = true,
+                wechat = WechatCallAudio(context, wechatUid, offer, ::acceptsCallAudio))
+        } finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    private fun wechatWindow(caller: String, answer: Boolean, guard: IWechatClickGuard?): Boolean {
+        val context = appContext ?: return false
+        val uid = android.os.Binder.getCallingUid()
+        if (uid != context.applicationInfo.uid || uid !in 10000..99999 ||
+            Process.myUid() != 2000 || !acceptsCallAudio()) return false
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            WechatVoiceWindow.inspect(caller, answer, guard)
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    override fun findWechatVoiceWindow(caller: String) = wechatWindow(caller, false, null)
+
+    override fun clickWechatVoiceButton(caller: String, answer: Boolean, guard: IWechatClickGuard) =
+        wechatWindow(caller, answer, guard)
+
+    override fun setWechatIncoming(owner: IBinder, incoming: Boolean) {
+        if (acceptsCallAudio() && android.os.Binder.getCallingUid() == appContext?.applicationInfo?.uid)
+            splitPlaybackAudio.setWechatIncoming(owner, incoming)
+    }
+
     @Synchronized override fun stopAudioCapture() {
         val identity = android.os.Binder.clearCallingIdentity()
         try {
@@ -646,18 +685,25 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
 
     override fun readDisplayImePolicy(displayId: Int): String = ShellDisplayWindow.readIme(displayId)
 
-    override fun observeCarWithMap(): Array<String>? {
+    override fun observeCarWithMap() = observeNativeMap(io.github.hypercar.session.CarWithSourceProvider.Xiaomi.packageName)
+    override fun observeCarPlusMap() = observeNativeMap(io.github.hypercar.session.CarWithSourceProvider.Oppo.packageName)
+
+    override fun observeSystemCarLifeMap(ownerPackage: String): Array<String>? =
+        if (ownerPackage in io.github.hypercar.session.StartupRequirements.SYSTEM_MAP_PACKAGES) observeNativeMap(ownerPackage) else null
+
+    private fun observeNativeMap(owner: String): Array<String>? {
         val ctx = appContext ?: return null
         if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
             android.os.Process.myUid() !in listOf(0, 2000)) return null
         val token = android.os.Binder.clearCallingIdentity()
-        return try { ShellCarWithMap.observe(ctx) } catch (_: Exception) { null }
+        return try { ShellCarWithMap.observe(ctx, owner) } catch (_: Exception) { null }
         catch (_: LinkageError) { null }
         finally { android.os.Binder.restoreCallingIdentity(token) }
     }
 
     override fun captureCarWithMap(owner: IBinder, identity: Array<String>?, areaWidth: Int,
-                                    areaHeight: Int, fillBackground: Boolean, pixels: android.os.SharedMemory?): IntArray? {
+                                    areaHeight: Int, fillBackground: Boolean, cropLeft: Int,
+                                    pixels: android.os.SharedMemory?): IntArray? {
         if (pixels == null) return null
         return pixels.use { memory ->
             val ctx = appContext ?: return null
@@ -667,7 +713,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             val token = android.os.Binder.clearCallingIdentity()
             try {
                 ShellInstrumentMap.capture(ctx, source.id, source.width, source.height, areaWidth, areaHeight,
-                    fillBackground, memory, allowUnfocusedMap = true, allowPhoneMapActivity = source.isOppo) {
+                    fillBackground, cropLeft, memory, source = source) {
                     owner.isBinderAlive && ShellCarWithMap.matches(ctx, source)
                 }
             } catch (error: Exception) {
@@ -681,7 +727,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun captureInstrumentMap(owner: IBinder, displayId: Int, width: Int, height: Int,
-                                      areaWidth: Int, areaHeight: Int, fillBackground: Boolean,
+                                      areaWidth: Int, areaHeight: Int, fillBackground: Boolean, cropLeft: Int,
                                       pixels: android.os.SharedMemory?): IntArray? {
         if (pixels == null) return null
         return pixels.use { memory ->
@@ -695,7 +741,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                     val vd = displays[displayId] ?: return null
                     vd to (vd.surface ?: return null)
                 }
-                ShellInstrumentMap.capture(ctx, displayId, width, height, areaWidth, areaHeight, fillBackground, memory) {
+                ShellInstrumentMap.capture(ctx, displayId, width, height, areaWidth, areaHeight, fillBackground, cropLeft, memory) {
                     synchronized(lock) {
                         val size = displaySizes[displayId]
                         val actual = android.graphics.Point()

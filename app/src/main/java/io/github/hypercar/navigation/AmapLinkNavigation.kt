@@ -34,6 +34,16 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
     private var notificationGuidanceFloor: Long? = null
     private var stoppedByNotification = false
     private var fullGuidanceAt = 0L
+    // Car+ supplies its own arrow. Its Link samples must not confer instrument ownership.
+    private var carPlusEpoch = 0L
+    private var carPlusStartedAt: Long? = null
+    private var carPlusCrossedAt: Long? = null
+    private var pendingCarPlusPath: Long? = null
+    private var selectedFromEpoch: Long? = null
+    private var pendingFromEpoch: Long? = null
+    private val retiredCarPlusPaths = mutableSetOf<Long>()
+    private data class CrossingOrigin(val distance: Long, val remaining: Long)
+    private var beforeDirection: CrossingOrigin? = null
     private var replanning: TimedNavigationCue? = null
     private var lanesAt: Long? = null
     private var initialLanes = emptyList<NavigationLane>()
@@ -61,16 +71,19 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
             }
         }
     }
-    @Synchronized fun accept(source: Long, type: Int, data: org.json.JSONObject?, now: Long): Boolean {
+    @Synchronized fun accept(source: Long, type: Int, data: org.json.JSONObject?, now: Long,
+                             carPlus: Boolean = false): Boolean {
         if (source == 0L || source != token) return false
         val next = when (type) {
             1 -> {
                 val plannedPath = pathId(data?.opt("highlightPathID")) ?: return false
+                expectCarPlusPath(plannedPath)
                 if (routePlan?.path != plannedPath) replaceRoutePlan(null)
                 return true
             }
             2 -> {
                 replaceRoutePlan(parseRoutePlan(data))
+                routePlan?.path?.let(::expectCarPlusPath)
                 return routePlan != null
             }
             4 -> {
@@ -94,6 +107,13 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                 val currentRoad = info.optString("curRouteName").replace('\u0000', ' ').trim().take(100)
                 val action = maneuvers[maneuver]
                 val path = pathId(info.opt("pathID"))
+                // Only a new route selection can re-enable an earlier path on this binding.
+                // Reject before touching segment, lanes, freshness or route generation.
+                if (carPlus) {
+                    // After a reroute, an anonymous turn cannot prove which trip it belongs to.
+                    if (path == null && retiredCarPlusPaths.isNotEmpty()) return false
+                    if (path in retiredCarPlusPaths || pendingCarPlusPath != null && path != pendingCarPlusPath) return false
+                }
                 val segment = integer(info.opt("curSegIdx"), Int.MAX_VALUE.toLong())?.toInt()
                 // A partial turn can withdraw the old distance on a current route,
                 // but cannot establish or refresh a route by itself.
@@ -106,6 +126,37 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                 val previous = cue
                 val segmentChanged = currentPath != null && path != null &&
                     (path != currentPath || segment != null && currentSegment != null && segment != currentSegment)
+                // A partial turn also advances currentPath below. Retire the previous
+                // trip now so the next complete sample must establish a new epoch.
+                if (path != null && currentPath != null && path != currentPath) {
+                    if (carPlus) currentPath?.let(retiredCarPlusPaths::add)
+                    carPlusStartedAt = null
+                }
+                val origin = beforeDirection?.takeIf { rawManeuver == maneuver }
+                beforeDirection = null
+                if (pendingCarPlusPath != null && path != pendingCarPlusPath) {
+                    carPlusStartedAt = null
+                    carPlusCrossedAt = null
+                } else if (distance != null && (carPlusStartedAt == null || now - fullGuidanceAt !in 0..GUIDANCE_MAX_AGE_MS)) {
+                    selectedFromEpoch = pendingFromEpoch?.takeIf { path == pendingCarPlusPath }
+                    pendingFromEpoch = null
+                    pendingCarPlusPath = null
+                    carPlusEpoch++
+                    carPlusStartedAt = now
+                    carPlusCrossedAt = null
+                } else if (segmentChanged || distance == null) {
+                    // Car+ can repeat its start message as AMap advances to the next segment.
+                    // Require progress on the same path, not just a similar road name.
+                    val oldRemaining = origin?.remaining ?: previous?.remainingDistanceMeters
+                    val oldDistance = origin?.distance ?: previous?.distanceMeters
+                    carPlusCrossedAt = now.takeIf {
+                        distance != null && path != null && path == currentPath && segment != null &&
+                            currentSegment?.let { old -> segment > old } == true &&
+                            oldDistance != null && oldDistance in 0..15 && distance > oldDistance &&
+                            oldRemaining != null && routeDistance != null && routeDistance in distance..oldRemaining &&
+                            now - fullGuidanceAt in 0..5_000
+                    }
+                }
                 val sameJunction = distance != null && previous?.state == 1 && rawManeuver == maneuver &&
                     !segmentChanged &&
                     (previous.nextRoad.isEmpty() || road.isEmpty() || previous.nextRoad == road) &&
@@ -117,6 +168,14 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                         val progressing = routeDistance != null && previousTotal != null && routeDistance < previousTotal
                         increase < 50 && (it > 15 || increase < if (progressing) 3 else 10)
                     } != false
+                // A crossing can outlive its type-4 packet until Car+ repeats START, but
+                // only while subsequent samples still describe that exact segment.
+                if (carPlusCrossedAt != null && !segmentChanged &&
+                    (!sameJunction || path == null || segment == null || currentSegment == null ||
+                        previous?.nextRoad != road || routeDistance == null ||
+                        previous.remainingDistanceMeters?.let { routeDistance <= it } != true)) {
+                    carPlusCrossedAt = null
+                }
                 if (distance != null && !sameJunction) {
                     // CarWith can still report the preceding turn with the same maneuver and road.
                     sameRoadJunctionChangedAt = now.takeIf { previous?.state == 1 && rawManeuver == maneuver &&
@@ -159,6 +218,11 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                 rawManeuver = maneuver
                 if (unchanged) current else {
                     // A new direction can arrive before its segment info. Never reuse the old road/distance.
+                    // Preserve only crossing evidence until the next type 4, never for display.
+                    beforeDirection = if (current.distanceMeters != null && current.remainingDistanceMeters != null &&
+                        current.distanceMeters in 0..15 && carPlusStartedAt != null)
+                        CrossingOrigin(current.distanceMeters, current.remainingDistanceMeters) else null
+                    carPlusCrossedAt = null
                     clearLanes()
                     current.copy(instruction = action?.canonical.orEmpty(), maneuver = action?.wireType, generatedTurnLabel = action?.label, distanceMeters = null,
                         nextRoad = "", currentRoad = "", lanes = emptyList(), upcomingManeuver = null)
@@ -217,6 +281,12 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
     }
     @Synchronized fun routeInProgress(): Boolean? = cue?.let { it.state == 1 }
     @Synchronized fun explicitRouteEnd(): Long = lastExplicitRouteEnd
+
+    @Synchronized fun carPlusTrip(now: Long): CarPlusLinkTrip? {
+        val start = carPlusStartedAt ?: return null
+        val turn = snapshot(now)?.takeIf { it.state == 1 && it.distanceMeters != null } ?: return null
+        return CarPlusLinkTrip(turn, carPlusEpoch, start, fullGuidanceAt, lanesAt, sameRoadJunctionChangedAt, carPlusCrossedAt, selectedFromEpoch)
+    }
 
     @Synchronized fun clusterRoute(now: Long): ClusterRouteObservation {
         return ClusterRouteObservation(if (stoppedByNotification || guidanceExpired(now)) null else snapshot(now), bindingGuidanceAt,
@@ -290,7 +360,27 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
     private fun ClusterRouteObservation.guidanceWithinLease(now: Long): Boolean =
         guidanceAt?.let { now - it in 0..ROUTE_OWNERSHIP_GRACE_MS } == true
 
+    // A highlighted path change can precede its first full guidance packet.
+    // Keep late packets from the old path out of the Car+ join in that interval.
+    private fun expectCarPlusPath(path: Long) {
+        if (pendingCarPlusPath == path || pendingCarPlusPath == null && path == currentPath) return
+        pendingCarPlusPath?.let(retiredCarPlusPaths::add)
+        retiredCarPlusPaths.remove(path)
+        pendingFromEpoch = carPlusEpoch.takeIf { currentPath != null && path != currentPath }
+        pendingCarPlusPath = path
+        beforeDirection = null
+        carPlusStartedAt = null
+        carPlusCrossedAt = null
+    }
+
     private fun resetBindingGuidance() {
+        retiredCarPlusPaths.clear()
+        selectedFromEpoch = null
+        pendingFromEpoch = null
+        beforeDirection = null
+        pendingCarPlusPath = null
+        carPlusStartedAt = null
+        carPlusCrossedAt = null
         clearRoutePlan()
         bindingGuidanceAt = null
         lastUsableGuidanceAt = null
@@ -383,6 +473,13 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
 
     fun ownsRoute(now: Long, notification: ClusterRouteObservation): Boolean = ownedRouteGeneration(now, notification) != null
 
+    @Synchronized fun carPlusHudSnapshot(now: Long, notification: ClusterRouteObservation): NavigationCue? {
+        if (pendingCarPlusPath != null || (cue?.state == 1 && carPlusStartedAt == null)) {
+            return NavigationCue("", null, null, state = 0, routeGeneration = routeGeneration)
+        }
+        return hudSnapshot(now, notification)
+    }
+
     @Synchronized fun hudSnapshot(now: Long, notification: ClusterRouteObservation): NavigationCue? {
         val fallback = notification.cue?.takeIf {
             when (it.state) {
@@ -466,7 +563,7 @@ internal object AmapLinkNavigation {
             }
             val previousEnd = state.explicitRouteEnd()
             val previousRoute = state.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
-            val accepted = state.accept(token, type, data, now)
+            val accepted = state.accept(token, type, data, now, carPlus = HyperCarRepo.carPlusLinkTripAllowed)
             if (accepted && HyperCarRepo.mapNavigationAllowed) {
                 val route = state.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
                 if (route != null && route != previousRoute) RustCoreBridge.nativeBeginNavigationRoute()
@@ -478,8 +575,10 @@ internal object AmapLinkNavigation {
     fun observeNotification(now: Long, notification: ClusterRouteObservation) = state.observeNotification(now, notification)
     fun routeInProgress(): Boolean? = state.routeInProgress()
     fun clusterRoute(now: Long) = state.clusterRoute(now)
+    fun carPlusTrip(now: Long) = state.carPlusTrip(now)
     fun snapshot(): NavigationCue? = state.snapshot(android.os.SystemClock.elapsedRealtime())
     fun ownedRouteGeneration(now: Long, notification: ClusterRouteObservation) = state.ownedRouteGeneration(now, notification)
     fun ownsRoute(now: Long, notification: ClusterRouteObservation) = state.ownsRoute(now, notification)
     fun hudSnapshot(now: Long, notification: ClusterRouteObservation) = state.hudSnapshot(now, notification)
+    fun carPlusHudSnapshot(now: Long, notification: ClusterRouteObservation) = state.carPlusHudSnapshot(now, notification)
 }

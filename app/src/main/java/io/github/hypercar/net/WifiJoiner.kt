@@ -319,13 +319,13 @@ class WifiJoiner(
                 channelCurrent, associationInProgress, fallbackDecision, fullScanFailure, keepRetryTrace)
                 ?: return@withContext JoinResult.Failed
             val caps = connectivityManager.getNetworkCapabilities(network)
-            (caps?.transportInfo as? WifiInfo)?.let { info ->
-                diagnostic("BMW-WIFI-BAND: connected freq=${info.frequency}MHz rssi=${info.rssi}dBm linkMbps=${info.linkSpeed} target_freq=${frequency ?: 0}")
-            }
             if (!CarWifiPolicy.canReuse(caps, ownsLiveRequest(network))) {
                 cancelPendingRegistration()
                 lastFailureReason = "系统网络属性尚未就绪，保留已建立的车机热点连接"
                 return@withContext JoinResult.Failed
+            }
+            (caps?.transportInfo as? WifiInfo)?.let { info ->
+                diagnostic("BMW-WIFI-BAND: connected freq=${info.frequency}MHz rssi=${info.rssi}dBm linkMbps=${info.linkSpeed} target_freq=${frequency ?: 0}")
             }
             Log.i(TAG, "LOCAL-ONLY network=$network internet=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)} " +
                 "validated=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)} " +

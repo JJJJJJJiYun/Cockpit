@@ -26,6 +26,13 @@ impl PcmLevel {
         self.nonzero - before
     }
 
+    fn merge(&mut self, other: Self) {
+        self.samples += other.samples;
+        self.nonzero += other.nonzero;
+        self.peak = self.peak.max(other.peak);
+        self.squares = self.squares.saturating_add(other.squares);
+    }
+
     pub fn take_report(&mut self, prefix: &str) -> String {
         let window = std::mem::take(self);
         let rms = if window.samples == 0 { "none".into() }
@@ -34,6 +41,41 @@ impl PcmLevel {
                 (32768.0 * 32768.0)).log10()) };
         format!("{prefix}Samples={} {prefix}Nonzero={} {prefix}Peak={} {prefix}RmsDbfs={rms}",
             window.samples, window.nonzero, window.peak)
+    }
+}
+
+// Collect only counters for a datagram. A queued retry carries them until the actual write.
+#[derive(Default)]
+pub(crate) struct PcmPacketLevels {
+    pub media_after_gain: PcmLevel,
+    pub tts: PcmLevel,
+    pub payload: PcmLevel,
+}
+
+#[derive(Default)]
+pub(crate) struct SentPcmLevels {
+    ownership: Option<u64>,
+    packets: u64,
+    levels: PcmPacketLevels,
+}
+
+impl SentPcmLevels {
+    pub fn record(&mut self, ownership: Option<u64>, packet: PcmPacketLevels) {
+        if self.ownership != ownership {
+            *self = Self { ownership, ..Default::default() };
+        }
+        self.packets += 1;
+        self.levels.media_after_gain.merge(packet.media_after_gain);
+        self.levels.tts.merge(packet.tts);
+        self.levels.payload.merge(packet.payload);
+    }
+
+    pub fn take_report(&mut self) -> Option<String> {
+        if self.packets == 0 { return None; }
+        let mut window = std::mem::take(self);
+        Some(format!("ownership={:?} packets={} {} {} {}", window.ownership, window.packets,
+            window.levels.media_after_gain.take_report("mediaAfterGain"),
+            window.levels.tts.take_report("tts"), window.levels.payload.take_report("payload")))
     }
 }
 
@@ -110,10 +152,12 @@ pub(crate) struct AacLevelWindow {
     bytes: u64,
     errors: u64,
     restarts: u64,
+    max_call_us: u64,
+    max_restart_call_us: u64,
 }
 
 impl AacLevelWindow {
-    pub fn observe(&mut self, generation: u64, observation: CodecObservation) {
+    pub fn observe(&mut self, generation: u64, observation: CodecObservation, elapsed_ns: u64) {
         if self.generation != Some(generation) { *self = Self { generation: Some(generation), ..Self::default() }; }
         self.input.samples += observation.input.samples;
         self.input.nonzero += observation.input.nonzero;
@@ -124,14 +168,17 @@ impl AacLevelWindow {
         self.bytes += observation.bytes;
         self.errors += u64::from(observation.error);
         self.restarts += u64::from(observation.restart);
+        let peak = if observation.restart { &mut self.max_restart_call_us } else { &mut self.max_call_us };
+        *peak = (*peak).max(elapsed_ns / 1000);
     }
 
     pub fn take_report(&mut self, generation: u64) -> String {
         if self.generation != Some(generation) { *self = Self { generation: Some(generation), ..Self::default() }; }
         let mut window = std::mem::take(self);
         self.generation = Some(generation);
-        format!("generation={generation} {} completedCodecCalls={} producedAu={} producedBytes={} codecErrors={} queueRecoveryRestarts={}",
-            window.input.take_report("codecInput"), window.calls, window.units, window.bytes, window.errors, window.restarts)
+        format!("generation={generation} {} completedCodecCalls={} producedAu={} producedBytes={} codecErrors={} queueRecoveryRestarts={} maxNormalCallUs={} maxRecoveryCallUs={}",
+            window.input.take_report("codecInput"), window.calls, window.units, window.bytes, window.errors, window.restarts,
+            window.max_call_us, window.max_restart_call_us)
     }
 }
 
@@ -229,8 +276,9 @@ mod tests {
         let mut levels = AacLevelWindow::default();
         let pcm = [1, -1];
         let encoded = Ok(vec![vec![0, 0, 0], vec![0, 0]]);
-        levels.observe(1, CodecObservation::new(&pcm, false, &encoded));
+        levels.observe(1, CodecObservation::new(&pcm, false, &encoded), 5_000_000);
         let report = levels.take_report(1);
+        assert!(report.contains("maxNormalCallUs=5000 maxRecoveryCallUs=0"), "{report}");
         assert!(report.contains("codecInputSamples=2 codecInputNonzero=2 codecInputPeak=1 codecInputRmsDbfs=-90.3"), "{report}");
         // Compressed zero bytes must never be interpreted as silent PCM.
         assert!(report.contains("completedCodecCalls=1 producedAu=2 producedBytes=5 codecErrors=0"), "{report}");
@@ -240,14 +288,15 @@ mod tests {
     #[test]
     fn aac_diagnostics_reset_on_ownership_changes_and_report_errors_without_stale_audio() {
         let mut levels = AacLevelWindow::default();
-        levels.observe(1, CodecObservation::new(&[i16::MIN], false, &Ok(vec![vec![1]])));
+        levels.observe(1, CodecObservation::new(&[i16::MIN], false, &Ok(vec![vec![1]])), 55_000);
         let error = Err(std::io::Error::other("codec failure"));
-        levels.observe(2, CodecObservation::new(&[0, 0], true, &error));
+        levels.observe(2, CodecObservation::new(&[0, 0], true, &error), 776_000_000);
         let report = levels.take_report(2);
+        assert!(report.contains("maxNormalCallUs=0 maxRecoveryCallUs=776000"), "{report}");
         assert!(report.contains("codecInputSamples=2 codecInputNonzero=0 codecInputPeak=0 codecInputRmsDbfs=-inf"), "{report}");
         assert!(report.contains("producedAu=0 producedBytes=0 codecErrors=1 queueRecoveryRestarts=1"), "{report}");
         assert!(levels.take_report(2).contains("completedCodecCalls=0"));
-        levels.observe(2, CodecObservation::new(&[100], false, &Ok(Vec::new())));
+        levels.observe(2, CodecObservation::new(&[100], false, &Ok(Vec::new())), 0);
         assert!(levels.take_report(3).contains("codecInputSamples=0"));
     }
 

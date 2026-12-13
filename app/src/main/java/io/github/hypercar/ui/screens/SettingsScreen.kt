@@ -4,6 +4,7 @@ package io.github.hypercar.ui.screens
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
 import io.github.hypercar.core.localizedStatus
 import androidx.activity.compose.BackHandler
@@ -44,8 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
+import io.github.hypercar.ui.components.GlassSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.key
@@ -233,7 +233,7 @@ fun SettingsScreen(
                     }
                     SettingsPage.Permissions -> {
                         PermissionSettingsSection()
-                        ShizukuSection(startup)
+                        ShizukuSection()
                     }
                     SettingsPage.Appearance -> AppearanceSection()
                     SettingsPage.Advanced -> {
@@ -256,7 +256,7 @@ fun SettingsScreen(
                     }
                     SettingsPage.HeadUnitPicker -> Unit
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(8.dp + LocalFloatingNavBarClearance.current))
             }
         }
     }
@@ -286,11 +286,11 @@ private fun AppearanceSection() {
             style = MaterialTheme.typography.bodySmall)
     }
     GlassPanel(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
-        Text(if (io.github.hypercar.ui.theme.LocalAppPalette.current.dark) stringResource(R.string.phone_current_theme_dark) else stringResource(R.string.phone_current_theme_hyperos_light),
+        val dark = io.github.hypercar.ui.theme.LocalAppPalette.current.dark
+        Text(stringResource(if (dark) R.string.phone_current_theme_dark else R.string.phone_current_theme_light),
             color = TextPrimary, style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(6.dp))
-        Text(if (io.github.hypercar.ui.theme.LocalAppPalette.current.dark) stringResource(R.string.phone_dark_theme_palette)
-            else stringResource(R.string.phone_light_theme_palette), color = TextSecondary,
+        Text(stringResource(if (dark) R.string.phone_dark_theme_palette else R.string.phone_light_theme_palette), color = TextSecondary,
             style = MaterialTheme.typography.bodySmall)
     }
 }
@@ -324,14 +324,14 @@ private fun SettingsMenuItem(title: String, description: String? = null, onClick
  * 对应的下一步动作：安装 → 打开 → 授权 → 已就绪。
  */
 @Composable
-private fun ShizukuSection(startup: io.github.hypercar.session.StartupReadiness) {
+private fun ShizukuSection() {
     val context = LocalContext.current
-    var version by remember { mutableIntStateOf(0) }
-    val state = remember(version, startup.shizukuReady) { ShizukuTools.state(context) }
+    val state by ShizukuTools.status.collectAsStateWithLifecycle()
+    var resumeTick by remember { mutableIntStateOf(0) }
     val isOplus = remember { io.github.hypercar.session.OplusDeviceBrand.isOplus() }
     var oplusShellCheckFailed by remember { mutableStateOf(false) }
 
-    LaunchedEffect(version, state, isOplus) {
+    LaunchedEffect(resumeTick, state, isOplus) {
         oplusShellCheckFailed = if (isOplus && state == ShizukuState.Ready) {
             withContext(Dispatchers.IO) { !ShizukuTools.probeShellHealth().ok }
         } else {
@@ -342,7 +342,7 @@ private fun ShizukuSection(startup: io.github.hypercar.session.StartupReadiness)
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) version++
+            if (event == Lifecycle.Event.ON_RESUME) resumeTick++
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -427,11 +427,7 @@ private fun ShizukuSection(startup: io.github.hypercar.session.StartupReadiness)
                 ShizukuState.NotGranted -> CapsuleButton(
                     text = stringResource(R.string.phone_request_authorization),
                     onClick = {
-                        ShizukuTools.requestPermissionIfNeeded { _ ->
-                            // 无论允许/拒绝都刷新：授权框关闭后状态可能已变
-                            version++
-                            HyperCarRepo.refreshSystemState()
-                        }
+                        ShizukuTools.requestPermissionIfNeeded()
                     },
                     modifier = Modifier.fillMaxWidth(),
                     filled = true,
@@ -440,8 +436,7 @@ private fun ShizukuSection(startup: io.github.hypercar.session.StartupReadiness)
                 ShizukuState.Ready -> CapsuleButton(
                     text = stringResource(R.string.phone_refresh),
                     onClick = {
-                        version++
-                        HyperCarRepo.refreshSystemState()
+                        ShizukuTools.refresh(context)
                     },
                     modifier = Modifier.fillMaxWidth(),
                     filled = false,
@@ -1291,6 +1286,7 @@ private fun FpsSegment(fps: Int, onFpsChanged: (Int) -> Unit) {
 private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadiness) {
     val context = LocalContext.current
     val revision = SettingsRevision.value
+    val scope = rememberCoroutineScope()
     var autoConnect by remember(revision) { mutableStateOf(SettingsStore.autoConnect) }
     val profile = remember(revision) { HeadUnitProfiles.selection().profile }
     val target = SettingsStore.targetCarMac
@@ -1305,8 +1301,12 @@ private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadin
                 checked = autoConnect,
                 enabled = startup.automaticReady || autoConnect,
                 onCheckedChange = {
-                    HyperCarRepo.setAutoConnect(context, it)
-                    autoConnect = SettingsStore.autoConnect
+                    scope.launch {
+                        if (it && startup.source == "car_ui" && !ShizukuTools.verifyReady()) return@launch
+                        if (it && startup.source != SettingsStore.carSource) return@launch
+                        HyperCarRepo.setAutoConnect(context, it)
+                        autoConnect = SettingsStore.autoConnect
+                    }
                 },
             )
             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
@@ -1354,6 +1354,7 @@ private fun ScreenResourceSection() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AudioSection() {
+    var ringtone by remember { mutableStateOf(SettingsStore.carRingtone) }
     var codec by rememberSaveable { mutableStateOf(SettingsStore.audioCodec) }
     var independentNavigationAudio by rememberSaveable { mutableStateOf(SettingsStore.independentNavigationAudio) }
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
@@ -1377,6 +1378,15 @@ private fun AudioSection() {
                 independentNavigationAudio = it
             },
         )
+        SwitchRow(
+            title = stringResource(R.string.phone_car_ringtone),
+            subtitle = stringResource(R.string.phone_car_ringtone_hint),
+            checked = ringtone,
+            onCheckedChange = {
+                SettingsStore.carRingtone = it
+                ringtone = it
+            },
+        )
     }
 }
 
@@ -1387,6 +1397,7 @@ private fun SwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     enabled: Boolean = true,
+    dimDisabledSubtitle: Boolean = true,
 ) {
     // 依赖项关闭时整行置灰、不可点（例如「待机通知」依赖「上车自动连接」）
     val rowAlpha = if (enabled) 1f else 0.45f
@@ -1405,24 +1416,16 @@ private fun SwitchRow(
                 color = TextPrimary.copy(alpha = rowAlpha),
                 modifier = Modifier.weight(1f),
             )
-            Switch(
+            GlassSwitch(
                 checked = checked,
                 onCheckedChange = null,
                 enabled = enabled,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = ElectricCyan,
-                    checkedTrackColor = ElectricCyan.copy(alpha = 0.28f),
-                    checkedBorderColor = ElectricCyan,
-                    uncheckedThumbColor = TextSecondary,
-                    uncheckedTrackColor = SurfaceInset,
-                    uncheckedBorderColor = StrokeGlass,
-                ),
             )
         }
         Text(
             text = subtitle,
             style = MaterialTheme.typography.bodySmall,
-            color = TextSecondary.copy(alpha = rowAlpha),
+            color = if (dimDisabledSubtitle) TextSecondary.copy(alpha = rowAlpha) else TextSecondary,
         )
     }
 }
@@ -1498,11 +1501,15 @@ fun CarSourceSection(
     val current = startup.source
     val carWithProvider = startup.carWithSourceProvider
     val carWithLabel = carWithProvider?.label
-    val shizukuState = ShizukuTools.state(ctx)
-    fun selectSource(source: String) {
-        if (connected) return
-        if (source == "car_ui" && !ShizukuTools.isReady) return
-        if (source == "carwith" && StartupRequirements.carWithSourceProvider(ctx) == null) return
+    val shizukuState by ShizukuTools.status.collectAsStateWithLifecycle()
+    val shizukuReadyForSwitches = shizukuState == ShizukuState.Ready
+    val scope = rememberCoroutineScope()
+    val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
+    fun selectSource(source: String) = scope.launch {
+        if (connectedNow || source == "car_ui" && !ShizukuTools.verifyReady()) return@launch
+        if (connectedNow || HyperCarRepo.hasCurrentSession || current != SettingsStore.carSource.takeIf { SettingsStore.carSourceSelected } ||
+            source == "car_ui" && !ShizukuTools.isReady) return@launch
+        if (source == "carwith" && StartupRequirements.carWithSourceProvider(ctx) == null) return@launch
         if (source != current) HyperCarRepo.clearVideoAssessment()
         SettingsStore.carSource = source
         io.github.hypercar.settings.SettingsRevision.bump()
@@ -1520,9 +1527,9 @@ fun CarSourceSection(
                         add("system_carlife" to "CarLife+")
                     },
                     selected = current,
-                    onSelect = ::selectSource,
+                    onSelect = { selectSource(it) },
                     enabled = { source -> !connected && when (source) {
-                        "car_ui" -> startup.shizukuReady
+                        "car_ui" -> shizukuReadyForSwitches
                         else -> true
                     } },
                     labelStyle = MaterialTheme.typography.labelMedium,
@@ -1533,7 +1540,7 @@ fun CarSourceSection(
                     current == "system_carlife" -> stringResource(R.string.phone_carlife_wireless_instructions)
                     current == "carwith" && carWithLabel != null -> stringResource(R.string.phone_carwith_scaling_hint, carWithLabel)
                     current == "carwith" -> stringResource(R.string.phone_carwith_unavailable)
-                    !startup.shizukuReady -> stringResource(R.string.phone_hypercar_authorization_needed)
+                    !shizukuReadyForSwitches -> stringResource(R.string.phone_hypercar_authorization_needed)
                     else -> stringResource(R.string.phone_hypercar_display_hint)
                 }, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                 if (current == "carwith" && carWithProvider == CarWithSourceProvider.Xiaomi) {
@@ -1544,10 +1551,12 @@ fun CarSourceSection(
                 }
                 if (current == "system_carlife") {
                     SystemCarLifeSettingsShortcut(!connected)
-                    SystemCarLifeCallAudioSwitch(!connected)
                 }
-                if (current == "car_ui") {
-                    SelfCallAudioSwitch(!connected)
+                if (current == "system_carlife" || current == "carwith" && carWithLabel != null) {
+                    InstrumentMapSwitch(current, connected, shizukuState)
+                }
+                if (current == "car_ui" || current == "system_carlife") {
+                    CallAudioSwitch(current, connected, shizukuReadyForSwitches)
                 }
             }
         }
@@ -1565,10 +1574,10 @@ fun CarSourceSection(
                 else stringResource(R.string.phone_hypercar_source_details),
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             if (current == "car_ui") {
-                SelfCallAudioSwitch(!connected)
+                CallAudioSwitch(current, connected, shizukuReadyForSwitches)
             }
             Spacer(Modifier.height(8.dp))
-            if (startup.shizukuReady) {
+            if (shizukuReadyForSwitches) {
                 CapsuleButton(if (current == "car_ui") stringResource(R.string.phone_hypercar_interface_selected) else stringResource(R.string.phone_select_hypercar_interface),
                     onClick = { selectSource("car_ui") }, enabled = !connected,
                     modifier = Modifier.fillMaxWidth(), filled = current == "car_ui")
@@ -1586,13 +1595,10 @@ fun CarSourceSection(
                     ShizukuState.NotGranted -> stringResource(R.string.phone_request_shizuku_authorization)
                     ShizukuState.Ready -> stringResource(R.string.phone_check_authorization_again)
                 }, onClick = {
-                    when (ShizukuTools.state(ctx)) {
+                    when (shizukuState) {
                         ShizukuState.NotInstalled -> ShizukuTools.openShizukuSite(ctx)
                         ShizukuState.NotRunning -> ShizukuTools.openShizukuApp(ctx)
-                        ShizukuState.NotGranted -> ShizukuTools.requestPermissionIfNeeded {
-                            HyperCarRepo.refreshSystemState()
-                            onRefreshSetup()
-                        }
+                        ShizukuState.NotGranted -> ShizukuTools.requestPermissionIfNeeded()
                         ShizukuState.Ready -> onRefreshSetup()
                     }
                 }, modifier = Modifier.fillMaxWidth(), enabled = !connected)
@@ -1611,6 +1617,7 @@ fun CarSourceSection(
                     modifier = Modifier.fillMaxWidth(), filled = current == "carwith")
                 if (carWithProvider == CarWithSourceProvider.Xiaomi) CarWithSettingsShortcut()
                 if (carWithProvider == CarWithSourceProvider.Oppo) OppoCarPlusOptions(enabled = !connected)
+                if (current == "carwith") InstrumentMapSwitch(current, connected, shizukuState)
             } else if (current == "carwith") {
                 Text(stringResource(R.string.phone_carwith_unavailable), color = AmberWarning,
                     style = MaterialTheme.typography.bodySmall)
@@ -1627,7 +1634,8 @@ fun CarSourceSection(
                 onClick = { selectSource("system_carlife") }, enabled = !connected,
                 modifier = Modifier.fillMaxWidth(), filled = current == "system_carlife")
             SystemCarLifeSettingsShortcut(!connected)
-            if (current == "system_carlife") SystemCarLifeCallAudioSwitch(!connected)
+            if (current == "system_carlife") InstrumentMapSwitch(current, connected, shizukuState)
+            if (current == "system_carlife") CallAudioSwitch(current, connected, shizukuReadyForSwitches)
             if (!compact) {
                 Spacer(Modifier.height(8.dp))
                 Text(stringResource(R.string.phone_authorization_refresh_hint), color = TextSecondary,
@@ -1637,33 +1645,80 @@ fun CarSourceSection(
     }
 }
 
+internal class ShizukuSwitchState(saved: Boolean, connected: Boolean, shizukuReady: Boolean) {
+    // Keep the user's opt-in across a temporary service stop without showing it as active.
+    val checked = saved && shizukuReady
+    val enabled = !connected && shizukuReady
+
+    fun canChange(readyNow: Boolean, connectedNow: Boolean = false, sameSource: Boolean = true) =
+        enabled && readyNow && !connectedNow && sameSource
+}
+
+internal fun instrumentMapHint(system: Boolean, connected: Boolean, permission: ShizukuState): Int = when (permission) {
+    ShizukuState.NotInstalled -> R.string.phone_instrument_map_install_shizuku
+    ShizukuState.NotRunning -> R.string.phone_instrument_map_start_shizuku
+    ShizukuState.NotGranted -> R.string.phone_instrument_map_authorize_shizuku
+    ShizukuState.Ready -> when {
+        connected -> R.string.phone_instrument_map_disconnect
+        system -> R.string.phone_system_instrument_map_hint
+        else -> R.string.phone_instrument_map_hint
+    }
+}
+
 @Composable
-private fun SelfCallAudioSwitch(enabled: Boolean) {
-    var checked by remember { mutableStateOf(SettingsStore.selfCallAudio) }
+private fun InstrumentMapSwitch(source: String, connected: Boolean, shizukuState: ShizukuState) {
+    val shizukuReady = shizukuState == ShizukuState.Ready
+    val scope = rememberCoroutineScope()
+    val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
+    val system = source == "system_carlife"
+    val saved = remember(source, SettingsRevision.value) {
+        if (system) SettingsStore.systemCarLifeInstrumentMap else SettingsStore.carWithInstrumentMap
+    }
+    val state = ShizukuSwitchState(saved, connected, shizukuReady)
     SwitchRow(
-        title = stringResource(R.string.phone_hypercar_calls),
-        subtitle = stringResource(R.string.phone_hypercar_calls_hint),
-        checked = checked,
+        title = stringResource(R.string.phone_instrument_map),
+        subtitle = stringResource(instrumentMapHint(system, connected, shizukuState)),
+        dimDisabledSubtitle = false,
+        checked = state.checked,
+        enabled = state.enabled,
         onCheckedChange = {
-            SettingsStore.selfCallAudio = it
-            checked = it
+            scope.launch {
+                if (!state.canChange(ShizukuTools.verifyReady(), connectedNow || HyperCarRepo.hasCurrentSession,
+                        source == SettingsStore.carSource)) return@launch
+                if (system) SettingsStore.systemCarLifeInstrumentMap = it else SettingsStore.carWithInstrumentMap = it
+                SettingsRevision.bump()
+            }
         },
-        enabled = enabled,
     )
 }
 
 @Composable
-private fun SystemCarLifeCallAudioSwitch(enabled: Boolean) {
-    var checked by remember { mutableStateOf(SettingsStore.systemCarLifeCallAudio) }
+private fun CallAudioSwitch(source: String, connected: Boolean, shizukuReady: Boolean) {
+    val scope = rememberCoroutineScope()
+    val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
+    val self = source == "car_ui"
+    var saved by remember(source) {
+        mutableStateOf(if (self) SettingsStore.selfCallAudio else SettingsStore.systemCarLifeCallAudio)
+    }
+    val state = ShizukuSwitchState(saved, connected, shizukuReady)
     SwitchRow(
-        title = stringResource(R.string.phone_carlife_calls_experimental),
-        subtitle = stringResource(R.string.phone_carlife_calls_hint),
-        checked = checked,
+        title = stringResource(if (self) R.string.phone_hypercar_calls else R.string.phone_carlife_calls_experimental),
+        subtitle = stringResource(when {
+            !shizukuReady -> R.string.phone_calls_require_shizuku
+            self -> R.string.phone_hypercar_calls_hint
+            else -> R.string.phone_carlife_calls_hint
+        }),
+        checked = state.checked,
         onCheckedChange = {
-            SettingsStore.systemCarLifeCallAudio = it
-            checked = it
+            // The service may stop between the last readiness refresh and this tap.
+            scope.launch {
+                if (!state.canChange(ShizukuTools.verifyReady(), connectedNow || HyperCarRepo.hasCurrentSession,
+                        source == SettingsStore.carSource)) return@launch
+                if (self) SettingsStore.selfCallAudio = it else SettingsStore.systemCarLifeCallAudio = it
+                saved = it
+            }
         },
-        enabled = enabled,
+        enabled = state.enabled,
     )
 }
 

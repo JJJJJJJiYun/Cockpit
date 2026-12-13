@@ -27,6 +27,7 @@ use crate::{emit_auth_log, emit_log, emit_state};
 
 /// Rust 需要新 socket 时回调 Kotlin（必须绑定车机网络，否则流量走手机）。
 pub trait SocketProvider: Send + Sync {
+    fn pairing_recovery_allowed(&self, _begin: bool, _wifi_id: u64) -> bool { false }
     fn open_tcp(&self, host: &str, port: u16, timeout_ms: u32) -> Option<TcpStream>;
     // Port zero binds an ephemeral local port without connecting to a remote port.
     fn open_udp(&self, host: &str, port: u16) -> Option<UdpSocket>;
@@ -58,6 +59,7 @@ pub struct AirplayParams {
     pub request_receiver_stats: bool,
     pub bmw_box_bootstrap: bool,
     pub skip_bluetooth_handoff: bool,
+    pub cadillac_bluetooth_handoff: bool,
     pub m2pro_bluetooth_handoff: bool,
     pub m2pro_can_learn: bool,
     pub denso_outback_hint: bool,
@@ -334,6 +336,7 @@ async fn negotiate_connection(
         channel.trace_id(), verification_key.as_ref().map_or_else(|| "none".to_owned(), receiver_key_fingerprint),
         receiver_info_key_diagnostics(early_info_available.then_some(&info), verification_key.as_ref())));
     let mut migration_proof = None;
+    let mut recovering = false;
     emit_auth_log(&format!("PAIR-EVIDENCE: 本机身份=存在 本车凭证={} 曾成功会话={} 来源={}；凭证仅是本地历史，仍须 verify 通过", paired_before, p.receiver_previously_connected,
         if p.receiver_id.is_some() { "蓝牙车机身份" } else { "公钥/IP兼容键" }));
     emit_auth_log(&format!(
@@ -365,8 +368,24 @@ async fn negotiate_connection(
                 shared_secret = Some(keys.shared_secret);
                 if p.m2pro_bluetooth_handoff { m2pro_receiver = Some(keys.receiver); }
             }
+            Err(e) if e == crate::pairing::RECEIVER_PROOF_REJECTED => return Err(e),
+            Err(e) if e == crate::pairing::M2_SIGNATURE_MISMATCH => {
+                // xiap2 schedules state 0x20 on a new control socket, without a pre-setup GET.
+                if !can_recover_pairing(p, early_info_available.then_some(&info),
+                    saved_pin.as_ref(), paired_bluetooth) || shutdown.requested() ||
+                    !factory.pairing_recovery_allowed(true, 0) {
+                    return Err(e);
+                }
+                emit_auth_log("PAIR: authenticated Bluetooth hotspot confirmed; retrying pair-setup once after 100ms");
+                channel.close();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if shutdown.requested() || !factory.pairing_recovery_allowed(false, 0) { return Err(e); }
+                let fresh = factory.open_tcp(&p.car_ip, p.airplay_port, 5_000).ok_or_else(|| e.clone())?;
+                let (r, w) = fresh.into_split();
+                (channel, control_inbound) = spawn_control(r, w);
+                recovering = true;
+            }
             Err(e) => {
-                if e == crate::pairing::RECEIVER_PROOF_REJECTED { return Err(e); }
                 emit_auth_log(&format!(
                     "PAIR: pair-verify 未通过（{e}）——按真 iPhone 逻辑先做 pair-setup 注册本机"
                 ));
@@ -386,6 +405,20 @@ async fn negotiate_connection(
         }
     }
 
+    // A failed recovery is terminal. No unverified transport or second setup on a 403.
+    let recovery_current = || !shutdown.requested() && factory.pairing_recovery_allowed(false, 0);
+    if recovering {
+        let mut transport = RtspTransport::new(&channel);
+        transport.guard = Some(&recovery_current);
+        let replacement = PairSetupClient::run(&identity, &mut transport, &pair_log)?;
+        let keys = replacement.verify(&identity, &mut transport, &pair_log)?;
+        if !recovery_current() { return Err(crate::pairing::RECEIVER_PROOF_REJECTED.into()); }
+        channel.set_cipher(ControlCipher::new(keys.read_key, keys.write_key));
+        verified_receiver_key = Some(replacement.key);
+        shared_secret = Some(keys.shared_secret);
+        emit_auth_log("PAIR: replacement verified fresh M6 and pair-verify; pin pending");
+    }
+
     // 2b. 慢路径：pair-setup → pair-verify
     if shared_secret.is_none() {
         let mut pairing_forbidden = false;
@@ -393,7 +426,8 @@ async fn negotiate_connection(
         {
             let mut transport = RtspTransport::new(&channel);
             match PairSetupClient::run(&identity, &mut transport, &pair_log) {
-                Ok(public_key) => {
+                Ok(peer) => {
+                    let public_key = peer.key;
                     if verification_key.is_some_and(|saved| saved != public_key) {
                         return Err("pair-setup: saved receiver public key mismatch".into());
                     }
@@ -476,6 +510,7 @@ async fn negotiate_connection(
         return Err("ID9 requires successful pair-verify; no plaintext media fallback".into());
     }
 
+    let recovery_shutdown = shutdown.clone();
     let cleanup = pending_cleanup.insert(crate::negotiation_cleanup::NegotiationCleanup::new(channel.clone(), p.id9_screen_bootstrap));
     let result = async {
     // CatPlay bootstrap: 会话 SETUP → /info → 事件通道/保活 → 资源声明 → 屏幕流。
@@ -505,7 +540,11 @@ async fn negotiate_connection(
         verified_receiver_key = Some(key);
         emit_auth_log("PAIR: verified legacy receiver signature against current session /info");
     }
-    if shared_secret.is_some() {
+    if recovering {
+        if !session_info.fresh || !verified_receiver_key.as_ref().is_some_and(|key| recovery_info_matches(&info, key, receiver_pk.is_some())) {
+            return Err(crate::pairing::RECEIVER_PROOF_REJECTED.into());
+        }
+    } else if shared_secret.is_some() {
         let pin = verified_receiver_key.map(|key| PairingPin {
             key, mfi: box_bootstrap || p.mbux_screen_bootstrap || saved_pin.as_ref().is_some_and(|pin| pin.mfi),
         });
@@ -593,8 +632,20 @@ async fn negotiate_connection(
             }
         }
     }
-    let mut limited_ui = crate::receiver_ui::LimitedUi::from_info(&info);
-    if let Some(initial) = limited_ui.update(&info) {
+    // Do not inherit UI state from a retired pre-pairing connection. Legacy
+    // nightMode is a fallback on each panel, independently for UI and map.
+    let current_info = session_info.fresh || same_connection && early_info_available;
+    let empty_info = Value::dict(vec![]);
+    let ui_info = if current_info { &info } else { &empty_info };
+    if let Some(night) = crate::receiver_ui::initial_night(ui_info) {
+        channel.cluster_ingress().set_legacy_night(night);
+        crate::emit_night_mode(night);
+    }
+    if let Some(initial) = crate::receiver_ui::VehicleUpdates::default().update(ui_info, session_info.setup_accepted_at) {
+        crate::emit_receiver_ui("updateVehicleInformation", initial);
+    }
+    let mut limited_ui = crate::receiver_ui::LimitedUi::from_info(ui_info);
+    if let Some(initial) = limited_ui.update(ui_info) {
         crate::emit_receiver_ui("setLimitedUI", initial);
     }
     let area_source = display.filter(|d| d.get("viewAreas").and_then(Value::as_array).is_some()).unwrap_or(&info);
@@ -646,7 +697,6 @@ async fn negotiate_connection(
         return Err("SETUP 未返回 eventPort".to_string());
     }
     if let Some(requested) = &p.carwith_display {
-        let current_info = session_info.fresh || same_connection && early_info_available;
         let projection = p.pipeline.lock().viewport_projection;
         let (width, height) = if !current_info {
             (0, 0)
@@ -673,11 +723,12 @@ async fn negotiate_connection(
         .ok_or_else(|| format!("事件通道连接失败 {}:{event_port}", p.car_ip))?;
     crate::traffic_qos::configure_control_cs6(&event_stream, "event");
     let (ev_r, ev_w) = event_stream.into_split();
-    let initial_modes = if let Some(initial) = id9_modes {
+    let mut initial_modes = if let Some(initial) = id9_modes {
         initial
     } else if p.mbux_screen_bootstrap {
         crate::modes::Modes::from_info_with_audio_policy(&info, p.enable_audio, false, true)
     } else { crate::modes::Modes::from_info(&info, p.enable_audio, box_bootstrap) };
+    initial_modes.prepare_m2pro_video(m2pro_handoff && p.screen_resource_lifecycle);
     let modes = Arc::new(Mutex::new(initial_modes));
     channel.bind_modes(modes.clone());
     if local_focus && disp_w > 0 && disp_h > 0 && root.get("enabledFeatures").and_then(Value::as_array)
@@ -740,7 +791,7 @@ async fn negotiate_connection(
             crate::emit_receiver_audio_take(taken);
         }
         let screen_owned = modes.screen_owned();
-        reply_owner.store(screen_owned, std::sync::atomic::Ordering::Release);
+        reply_owner.store(modes.main_video_allowed(), std::sync::atomic::Ordering::Release);
         reply_buffered.publish_with_gate(&reply_audio, modes.audio_can_send());
         if let (true, Some(reply)) = (observe_audio_return, response.as_ref()) {
             stage_receiver_audio_return(message, &modes, reply);
@@ -796,7 +847,12 @@ async fn negotiate_connection(
     p.pipeline.lock().wifi_id=wifi_iap_id;
     let initially_owned=modes.lock().screen_owned();
     p.pipeline.lock().screen_owned=Some(initially_owned);
-    let (first_frame_written, m2pro_first_frame) = if m2pro_handoff {
+    let cadillac_handoff = cadillac_handoff_allowed(p, desktop, box_bootstrap, verified_receiver_key.is_some());
+    if p.head_unit_profile == "gm_cadillac" {
+        emit_log(&format!("CADILLAC: RTSP#{rtsp_id} handoff={cadillac_handoff} peer={} verified={} desktop={desktop} box={box_bootstrap}",
+            p.cadillac_bluetooth_handoff, verified_receiver_key.is_some()));
+    }
+    let (first_frame_written, handoff_first_frame) = if m2pro_handoff || cadillac_handoff {
         let (written, first_frame) = watch::channel(None);
         (Some(MainFrameSignal { modes: modes.clone(), written }), Some(first_frame))
     } else { (None, None) };
@@ -896,6 +952,13 @@ async fn negotiate_connection(
         activate_session(&channel, &declaration, &p.pipeline).await?;
     }
     emit_log(&format!("TIMING: after RECORD/resource response {}",p.pipeline.lock().timing.summary()));
+    // Only a provisional replacement waits here. A local write barrier alone does
+    // not prove identity: require matching live Bluetooth and Wi-Fi MFi proofs.
+    if recovering && (!crate::wifi_iap2::wait_transport_ready(wifi_iap_id, stop.clone(), Duration::from_secs(5)).await ||
+        !factory.pairing_recovery_allowed(false, wifi_iap_id)) {
+        emit_auth_log("PAIR: no matching Wi-Fi MFi proof; keeping previous receiver pin");
+        return Err(crate::pairing::RECEIVER_PROOF_REJECTED.into());
+    }
     p.pipeline.lock().control_ready=true;
 
     let request_handoff = should_request_bluetooth_handoff(box_bootstrap, p.desktop_receiver, p.skip_bluetooth_handoff);
@@ -925,12 +988,17 @@ async fn negotiate_connection(
             emit_log(&format!("M2PRO: control=RTSP#{rtsp_id} startup screen {screen}"));
         }
     }
-    if let Some(first_frame) = m2pro_first_frame {
+    if let Some(first_frame) = handoff_first_frame {
         let session = screen_session.clone();
         let event = event_channel.clone();
         let device = p.device_id.clone();
-        emit_log(&format!("M2PRO: RTSP#{rtsp_id} disableBluetooth waiting for first screen frame"));
+        let stop_handoff = stop.clone();
         keepalive.0.push(crate::callback_context::spawn(async move {
+            if cadillac_handoff {
+                cadillac_handoff_after_screen(&session, first_frame, stop_handoff, &event).await;
+                return;
+            }
+            emit_log(&format!("M2PRO: RTSP#{rtsp_id} disableBluetooth waiting for first screen frame"));
             let handoff_current = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
                 event.while_event_open(|| crate::wifi_iap2::while_rtsp_live(wifi_iap_id, write)).flatten()
             };
@@ -970,7 +1038,7 @@ async fn negotiate_connection(
         } else {
             let mut candidates = media_plan().await;
             if buffered_offered {
-                prioritize_buffered_media(&info, &root, &mut candidates);
+                prioritize_buffered_media(&info, &root, &mut candidates, &p.audio_codec);
                 emit_log(&format!("BUFFERED-AUDIO: session_features={:?} type103_media_output_aac48={} candidates={candidates:?}",
                     root.get("enabledFeatures"), declares_media(&info, AudioCodec::BufferedAac)));
             }
@@ -1038,6 +1106,20 @@ async fn negotiate_connection(
         streams.push(Value::dict(vec![("type", Value::int(110)), ("uuid", Value::str(&screen_session.uuid))]));
     }
     if let Some(audio) = audio.as_ref() { streams.push(Value::dict(vec![("type", Value::int(audio.stream_type()))])); }
+    if recovering {
+        let pin = PairingPin {
+            key: verified_receiver_key.ok_or(crate::pairing::RECEIVER_PROOF_REJECTED)?,
+            mfi: box_bootstrap || p.mbux_screen_bootstrap,
+        };
+        if !channel.session_is_live() || !factory.pairing_recovery_allowed(false, wifi_iap_id) ||
+            !crate::wifi_iap2::transport_ready(wifi_iap_id) {
+            return Err(crate::pairing::RECEIVER_PROOF_REJECTED.into());
+        }
+        recovery_shutdown.while_running(|| write_pairing_marker(std::path::Path::new(&paired_marker),
+            Some(&pin), saved_pin.as_ref())).ok_or(crate::pairing::RECEIVER_PROOF_REJECTED)??;
+        emit_auth_log(&format!("PAIR: receiver key RTSP#{} stage=pin_recovered key_fp={}", channel.trace_id(),
+            receiver_key_fingerprint(&pin.key)));
+    }
     let speech_resource=Arc::new(crate::speech_resource::SpeechResource::new(channel.clone(),modes.clone(),audio_owned.clone()));
     let route_resource = speech_resource.clone();
     let route_shutdown = screen_session.shutdown.clone();
@@ -1047,7 +1129,8 @@ async fn negotiate_connection(
     let realtime_media_rebuild = supports_realtime_media_rebuild(p, &info, desktop);
     let realtime_media = realtime_media_rebuild && audio.as_ref().is_some_and(|out| out.stream_type() == 102);
     let shared_input = p.microphone_probe.is_some() && crate::mic_probe::shared_format(&auxiliary_info).is_some();
-    let aux_audio=if shared_input || p.can_bridge_calls(&auxiliary_info) || p.enable_audio && (!kinds.is_empty() || buffered_media || realtime_media) {
+    let aux_audio=if shared_input || p.can_bridge_calls(&auxiliary_info) || p.enable_audio && (!kinds.is_empty() || buffered_media || realtime_media
+        || crate::aux_audio::ringtone::supported(&auxiliary_info)) {
         shared_secret.map(|shared|crate::aux_audio::Session {
             kinds,
             control:channel.clone(),factory:factory.clone(),params:p.clone(),shared,info:auxiliary_info,resource:speech_resource.clone(),
@@ -1060,15 +1143,16 @@ async fn negotiate_connection(
             })),
         })
     }else{None};
-    let bmw_navigation_audio = (p.head_unit_profile == "bmw_id85" && !desktop && audio.is_some()).then(||
-        crate::speech_resource::BmwNavigationAudio {
-            input: auxiliary_input, self_capture: p.carwith_media_rate.is_none(),
-            independent_output: aux_audio.as_ref().is_some_and(|session| session.kinds.contains(&crate::aux_setup::Kind::Navigation)),
+    let independent_output = aux_audio.as_ref().is_some_and(|session| session.kinds.contains(&crate::aux_setup::Kind::Navigation));
+    let navigation_audio = navigation_audio_profile(p, desktop, audio.is_some(), independent_output).map(|profile|
+        crate::speech_resource::NavigationAudio {
+            profile, input: auxiliary_input, independent_output,
+            self_capture: profile == "bmw_id85" && p.carwith_media_rate.is_none(),
             pipeline: p.pipeline.clone(),
         });
     keepalive.0.push(crate::callback_context::spawn(async move {
         route_resource.follow_navigation_route(route_shutdown, crate::speech_resource::projected_route_generation,
-            crate::speech_resource::with_projected_route_write, bmw_navigation_audio).await;
+            crate::speech_resource::with_projected_route_write, navigation_audio).await;
     }));
     keepalive.1 = cleanup.wifi_iap2.take();
     Ok(AirplayOutcome {
@@ -1116,6 +1200,16 @@ pub(crate) async fn activate_screen_before_handoff(
     }
     if let Some(request) = handoff { request.await?; }
     Ok(retry_screen)
+}
+
+fn navigation_audio_profile(p: &AirplayParams, desktop: bool, main_audio: bool, independent_output: bool) -> Option<&'static str> {
+    if desktop || !main_audio { return None; }
+    match p.head_unit_profile.as_str() {
+        "bmw_id85" => Some("bmw_id85"),
+        // #311: leave the independent navigation option (including fallback) untouched.
+        "gm_cadillac" if !p.independent_navigation_audio && !independent_output => Some("gm_cadillac"),
+        _ => None,
+    }
 }
 
 pub(crate) fn independent_audio_kinds(p: &AirplayParams, info: &Value) -> &'static [crate::aux_setup::Kind] {
@@ -1192,7 +1286,12 @@ fn m2pro_endpoint_matches(
     }
 }
 
-async fn wait_for_m2pro_first_frame(
+fn cadillac_handoff_allowed(p: &AirplayParams, desktop: bool, box_bootstrap: bool, verified: bool) -> bool {
+    p.head_unit_profile == "gm_cadillac" && p.cadillac_bluetooth_handoff && p.receiver_id.is_some()
+        && verified && !desktop && !box_bootstrap && !p.skip_bluetooth_handoff
+}
+
+async fn wait_for_main_frame(
     control: &RtspChannel, shutdown: &crate::shutdown::EngineShutdown,
     first_frame: &mut watch::Receiver<Option<GrantedTransport>>,
 ) -> Option<GrantedTransport> {
@@ -1204,12 +1303,44 @@ async fn wait_for_m2pro_first_frame(
     }
 }
 
+/// #306: one request per verified wireless session. Never disconnect Android profiles
+/// locally or block screen/audio setup on the receiver's reply.
+pub(crate) async fn cadillac_handoff_after_screen(
+    session: &ScreenSession, mut first_frame: watch::Receiver<Option<GrantedTransport>>,
+    stop: Arc<Notify>, event: &RtspChannel,
+) {
+    let control = &session.control;
+    let id = session.wifi_iap_id;
+    let tag = format!("CADILLAC: RTSP#{} iap={id}", control.trace_id());
+    let Some(frame) = wait_for_main_frame(control, &session.shutdown, &mut first_frame).await else { return };
+    emit_log(&format!("{tag} first screen frame written connId={} waiting for Wi-Fi iAP2 and feedback", frame.connection_id));
+    let Some(generation) = crate::wifi_iap2::wait_for_retirement(id, stop).await else {
+        emit_log(&format!("{tag} disableBluetooth skipped: no healthy Wi-Fi handoff"));
+        return;
+    };
+    let checked = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+        session.with_current_main_frame(frame, || {
+            event.while_event_open(|| crate::wifi_iap2::while_retirement_ready(id, generation, write)).flatten()
+        }).flatten()
+    };
+    let body = disable_bluetooth_body(&session.params.device_id);
+    emit_log(&format!("{tag} disableBluetooth queued generation={generation}"));
+    match control.bluetooth_handoff(&body, None, Some(&checked)).await {
+        Ok(reply) => {
+            let status = bplist::parse(&reply.body).ok().and_then(|v| v.get("status").and_then(Value::as_int));
+            emit_log(&format!("{tag} disableBluetooth rtsp_status={} business_status={status:?}", reply.status()));
+        }
+        Err(crate::rtsp::RequestError::Withdrawn) => emit_log(&format!("{tag} disableBluetooth withdrawn before write")),
+        Err(error) => emit_log(&format!("{tag} disableBluetooth failed: {error}; no resend")),
+    }
+}
+
 pub(crate) async fn m2pro_handoff_after_screen(
     session: &ScreenSession, device: &str, mut first_frame: watch::Receiver<Option<GrantedTransport>>,
     current: crate::rtsp::CheckedWrite<'_>,
 ) {
     let control = &session.control;
-    while let Some(frame) = wait_for_m2pro_first_frame(control, &session.shutdown, &mut first_frame).await {
+    while let Some(frame) = wait_for_main_frame(control, &session.shutdown, &mut first_frame).await {
         emit_log(&format!("M2PRO: RTSP#{} first screen frame written connId={} grant={}; requesting Bluetooth handoff",
             control.trace_id(), frame.connection_id, frame.revision));
         let checked = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
@@ -1815,7 +1946,7 @@ mod shutdown_tests {
         receiver.await.unwrap();
         assert!(offered);
         let mut candidates = vec![AudioCodec::Aac];
-        prioritize_buffered_media(&info.value, &setup, &mut candidates);
+        prioritize_buffered_media(&info.value, &setup, &mut candidates, "auto");
         assert_eq!(candidates, [AudioCodec::BufferedAac, AudioCodec::Aac]);
     }
 
@@ -2285,6 +2416,26 @@ mod shutdown_tests {
             server.await.unwrap();
         }
     }
+    #[test]
+    fn cadillac_handoff_is_only_for_verified_wireless_cadillac() {
+        let mut p = buffered_profile_params_for_test();
+        p.receiver_id = Some("bt_001122334455".into());
+        p.head_unit_profile = "gm_cadillac".into();
+        assert!(!cadillac_handoff_allowed(&p, false, false, true));
+        p.cadillac_bluetooth_handoff = true;
+        assert!(cadillac_handoff_allowed(&p, false, false, true));
+        assert!(!cadillac_handoff_allowed(&p, true, false, true));
+        assert!(!cadillac_handoff_allowed(&p, false, true, true));
+        assert!(!cadillac_handoff_allowed(&p, false, false, false));
+        p.skip_bluetooth_handoff = true;
+        assert!(!cadillac_handoff_allowed(&p, false, false, true));
+        p.skip_bluetooth_handoff = false;
+        for profile in ["generic", "bmw_id85", "bmw_id9", "honda", "motorcycle"] {
+            p.head_unit_profile = profile.into();
+            assert!(!cadillac_handoff_allowed(&p, false, false, true));
+        }
+    }
+
     #[tokio::test]
     async fn handoff_requests_before_wifi_auth_and_rejection_is_not_replayed() {
         for status in [200,503] {
@@ -2355,7 +2506,7 @@ mod shutdown_tests {
             let (written, mut first_frame) = watch::channel(None);
             written.send_replace(Some(GrantedTransport { revision: 1, connection_id: 2 }));
             if stop_engine { shutdown.request(false); } else { control.record_feedback_failure(); }
-            assert!(wait_for_m2pro_first_frame(&control, &shutdown, &mut first_frame).await.is_none());
+            assert!(wait_for_main_frame(&control, &shutdown, &mut first_frame).await.is_none());
         }
     }
     #[tokio::test]
@@ -2820,7 +2971,7 @@ mod id9_tests {
         let plan = |formats, session: &Value| {
             let info = Value::dict(vec![("audioFormats", Value::array(formats))]);
             let mut plan = audio_candidates(&info, "auto", true);
-            prioritize_buffered_media(&info, session, &mut plan);
+            prioritize_buffered_media(&info, session, &mut plan, "auto");
             plan
         };
         let features = |names| Value::dict(vec![("enabledFeatures", Value::array(names))]);
@@ -3804,6 +3955,53 @@ mod display_size_tests {
     }
 
     #[test]
+    fn recovery_requires_a_pinned_physical_receiver_independent_of_early_key_discovery() {
+        let mut p = buffered_profile_params_for_test();
+        let pin = PairingPin { key: [42; 32], mfi: false };
+        let absent = Value::dict(vec![("model", Value::str("test"))]);
+        let valid = Value::dict(vec![("pk", Value::Data(pin.key.to_vec()))]);
+        let invalid = Value::dict(vec![("pk", Value::Data(vec![42; 31]))]);
+        for profile in ["bmw_id6", "generic", "gm_cadillac"] {
+            p.head_unit_profile = profile.to_string();
+            for info in [None, Some(&absent), Some(&valid)] {
+                assert!(can_recover_pairing(&p, info, Some(&pin), true));
+            }
+            for info in [Some(&invalid), Some(&Value::dict(vec![])), Some(&Value::int(1))] {
+                assert!(!can_recover_pairing(&p, info, Some(&pin), true));
+            }
+        }
+        assert!(!can_recover_pairing(&p, Some(&absent), None, true));
+        assert!(!can_recover_pairing(&p, Some(&absent), Some(&pin), false));
+        p.desktop_receiver = true;
+        assert!(!can_recover_pairing(&p, Some(&absent), Some(&pin), true));
+        p.desktop_receiver = false;
+        p.receiver_previously_connected = false;
+        assert!(!can_recover_pairing(&p, Some(&absent), Some(&pin), true));
+        assert!(recovery_info_matches(&absent, &pin.key, false));
+        assert!(!recovery_info_matches(&absent, &pin.key, true));
+        for advertised in [true, false] {
+            assert!(recovery_info_matches(&valid, &pin.key, advertised));
+            assert!(!recovery_info_matches(&valid, &[1; 32], advertised));
+            assert!(!recovery_info_matches(&invalid, &pin.key, advertised));
+        }
+    }
+
+    #[test]
+    fn recovery_does_not_replace_a_newer_pin_or_recreate_a_reset_marker() {
+        let path = std::env::temp_dir().join(format!("hypercar-recovery-{}", uuid::Uuid::new_v4()));
+        let old = PairingPin { key: [1; 32], mfi: true };
+        let new = PairingPin { key: [2; 32], mfi: false };
+        save_pairing_marker(&path, Some(&old)).unwrap();
+        assert!(save_pairing_marker(&path, Some(&new)).is_err());
+        write_pairing_marker(&path, Some(&new), Some(&old)).unwrap();
+        assert!(write_pairing_marker(&path, Some(&old), Some(&old)).is_err());
+        assert!(read_pairing_pin(&path).unwrap() == Some(new));
+        std::fs::remove_file(&path).unwrap();
+        assert!(write_pairing_marker(&path, Some(&old), Some(&old)).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn legacy_migration_checks_the_original_receiver_proof_and_a_fresh_key() {
         let receiver = crate::crypto::Ed25519KeyPair::generate();
         let transcript = vec![0x42; 68];
@@ -4367,6 +4565,22 @@ fn receiver_key_tag(key: &[u8; 32]) -> String {
     format!("{:02x}{:02x}{:02x}{:02x}", key[0], key[1], key[2], key[3])
 }
 
+fn can_recover_pairing(p: &AirplayParams, info: Option<&Value>, saved: Option<&PairingPin>, paired_bluetooth: bool) -> bool {
+    !p.desktop_receiver && !p.m2pro_bluetooth_handoff && p.receiver_previously_connected &&
+        paired_bluetooth && saved.is_some() &&
+        // Early /info can be deferred or refused. Never use it to authenticate a replacement.
+        info.is_none_or(|v| missing_receiver_pk(Some(v)) || v.get("pk").and_then(parse_receiver_info_key).is_some())
+}
+
+fn missing_receiver_pk(info: Option<&Value>) -> bool {
+    info.is_some_and(|info| info.as_dict().is_some_and(|entries| !entries.is_empty()) && info.get("pk").is_none())
+}
+
+fn recovery_info_matches(info: &Value, key: &[u8; 32], previously_advertised: bool) -> bool {
+    (!previously_advertised && missing_receiver_pk(Some(info))) ||
+        info.get("pk").and_then(parse_receiver_info_key).as_ref() == Some(key)
+}
+
 fn parse_receiver_info_key(value: &Value) -> Option<[u8; 32]> {
     value.as_bytes()?.try_into().ok()
 }
@@ -4408,9 +4622,18 @@ fn read_pairing_pin(path: &std::path::Path) -> Result<Option<PairingPin>, String
 }
 
 fn save_pairing_marker(path: &std::path::Path, pin: Option<&PairingPin>) -> Result<(), String> {
+    write_pairing_marker(path, pin, None)
+}
+
+fn write_pairing_marker(path: &std::path::Path, pin: Option<&PairingPin>, replace: Option<&PairingPin>) -> Result<(), String> {
     static WRITE_LOCK: Mutex<()> = Mutex::new(());
     let _lock = WRITE_LOCK.lock();
-    if let Some(current) = read_pairing_pin(path)? {
+    let current = read_pairing_pin(path)?;
+    if let Some(expected) = replace {
+        if current.as_ref() != Some(expected) || pin.is_none() {
+            return Err("saved receiver key changed during recovery".into());
+        }
+    } else if let Some(current) = current {
         let Some(proposed) = pin.filter(|proposed| proposed.key == current.key) else {
             return Err("saved receiver key changed while pairing".into());
         };
@@ -4890,12 +5113,31 @@ impl AudioCodec {
         }
     }
 }
+fn media_priority(info: &Value, codec: AudioCodec) -> Option<crate::audio_formats::Priority> {
+    crate::audio_formats::rows(info, codec.stream_type(), "media").find_map(|(rank, row)| {
+        let bits = row.get("audioOutputFormats")?.as_int()?;
+        (bits >= 0 && bits & codec.format() != 0
+            && (codec != AudioCodec::BufferedAac || uses_classic_buffered_packets(row))).then_some(rank)
+    })
+}
+
 pub(crate) fn declares_media(info: &Value, codec: AudioCodec) -> bool {
-    info.get("audioFormats").and_then(Value::as_array).into_iter().flatten().any(|f|
-        f.get("type").and_then(Value::as_int)==Some(codec.stream_type()) &&
-        f.get("audioType").and_then(Value::as_str)==Some("media") &&
-        f.get("audioOutputFormats").and_then(Value::as_int).is_some_and(|bits| bits >= 0 && bits & codec.format()!=0)
-        && (codec != AudioCodec::BufferedAac || uses_classic_buffered_packets(f)))
+    media_priority(info, codec).is_some()
+}
+
+// Keep existing profile/rate ordering within each tier. The legacy PCM48
+// attempt has no matching declaration and must stay behind declared formats.
+fn order_media_roles(info: &Value, preference: &str, plan: &mut [AudioCodec]) {
+    // AAC preference already places PCM retries at the appropriate rate.
+    // Only rank adjacent AAC choices against one another in that mode.
+    for group in plan.chunk_by_mut(|a, b| {
+        preference != "aac" || (a.stream_type() == 100) == (b.stream_type() == 100)
+    }) {
+        group.sort_by_key(|&codec| {
+            let rank = media_priority(info, codec);
+            (rank.is_none(), rank)
+        });
+    }
 }
 
 pub(crate) fn effective_desktop(p: &AirplayParams, info: &Value) -> bool {
@@ -4935,7 +5177,7 @@ fn buffered_profile_params_for_test() -> AirplayParams {
         car_ip:"127.0.0.1".into(), airplay_port:7000, device_id:String::new(), device_name:String::new(),
         wifi_mac_address:None, identity_path:String::new(), receiver_id:None, receiver_model:None, receiver_previously_connected:true,
         enable_audio:true, call_audio_enabled:false, independent_navigation_audio:true, audio_codec:"auto".into(), video_codec:"h264".into(), bmw_capabilities:true,
-        microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, skip_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
+        microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, skip_bluetooth_handoff:false, cadillac_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
         mbux_screen_bootstrap:false, id9_screen_bootstrap:true, nbt_audio_first:false, mbux_media_compat:false,
         desktop_receiver:false, width:1920, height:720, touch_display:None, touch_rect:None,
         encoder_size:Arc::new(Mutex::new((1920,720))), touch_size:Arc::new(Mutex::new((1920,720))),
@@ -4968,15 +5210,18 @@ fn idc23_25_07_initial_media(p: &AirplayParams, info: &Value, fresh: bool) -> Op
         .then(|| [AudioCodec::Aac, AudioCodec::Aac441].into_iter().filter(|&codec| declares_media(info, codec)).collect())
 }
 
-fn prioritize_buffered_media(info: &Value, session: &Value, candidates: &mut Vec<AudioCodec>) {
+fn prioritize_buffered_media(info: &Value, session: &Value, candidates: &mut Vec<AudioCodec>, preference: &str) {
     // /info declares the actual stream type, direction and format; the session's
     // feature summary is logged separately. A scoped SETUP determines acceptance.
-    if !uses_classic_buffered_packets(info) || !uses_classic_buffered_packets(session)
-        || !declares_media(info, AudioCodec::BufferedAac) {
+    if !uses_classic_buffered_packets(info) || !uses_classic_buffered_packets(session) {
         return;
     }
-    prioritize_realtime_aac(candidates);
+    let Some(buffered) = media_priority(info, AudioCodec::BufferedAac) else { return };
+    if !candidates.iter().any(|&codec| media_priority(info, codec).is_some_and(|rank| rank < buffered)) {
+        prioritize_realtime_aac(candidates);
+    }
     candidates.insert(0, AudioCodec::BufferedAac);
+    order_media_roles(info, preference, candidates);
 }
 
 fn prioritize_realtime_aac(candidates: &mut [AudioCodec]) {
@@ -5002,6 +5247,7 @@ pub(crate) async fn buffered_fallback_candidates(p: &AirplayParams, info: &Value
         }
     }
     prioritize_realtime_aac(&mut candidates);
+    order_media_roles(info, &p.audio_codec, &mut candidates);
     candidates
 }
 
@@ -5031,13 +5277,16 @@ async fn media_setup_candidates(info: &Value, preference: &str, nbt: bool, stric
         .chain(declared.iter().copied()).chain(defaults.iter().copied()) {
         if !plan.contains(&codec) { plan.push(codec); }
     }
+    order_media_roles(info, preference, &mut plan);
     emit_log(&format!("AUDIO: CarWith MEDIA_INIT={rate:?}Hz media SETUP candidates={plan:?}"));
     plan
 }
 fn nbt_audio_candidates(info: &Value, preference: &str) -> Vec<AudioCodec> {
     let candidates = if preference=="pcm" { vec![AudioCodec::Pcm,AudioCodec::Pcm441] }
         else {vec![AudioCodec::Aac441,AudioCodec::Aac,AudioCodec::Pcm,AudioCodec::Pcm441]};
-    candidates.into_iter().filter(|codec|declares_media(info,*codec)).collect()
+    let mut plan: Vec<_> = candidates.into_iter().filter(|codec| declares_media(info, *codec)).collect();
+    order_media_roles(info, preference, &mut plan);
+    plan
 }
 
 #[cfg(test)]
@@ -5048,6 +5297,131 @@ mod capability_audio_selection_tests {
         Value::dict(vec![("type",Value::int(kind)),("audioType",Value::str(role)),(direction,Value::int(bits))])
     }
     fn info(formats: Vec<Value>) -> Value { Value::dict(vec![("audioFormats",Value::array(formats))]) }
+
+    #[test]
+    fn audio_role_fallback_handles_omitted_roles_and_rejects_unrelated_ones() {
+        for role in [None, Some("compatibility"), Some("default"), Some("alert"), Some(""), Some("Media")] {
+            let row = |kind, mask| {
+                let mut fields = vec![("type", Value::int(kind)), ("audioInputFormats", Value::int(mask)),
+                    ("audioOutputFormats", Value::int(mask))];
+                if let Some(name) = role { fields.push(("audioType", Value::str(name))); }
+                Value::dict(fields)
+            };
+            let caps = info(vec![row(100, (1 << 15) | (1 << 29) | (1 << 4)), row(101, 1 << 30),
+                row(102, 1 << 23), row(107, 1 << 29)]);
+            let usable = matches!(role, None | Some("compatibility" | "default"));
+            let expected = if usable { vec![AudioCodec::Pcm, AudioCodec::Aac] } else { vec![] };
+            assert_eq!(audio_candidates(&caps, "auto", true), expected);
+            assert_eq!(crate::aux_setup::supports(&caps, Kind::Navigation), usable);
+            assert_eq!(crate::aux_setup::supports(&caps, Kind::Speech), usable);
+            assert_eq!(crate::mic_probe::shared_format(&caps).is_some(), usable);
+            assert_eq!(crate::mic_probe::independent_format(&caps).is_some(), usable);
+            assert_eq!(crate::call_audio::formats(&caps).next().is_some(), usable);
+        }
+        let latencies = Value::dict(vec![("audioLatencies", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(100)), ("outputLatencyMicros", Value::int(123_000)),
+        ])]))]);
+        assert_eq!(media_latency_ms(&latencies, AudioCodec::Pcm), 123);
+    }
+
+    #[test]
+    fn audio_role_never_combines_directions_or_inherits_a_lower_priority_mask() {
+        use crate::mic_probe::{shared_format, independent_format, InputFormat};
+        let duplex = |role: &str, bits| Value::dict(vec![("type", Value::int(100)), ("audioType", Value::str(role)),
+            ("audioInputFormats", Value::int(bits)), ("audioOutputFormats", Value::int(bits))]);
+        let mut rows = vec![
+            duplex("compatibility", (1 << 4) | (1 << 15)),
+            duplex("default", (1 << 29) | (1 << 11)),
+            format(107, "compatibility", "audioInputFormats", 1 << 28),
+            format(107, "speechRecognition", "audioInputFormats", 1 << 29),
+            format(101, "compatibility", "audioOutputFormats", 1 << 30),
+            format(101, "default", "audioInputFormats", 1 << 30),
+        ];
+        let caps = info(rows.clone());
+        assert_eq!(shared_format(&caps), Some(InputFormat::Opus24));
+        assert_eq!(independent_format(&caps), Some(InputFormat::Opus24));
+        assert_eq!(audio_candidates(&caps, "auto", true), [AudioCodec::Pcm441]);
+        assert!(!crate::aux_setup::supports(&caps, Kind::Navigation));
+        for name in ["telephony", "speechRecognition"] {
+            rows.push(format(100, name, "audioInputFormats", 1 << 29));
+            rows.push(format(100, name, "audioOutputFormats", 1 << 29));
+        }
+        rows.reverse();
+        let caps = info(rows);
+        assert_eq!(shared_format(&caps), None);
+        assert!(crate::call_audio::formats(&caps).next().is_none());
+        assert!(crate::aux_setup::supports(&caps, Kind::Speech));
+        let bad = info(vec![Value::dict(vec![("type", Value::int(100)), ("audioType", Value::int(0)),
+            ("audioOutputFormats", Value::int(1 << 15))])]);
+        assert!(!declares_media(&bad, AudioCodec::Pcm));
+    }
+
+    #[tokio::test]
+    async fn audio_role_preserves_explicit_media_across_streams_rates_and_buffering() {
+        use AudioCodec::*;
+        let output = |kind, role, bits| format(kind, role, "audioOutputFormats", bits);
+        let caps = info(vec![output(100, "default", 1 << 15), output(102, "media", 1 << 22),
+            output(103, "compatibility", 1 << 23)]);
+        let (_tx, source) = tokio::sync::watch::channel(Some(48_000));
+        let mut plan = media_setup_candidates(&caps, "auto", false, true, Some(&source)).await;
+        assert_eq!(plan, [Aac441, Pcm]);
+        prioritize_buffered_media(&caps, &Value::dict(vec![]), &mut plan, "auto");
+        assert_eq!(plan, [Aac441, Pcm, BufferedAac]);
+        let mut aac = audio_candidates(&caps, "aac", true);
+        prioritize_buffered_media(&caps, &Value::dict(vec![]), &mut aac, "aac");
+        assert_eq!(aac, [Aac441, BufferedAac, Pcm]);
+        assert_eq!(audio_candidates(&caps, "pcm", true), [Pcm]);
+        let other = info(vec![output(100, "media", 1 << 15), output(102, "compatibility", 1 << 23)]);
+        assert_eq!(nbt_audio_candidates(&other, "auto"), [Pcm, Aac]);
+        assert_eq!(audio_candidates(&other, "aac", true), [Aac, Pcm]);
+        let setup = bplist::parse(&build_audio_setup_for_codec(1, 200, plan[1])).unwrap();
+        let row = &setup.get("streams").unwrap().as_array().unwrap()[0];
+        assert_eq!(row.get("audioType").and_then(Value::as_str), Some("media"));
+        let invalid = info(vec![Value::dict(vec![("type", Value::int(103)), ("packetFormatAPAP", Value::bool(true)),
+            ("audioOutputFormats", Value::int(1 << 23))])]);
+        assert!(!declares_media(&invalid, BufferedAac));
+    }
+
+    #[test]
+    fn audio_role_probe_explicit_roles_from_mgu_and_box() {
+        let duplex = |role: &str, bits| Value::dict(vec![("type", Value::int(100)), ("audioType", Value::str(role)),
+            ("audioInputFormats", Value::int(bits)), ("audioOutputFormats", Value::int(bits))]);
+        let mgu = info(vec![duplex("default", 0x30000000), duplex("telephony", 0x30000000),
+            duplex("speechRecognition", 0x20000000), format(100, "alert", "audioOutputFormats", 0x40000000),
+            format(102, "media", "audioOutputFormats", 0x800000), format(101, "default", "audioOutputFormats", 0x40000000)]);
+        assert_eq!(audio_candidates(&mgu, "auto", true), [AudioCodec::Aac]);
+        assert!(crate::aux_setup::supports(&mgu, Kind::Navigation));
+        assert!(crate::aux_setup::supports(&mgu, Kind::Speech));
+        assert!(crate::mic_probe::shared_format(&mgu).is_some());
+        assert!(crate::mic_probe::independent_format(&mgu).is_none());
+        assert!(crate::call_audio::formats(&mgu).next().is_some());
+        let receiver = info(vec![format(100, "compatibility", "audioOutputFormats", 0x814),
+            format(101, "compatibility", "audioOutputFormats", 0x800),
+            format(100, "media", "audioOutputFormats", 0x800), format(102, "media", "audioOutputFormats", 0x400000)]);
+        assert_eq!(audio_candidates(&receiver, "auto", true), [AudioCodec::Pcm441, AudioCodec::Aac441]);
+        assert!(!crate::aux_setup::supports(&receiver, Kind::Navigation));
+    }
+
+    #[test]
+    fn cadillac_skips_navigation_claim_only_for_single_mix() {
+        let mut p = buffered_profile_params_for_test();
+        for enabled in [false, true] {
+            p.independent_navigation_audio = enabled;
+            for independent in [false, true] {
+                p.head_unit_profile = "gm_cadillac".into();
+                assert_eq!(navigation_audio_profile(&p, false, true, independent),
+                    (!enabled && !independent).then_some("gm_cadillac"));
+                assert_eq!(navigation_audio_profile(&p, true, true, independent), None);
+                assert_eq!(navigation_audio_profile(&p, false, false, independent), None);
+                p.head_unit_profile = "bmw_id85".into();
+                assert_eq!(navigation_audio_profile(&p, false, true, independent), Some("bmw_id85"));
+                for profile in ["generic", "bmw_id6", "bmw_id9", "mercedes_mbux"] {
+                    p.head_unit_profile = profile.into();
+                    assert_eq!(navigation_audio_profile(&p, false, true, independent), None);
+                }
+            }
+        }
+    }
 
     #[test]
     fn telephony_alone_can_create_an_auxiliary_controller_for_any_enabled_profile() {
@@ -5131,7 +5505,10 @@ mod capability_audio_selection_tests {
             assert_eq!(audio_candidates(&all,"pcm",strict), [Pcm,Pcm441]);
         }
         assert_eq!(nbt_audio_candidates(&all,"auto"), [Aac441,Aac,Pcm,Pcm441]);
-        let invalid=info(vec![format(100,"media","audioInputFormats",1<<11),format(102,"default","audioOutputFormats",1<<22)]);
+        let generic=info(vec![format(100,"media","audioInputFormats",1<<11),format(102,"default","audioOutputFormats",1<<22)]);
+        assert_eq!(audio_candidates(&generic,"auto",true), [Aac441]);
+        assert_eq!(nbt_audio_candidates(&generic,"auto"), [Aac441]);
+        let invalid=info(vec![format(100,"media","audioInputFormats",1<<11),format(102,"alert","audioOutputFormats",1<<22)]);
         assert!(audio_candidates(&invalid,"auto",true).is_empty());
         assert!(nbt_audio_candidates(&invalid,"auto").is_empty());
     }
@@ -5168,6 +5545,7 @@ fn audio_candidates(info: &Value, preference: &str, strict: bool) -> Vec<AudioCo
     if !strict && !candidates.contains(&Pcm) {
         candidates.push(Pcm);
     }
+    order_media_roles(info, preference, &mut candidates);
     candidates
 }
 fn audio_latency_entries<'a>(info: &'a Value, stream_type: i64, audio_type: &'a str) -> impl Iterator<Item = &'a Value> {
@@ -5559,8 +5937,8 @@ pub(crate) async fn negotiate_realtime_audio(
     let replacing = replacement.is_some();
     let setup_deadline = replacement.as_ref().and_then(|setup| setup.deadline);
     let encoder = if codec.stream_type() == 102 {
-        match crate::aac::AacEncoder::at_rate(codec.rate()) {
-            Ok(encoder) => { emit_log(&format!("AUDIO: AAC-LC encoder ready {}Hz stereo 256kbps raw/SPF1024",codec.rate())); Some(encoder) }
+        match crate::aac::AacEncoder::realtime(codec.rate()) {
+            Ok(encoder) => { emit_log(&format!("AUDIO: AAC-LC encoder ready {}Hz stereo {}kbps raw/SPF1024", codec.rate(), encoder.bitrate_kbps())); Some(encoder) }
             Err(error) => {
                 emit_log(&format!("AUDIO: AAC encoder unavailable: {error}"));
                 return Err(RealtimeSetupError::Unavailable);
@@ -5744,6 +6122,9 @@ pub(crate) async fn negotiate_realtime_audio(
         out.observe_main_stream(channel.trace_id(), conn_id, control_port, resp.received_at, &channel.buffered_ownership, listening);
         out.enable_media_diagnostics(p.request_receiver_stats);
         out.high_accuracy_timestamps = high_accuracy;
+        if p.head_unit_profile == "gm_cadillac" && !desktop && out.uses_realtime_pcm() {
+            out.enable_sent_pcm_levels();
+        }
         out.scheduled_main_clock = p.head_unit_profile == "bmw_id85";
         out.realtime_flush_enabled = out.scheduled_main_clock && !p.desktop_receiver &&
             p.request_receiver_stats && codec.stream_type() == 102;
@@ -6033,6 +6414,7 @@ fn spawn_event_dispatcher(
         let mut control_ui_open = true;
         let mut main_appearance = crate::receiver_ui::AppearanceOrder::default();
         let mut legacy_night_at = None;
+        let mut vehicle = crate::receiver_ui::VehicleUpdates::default();
         loop {
             let (mut msg, from_control) = tokio::select! {
                 _ = stop.notified() => return,
@@ -6107,11 +6489,16 @@ fn spawn_event_dispatcher(
                     if let Some(key)=action.and_then(crate::voice_key::message) {let _=key_tx.send(key.into());}
                 }
                 "iAPSendMessage" => {}, // Routed at RTSP enqueue on both sockets.
+                "updateVehicleInformation" => {
+                    if let Some(payload) = vehicle.update(&command, msg.received_at) {
+                        crate::emit_receiver_ui(cmd_type, payload);
+                    }
+                }
                 "setLimitedUI" => {
-                    if let Some(payload) = limited_ui.update(&command) {
+                    if let Some(payload) = limited_ui.update_at(&command, msg.received_at) {
                         crate::emit_receiver_ui(cmd_type, payload);
                     } else {
-                        emit_log("RECEIVER-UI: ignored setLimitedUI without a valid limit state");
+                        emit_log("RECEIVER-UI: ignored stale or malformed setLimitedUI");
                     }
                 }
                 "accessoryAcquireFocus" => {
@@ -6280,6 +6667,9 @@ fn spawn_event_dispatcher(
                         continue;
                     }
                     emit_log("EVENT: 车机请求关键帧 forceKeyFrame → requestSyncFrame");
+                    if let Some(session) = &screen_lifecycle {
+                        session.on_main_keyframe_request(&modes, msg.received_at);
+                    }
                     crate::screen::observe_receiver_keyframe_request(&pipeline, control.trace_id(), "forceKeyFrame");
                     crate::emit_force_keyframe();
                 }
@@ -6810,18 +7200,20 @@ fn handle_touch_sample(
 /// RtspTransport 适配：pairing 层是同步 trait，跑在多线程 runtime 的 worker 上，
 /// 用 block_in_place + block_on 桥接（配对只有 M1..M4 四次往返，代价可忽略）。
 struct RtspTransport<'a> {
+    guard: Option<&'a (dyn Fn() -> bool + Sync)>,
     channel: &'a Arc<RtspChannel>,
     initial_status: Option<u16>,
 }
 
 impl<'a> RtspTransport<'a> {
     fn new(channel: &'a Arc<RtspChannel>) -> Self {
-        Self { channel, initial_status: None }
+        Self { channel, initial_status: None, guard: None }
     }
 }
 
 impl TlvTransport for RtspTransport<'_> {
     fn exchange(&mut self, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        if self.guard.is_some_and(|current| !current()) { return Err(crate::pairing::RECEIVER_PROOF_REJECTED.into()); }
         let channel = self.channel.clone();
         let result = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {

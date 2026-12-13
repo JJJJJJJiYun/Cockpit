@@ -91,32 +91,48 @@ internal fun hasOtherVisibleAmapWindow(
 }
 
 /** A CarWith / Car+ map can keep drawing on its virtual display while the launcher owns input focus. */
-internal fun visibleInstrumentMapWindow(lines: List<String>, displayId: Int,
-    allowPhoneMapActivity: Boolean = false): InstrumentMapWindow? {
-    if (displayId <= 0 || lines.any { "DUMP TIMEOUT" in it }) return null
+internal fun visibleInstrumentMapWindow(
+    lines: List<String>,
+    displayId: Int,
+    allowPhoneMapActivity: Boolean = false,
+): InstrumentMapWindow? =
+    visibleInstrumentMapWindows(lines, setOf(displayId), allowPhoneMapActivity).singleOrNull()?.second
+
+/** Count windows across all candidate displays before resolving ambiguity, rejecting displays with non-map AMap overlays. */
+internal fun visibleInstrumentMapWindows(
+    lines: List<String>,
+    displayIds: Set<Int>,
+    allowPhoneMapActivity: Boolean = false,
+): List<Pair<Int, InstrumentMapWindow>> {
+    if (lines.any { "DUMP TIMEOUT" in it }) return emptyList()
     val headerPattern = if (allowPhoneMapActivity) anyMapWindowHeader else mapWindowHeader
     val headers = lines.indices.filter { windowHeader.containsMatchIn(lines[it]) }
-    val matchedMaps = mutableListOf<InstrumentMapWindow>()
+    val blockedDisplays = mutableSetOf<Int>()
+    val matched = mutableListOf<Pair<Int, InstrumentMapWindow>>()
     for (index in headers.indices) {
         val start = headers[index]
         val headerLine = lines[start]
-        if (!amapWindowHeader.containsMatchIn(headerLine)) continue
         val fields = lines.subList(start + 1, headers.getOrElse(index + 1) { lines.size })
-        val onDisplay = fields.any { windowDisplay.find(it)?.groupValues?.get(1)?.toIntOrNull() == displayId }
-        if (!onDisplay) continue
-        val visible = fields.any { it.trim() == "isVisible=true" } && fields.any { it.trim() == "isOnScreen=true" }
+        val isAmap = amapWindowHeader.containsMatchIn(headerLine) ||
+            fields.any { "package=com.autonavi.minimap" in it }
+        if (!isAmap) continue
+        val displayId = fields.firstNotNullOfOrNull { windowDisplay.find(it)?.groupValues?.get(1)?.toIntOrNull() }
+            ?: continue
+        if (displayId <= 0 || displayId !in displayIds) continue
         val surfaceReady = fields.any { it.trim().substringBefore(" mWindowRemovalAllowed=") == "mHasSurface=true isReadyForDisplay()=true" }
+        val visible = fields.any { it.trim() == "isVisible=true" } && fields.any { it.trim() == "isOnScreen=true" }
         val match = headerPattern.find(headerLine)
         if (match == null) {
-            // Any other visible AMap window (search, dialog, overlay) shares AMap's UID and would leak into captureLayers.
-            if (visible && (surfaceReady || fields.any { "mHasSurface=true" in it })) return null
+            if (visible && (surfaceReady || fields.any { "mHasSurface=true" in it })) blockedDisplays += displayId
             continue
         }
         if (!surfaceReady || !visible || fields.any { "mObscured=true" in it }) continue
         val userId = match.groupValues[2].toIntOrNull() ?: continue
-        matchedMaps += InstrumentMapWindow(match.groupValues[1], userId)
+        matched += displayId to InstrumentMapWindow(match.groupValues[1], userId)
     }
-    return matchedMaps.singleOrNull()
+    // Preserve multi-display ambiguity: a popup on one active display must never turn a second cached display into a unique match.
+    if (matched.size > 1) return matched
+    return matched.filterNot { it.first in blockedDisplays }
 }
 
 /** The reader must use the requested UID as a compositor layer filter. */

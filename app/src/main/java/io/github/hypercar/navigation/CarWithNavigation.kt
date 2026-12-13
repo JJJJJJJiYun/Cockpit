@@ -12,27 +12,26 @@ internal object CarWithNavigation {
     private var nextLogAt = 0L
 
     fun prepareConfig(json: String): String {
-        CarWithInstrumentMap.invalidate()
-        return JSONObject(json).put("carwith_navigation_token", HudSourceWrites.publish {
+        val token = HudSourceWrites.publish {
+            CarWithInstrumentMap.invalidate()
             NavigationSources.resetArbiter()
             state.begin()
-        }).put("carwith_navigation_enabled", HyperCarRepo.carWithHudNavigationAllowed).toString()
+        }
+        return JSONObject(json).put("carwith_navigation_token", token)
+            .put("carwith_navigation_enabled", HyperCarRepo.carWithHudNavigationAllowed).toString()
     }
 
-    fun clear() {
+    fun clear() = HudSourceWrites.publish {
         CarWithInstrumentMap.invalidate()
-        HudSourceWrites.publish {
-            NavigationSources.resetArbiter()
-            state.clear()
-        }
+        NavigationSources.resetArbiter()
+        state.clear()
     }
 
     fun receive(sourceToken: Long, json: String) {
         if (!state.accepts(sourceToken)) return
         if (json == "{\"reset\":true}") {
-            CarWithInstrumentMap.invalidate()
             val ended = HudSourceWrites.publish {
-                val hadRoute = state.reset(sourceToken)
+                val hadRoute = state.reset(sourceToken, CarWithInstrumentMap::invalidate)
                 // Only suppress active Link HUD when CarLife actually owned a route; initial
                 // engine attach sends SourceReset with hadRoute=false and must not kill Link HUD.
                 if (hadRoute) NavigationSources.onCarLifeRouteEnded(SystemClock.elapsedRealtime())
@@ -79,9 +78,13 @@ internal object CarWithNavigation {
     fun snapshot(): NavigationCue? = if (HyperCarRepo.carWithHudNavigationAllowed) {
         val now = SystemClock.elapsedRealtime()
         val useLinkTrip = HyperCarRepo.carLifeLinkTripAllowed
-        val link = if (useLinkTrip) AmapLinkNavigation.clusterRoute(now) else null
-        state.snapshot(now, link, allowRouteContinuity = HyperCarRepo.carWithBmwHudTripContinuityAllowed)
-            ?.copy(usesMatchedTrip = useLinkTrip)
+        val continuity = HyperCarRepo.carWithBmwHudTripContinuityAllowed
+        val cue = if (HyperCarRepo.carPlusLinkTripAllowed) {
+            state.carPlusSnapshot(now, AmapLinkNavigation.carPlusTrip(now), continuity)
+        } else {
+            state.snapshot(now, if (useLinkTrip) AmapLinkNavigation.clusterRoute(now) else null, continuity)
+        }
+        cue?.copy(usesMatchedTrip = useLinkTrip)
     } else null
 
     fun ownedRouteGeneration(): Long? = state.ownedRouteGeneration(SystemClock.elapsedRealtime())
@@ -276,7 +279,7 @@ internal object NavigationSources {
         val cue = arbiter.resolveSnapshot(
             directCue = direct,
             allowLinkFallback = HyperCarRepo.carWithLinkHudFallbackAllowed,
-            linkCueProvider = { AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now)) },
+            linkCueProvider = { AmapLinkNavigation.carPlusHudSnapshot(now, AmapNavigation.clusterRoute(now)) },
             linkOwnedGenerationProvider = { AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now)) },
         )
         if ((direct == null || direct.maneuver == null) && cue != null && cue.state == 1 &&

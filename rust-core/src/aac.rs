@@ -38,6 +38,7 @@ mod platform {
         submitted: u64,
         pending: Vec<i16>,
         sample_rate: u32,
+        bitrate_kbps: u32,
         max_au_bytes: usize,
         logged_mtu_warn: bool,
     }
@@ -45,7 +46,17 @@ mod platform {
     unsafe impl Send for AacEncoder {}
     impl AacEncoder {
         pub fn sample_rate(&self) -> u32 { self.sample_rate }
+        pub fn bitrate_kbps(&self) -> u32 { self.bitrate_kbps }
         pub fn at_rate(sample_rate: u32) -> io::Result<Self> {
+            Self::configure(sample_rate, false)
+        }
+        pub fn realtime(sample_rate: u32) -> io::Result<Self> {
+            Self::configure(sample_rate, true).or_else(|error| {
+                crate::emit_log(&format!("AUDIO: AAC realtime priority setup failed ({error}); retry original format"));
+                Self::at_rate(sample_rate)
+            })
+        }
+        fn configure(sample_rate: u32, realtime: bool) -> io::Result<Self> {
             if !matches!(sample_rate,44_100|48_000) { return Err(io::Error::other("unsupported AAC sample rate")); }
             // Standalone Android test binaries have no framework-started Binder pool.
             // Codec2 needs it for asynchronous buffer completion; app processes already have one.
@@ -60,7 +71,7 @@ mod platform {
                     std::mem::transmute::<*mut c_void,unsafe extern "C" fn()>(start)();
                 });
             }
-            unsafe fn configure_and_start(sample_rate: u32, bitrate: i32) -> io::Result<*mut c_void> {
+            unsafe fn configure_and_start(sample_rate: u32, bitrate: i32, realtime: bool) -> io::Result<*mut c_void> {
                 let codec = AMediaCodec_createEncoderByType(b"audio/mp4a-latm\0".as_ptr().cast());
                 if codec.is_null() { return Err(io::Error::other("AAC encoder unavailable")); }
                 let format = AMediaFormat_new();
@@ -74,6 +85,7 @@ mod platform {
                     let key = std::ffi::CString::new(key).unwrap();
                     AMediaFormat_setInt32(format, key.as_ptr(), value);
                 }
+                if realtime { AMediaFormat_setInt32(format, b"priority\0".as_ptr().cast(), 0); }
                 let configured = AMediaCodec_configure(codec, format, std::ptr::null_mut(), std::ptr::null_mut(), 1);
                 AMediaFormat_delete(format);
                 if configured != 0 {
@@ -88,15 +100,15 @@ mod platform {
                 Ok(codec)
             }
             unsafe {
-                let (codec, bitrate) = match configure_and_start(sample_rate, 320_000) {
+                let (codec, bitrate) = match configure_and_start(sample_rate, 320_000, realtime) {
                     Ok(codec) => (codec, 320_000),
                     Err(err) => {
-                        crate::emit_log(&format!("AAC-ENC: 320kbps unavailable ({err}); fallback to 256kbps"));
-                        (configure_and_start(sample_rate, 256_000)?, 256_000)
+                        crate::emit_log(&format!("AAC-ENC: 320kbps unavailable (realtime={realtime}, {err}); fallback to 256kbps"));
+                        (configure_and_start(sample_rate, 256_000, realtime)?, 256_000)
                     }
                 };
-                crate::emit_log(&format!("AAC-ENC: configured rate={sample_rate} requested_bitrate={bitrate}bps"));
-                Ok(Self { codec, submitted: 0, pending: Vec::new(), sample_rate, max_au_bytes: 0, logged_mtu_warn: false })
+                crate::emit_log(&format!("AAC-ENC: configured rate={sample_rate} requested_bitrate={bitrate}bps realtime={realtime}"));
+                Ok(Self { codec, submitted: 0, pending: Vec::new(), sample_rate, bitrate_kbps: (bitrate / 1000) as u32, max_au_bytes: 0, logged_mtu_warn: false })
             }
         }
         pub fn encode(&mut self, pcm: &[i16]) -> io::Result<Vec<Vec<u8>>> {
@@ -190,6 +202,8 @@ pub struct AacEncoder;
 impl AacEncoder {
     pub fn at_rate(_: u32) -> io::Result<Self> { Err(io::Error::other("AAC encoder requires Android")) }
     pub fn sample_rate(&self) -> u32 { 48000 }
+    pub fn bitrate_kbps(&self) -> u32 { 320 }
+    pub fn realtime(rate: u32) -> io::Result<Self> { Self::at_rate(rate) }
     pub fn encode(&mut self, _: &[i16]) -> io::Result<Vec<Vec<u8>>> { Err(io::Error::other("AAC encoder requires Android")) }
 }
 
