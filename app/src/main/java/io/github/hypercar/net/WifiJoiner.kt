@@ -12,9 +12,11 @@ import android.net.wifi.WifiNetworkSpecifier
 import android.os.SystemClock
 import android.util.Log
 import io.github.hypercar.shizuku.ShizukuTools
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CountDownLatch
@@ -193,14 +195,33 @@ class WifiJoiner(
             }
             return JoinResult.Joined(it)
         }
-        if (ShizukuTools.isReady && maySubmitRequest() && credentialsCurrent()) withContext(Dispatchers.IO) {
-            try {
-                val shell = io.github.hypercar.spike.SpikeShell.connect(context)
-                Log.i(TAG, "local-only shell: $shell")
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                diagnose("selection=system shell_setup_failed=${error.javaClass.simpleName}")
+        val parallelRememberedShell = preferSuccessfulAp && CarWifiApMemory.normalize(rememberedBssid) != null
+        if (ShizukuTools.isReady && maySubmitRequest() && credentialsCurrent()) {
+            if (parallelRememberedShell && !io.github.hypercar.spike.SpikeShell.isConnected()) {
+                // For a previously approved BMW hotspot, overlap cold Shizuku shell bind with
+                // requestNetwork instead of stalling Wi-Fi join (~1.4s saved on cold bind).
+                diagnose("selection=shell_parallel_warmup remembered_ap=true")
+                CoroutineScope(Dispatchers.IO).launch {
+                    runCatching {
+                        val shell = io.github.hypercar.spike.SpikeShell.connect(context) {
+                            maySubmitRequest() && credentialsCurrent()
+                        }
+                        Log.i(TAG, "local-only shell (parallel): $shell")
+                    }.onFailure { error ->
+                        if (error !is kotlinx.coroutines.CancellationException) {
+                            diagnose("selection=system shell_setup_failed=${error.javaClass.simpleName}")
+                        }
+                    }
+                }
+            } else withContext(Dispatchers.IO) {
+                try {
+                    val shell = io.github.hypercar.spike.SpikeShell.connect(context)
+                    Log.i(TAG, "local-only shell: $shell")
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    diagnose("selection=system shell_setup_failed=${error.javaClass.simpleName}")
+                }
             }
         }
         diagnose("scan_hint=${hint != null} freq=${hint?.frequency ?: 0} age_s=${hint?.ageSeconds ?: -1.0} " +
@@ -468,20 +489,28 @@ class WifiJoiner(
         var hintSuperseded = false
         try {
             val shizukuReady = ShizukuTools.isReady
-            val shellConnected = io.github.hypercar.spike.SpikeShell.isConnected()
             var shellArmed = false
-            if (allowShellSelection && shizukuReady && shellConnected) {
+            fun tryArmShellSelection(initial: Boolean) {
+                if (shellArmed || !allowShellSelection || !shizukuReady) return
+                val shellConnected = io.github.hypercar.spike.SpikeShell.isConnected()
+                if (!shellConnected) {
+                    if (initial) trace.log("selection=system shizuku_ready=$shizukuReady shell_connected=false " +
+                        "ssid_only_fallback=false approval_ui=unobservable")
+                    return
+                }
                 val token = trace.id
                 selectionToken.set(token)
                 val selected = io.github.hypercar.spike.SpikeShell.startWifiSelection(
                     selectionOwner, token, ssid, target.bssid.orEmpty(), android.os.Process.myUid(), target.protocolFrequency ?: 0)
-                if (selected.startsWith("OK")) trace.log("selection=shell armed=true")
+                if (selected.startsWith("OK")) trace.log("selection=shell armed=true late=${!initial}")
                 else trace.log("selection=system shell_selector_unavailable=true")
                 if (!selected.startsWith("OK") || association.owner() !== cb || selectionToken.get() != token) {
                     selectionToken.compareAndSet(token, null)
                     io.github.hypercar.spike.SpikeShell.stopWifiSelection(token)
                 } else shellArmed = true
-            } else trace.log("selection=system shizuku_ready=$shizukuReady shell_connected=$shellConnected " +
+            }
+            if (allowShellSelection && shizukuReady) tryArmShellSelection(initial = true)
+            else trace.log("selection=system shizuku_ready=$shizukuReady shell_connected=${io.github.hypercar.spike.SpikeShell.isConnected()} " +
                 "ssid_only_fallback=${!allowShellSelection} approval_ui=unobservable")
             var nextSample = SystemClock.elapsedRealtime() + 2_000
             var sawAssociation = false
@@ -490,7 +519,10 @@ class WifiJoiner(
             val callback = VerifiedWifiWait.awaitCallback(
                 (callbackDeadline - SystemClock.uptimeMillis()).coerceAtLeast(0), SystemClock::uptimeMillis,
                 credentialsCurrent = { credentialsCurrent() && (hintCurrent() || association.network() != null) },
-                poll = { latch.await(it, TimeUnit.MILLISECONDS) },
+                poll = { waitMs ->
+                    tryArmShellSelection(initial = false)
+                    latch.await(waitMs, TimeUnit.MILLISECONDS)
+                },
                 hintCheckMillis = budget.hintCheckMillis, keepHint = {
                     val station = trace.station()
                     awaitingVisibility = scopedHint && station == WifiJoinDiagnostics.StationProgress.UNKNOWN

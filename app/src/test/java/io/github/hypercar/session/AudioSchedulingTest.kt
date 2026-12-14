@@ -51,6 +51,7 @@ class AudioSchedulingTest {
         assertTrue(sample(5, 4)!!.contains("waitMs=NA"))
         assertNull(sample(10, 4))
         val slow = sample(15, 2356)!!
+        assertTrue(slow.contains("comm=hypercar-audio"))
         assertTrue(slow.contains("wakeLateMs=2356"))
         assertTrue(slow.contains("waitMs=15"))
         assertTrue(slow.contains("cpuMs=5"))

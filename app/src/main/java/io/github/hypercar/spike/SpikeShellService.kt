@@ -726,6 +726,13 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         }
     }
 
+    override fun lastInstrumentMapFailure(): String? {
+        val ctx = appContext ?: return null
+        if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
+            android.os.Process.myUid() !in listOf(0, 2000)) return null
+        return ShellInstrumentMap.lastFailure
+    }
+
     override fun captureInstrumentMap(owner: IBinder, displayId: Int, width: Int, height: Int,
                                       areaWidth: Int, areaHeight: Int, fillBackground: Boolean, cropLeft: Int,
                                       pixels: android.os.SharedMemory?): IntArray? {

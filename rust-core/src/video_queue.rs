@@ -68,6 +68,56 @@ fn frame_bytes(event: &SourceEvent) -> Option<usize> {
     }
 }
 
+fn is_generation_boundary(event: &SourceEvent) -> bool {
+    matches!(
+        event,
+        SourceEvent::EncoderResolution { .. }
+            | SourceEvent::ResetVideoSource(_)
+            | SourceEvent::ReplayVideoSource
+    )
+}
+
+fn is_complete_live_keyframe(event: &SourceEvent) -> bool {
+    match event {
+        SourceEvent::VideoFrame { data, .. } => has_h264_config_and_idr(data),
+        SourceEvent::VideoFrameTagged { data, codec, origin, .. } => {
+            *origin == crate::video_format::FrameOrigin::Live && match codec {
+                crate::video_format::VideoCodec::H264 => has_h264_config_and_idr(data),
+                crate::video_format::VideoCodec::Hevc => has_hevc_config_and_idr(data),
+            }
+        }
+        _ => false,
+    }
+}
+
+fn has_h264_config_and_idr(data: &[u8]) -> bool {
+    let (mut sps, mut pps, mut idr) = (false, false, false);
+    for nal in crate::screen::annexb_nals(data) {
+        match crate::screen::nal_type(nal) {
+            7 => sps = true,
+            8 => pps = true,
+            5 => idr = true,
+            _ => {}
+        }
+    }
+    sps && pps && idr
+}
+
+fn has_hevc_config_and_idr(data: &[u8]) -> bool {
+    let (mut vps, mut sps, mut pps, mut idr) = (false, false, false, false);
+    for nal in crate::screen::annexb_nals(data) {
+        if nal.is_empty() { continue; }
+        match (nal[0] >> 1) & 0x3f {
+            32 => vps = true,
+            33 => sps = true,
+            34 => pps = true,
+            19 | 20 | 21 => idr = true,
+            _ => {}
+        }
+    }
+    vps && sps && pps && idr
+}
+
 impl Sender {
     pub fn send(&self, event: SourceEvent) -> Result<(), mpsc::error::SendError<SourceEvent>> {
         let mut state = self.observer.0.lock();
@@ -76,7 +126,7 @@ impl Sender {
             let now = Instant::now();
             state.expire_video(now);
             if state.queued_at.len() >= MAX_FRAMES || state.queued_bytes + bytes > MAX_BYTES {
-                state.discard_video(now);
+                state.trim_to_latest_keyframe_or_discard(now, bytes);
             }
             if bytes <= MAX_BYTES {
                 state.queued_at.push_back(now);
@@ -157,8 +207,65 @@ impl Drop for Receiver {
 impl State {
     fn expire_video(&mut self, now: Instant) {
         if self.queued_at.front().is_some_and(|at| now - *at >= MAX_AGE) {
-            self.discard_video(now);
+            self.trim_to_latest_keyframe_or_discard(now, 0);
         }
+    }
+
+    /// Prefer trimming only frames older than the latest fresh complete live keyframe in the
+    /// current codec generation so short bursts recover immediately without waiting seconds for a new IDR.
+    fn trim_to_latest_keyframe_or_discard(&mut self, now: Instant, incoming_bytes: usize) {
+        let mut video_index = self.queued_at.len();
+        let mut keep_event_idx: Option<usize> = None;
+        let mut keep_video_idx: Option<usize> = None;
+        let mut kept_frames = 0usize;
+        let mut kept_bytes = 0usize;
+        for (idx, event) in self.events.iter().enumerate().rev() {
+            if is_generation_boundary(event) { break; }
+            let Some(bytes) = frame_bytes(event) else { continue; };
+            video_index -= 1;
+            let at = self.queued_at[video_index];
+            if now.saturating_duration_since(at) >= MAX_AGE { break; }
+            kept_frames += 1;
+            kept_bytes += bytes;
+            if kept_frames >= MAX_FRAMES || kept_bytes + incoming_bytes > MAX_BYTES { break; }
+            if is_complete_live_keyframe(event) {
+                keep_event_idx = Some(idx);
+                keep_video_idx = Some(video_index);
+                break;
+            }
+        }
+        let (Some(keep_event), Some(keep_video)) = (keep_event_idx, keep_video_idx) else {
+            self.discard_video(now);
+            return;
+        };
+        if keep_video == 0 {
+            // The head frame itself is the latest keyframe and still overflows; discard all.
+            self.discard_video(now);
+            return;
+        }
+        if let Some(oldest) = self.queued_at.front() {
+            self.dropped_oldest_ms = self.dropped_oldest_ms.max((now - *oldest).as_millis() as u64);
+        }
+        for _ in 0..keep_video {
+            self.queued_at.pop_front();
+        }
+        let mut dropped_frames = 0usize;
+        let mut dropped_bytes = 0usize;
+        let mut new_events = VecDeque::with_capacity(self.events.len() - keep_video);
+        for (idx, event) in self.events.drain(..).enumerate() {
+            if idx < keep_event {
+                if let Some(bytes) = frame_bytes(&event) {
+                    dropped_frames += 1;
+                    dropped_bytes += bytes;
+                    continue;
+                }
+            }
+            new_events.push_back(event);
+        }
+        self.events = new_events;
+        self.queued_bytes = self.queued_bytes.saturating_sub(dropped_bytes);
+        self.dropped_frames += dropped_frames;
+        self.dropped_bytes += dropped_bytes;
     }
 
     fn discard_video(&mut self, now: Instant) {
@@ -323,5 +430,47 @@ mod tests {
         advance(Duration::from_secs(10)).await;
         let sample = observer.report(Some(2)).unwrap();
         assert_eq!((sample.dequeued_frames, sample.max_dequeued_ms, sample.last_dequeued_ms), (2, Some(15), Some(0)));
+    }
+
+    fn h264_idr_with_config() -> Vec<u8> {
+        vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x88]
+    }
+
+    fn h264_p_frame() -> Vec<u8> {
+        vec![0, 0, 0, 1, 0x41, 0x9a, 0x11, 0x22]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overflow_preserves_latest_complete_h264_keyframe_and_following_frames() {
+        let (tx, mut rx) = channel();
+        for n in 0..25 {
+            tx.send(SourceEvent::VideoFrame { pts_us: n, data: h264_p_frame() }).unwrap();
+        }
+        tx.send(SourceEvent::VideoFrame { pts_us: 25, data: h264_idr_with_config() }).unwrap();
+        for n in 26..32 {
+            tx.send(SourceEvent::VideoFrame { pts_us: n, data: h264_p_frame() }).unwrap();
+        }
+        // Frame 32 triggers MAX_FRAMES=32 overflow; frames 0..25 drop while IDR@25..32 stay intact.
+        tx.send(SourceEvent::VideoFrame { pts_us: 32, data: h264_p_frame() }).unwrap();
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoBacklogDropped { frames: 25, .. })));
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us: 25, .. })));
+        for expected in 26..=32 {
+            assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us, .. }) if pts_us == expected));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overflow_does_not_preserve_keyframe_across_generation_boundary() {
+        let (tx, mut rx) = channel();
+        tx.send(SourceEvent::VideoFrame { pts_us: 1, data: h264_idr_with_config() }).unwrap();
+        tx.send(SourceEvent::EncoderResolution { width: 2736, height: 800, carwith: true, source_epoch: Some(1) }).unwrap();
+        for n in 2..=32 {
+            tx.send(SourceEvent::VideoFrame { pts_us: n, data: h264_p_frame() }).unwrap();
+        }
+        // Keyframe pts=1 was before EncoderResolution, so overflow must discard all 32 frames and keep the control event.
+        tx.send(SourceEvent::VideoFrame { pts_us: 33, data: h264_p_frame() }).unwrap();
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoBacklogDropped { frames: 32, .. })));
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::EncoderResolution { width: 2736, height: 800, .. })));
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us: 33, .. })));
     }
 }

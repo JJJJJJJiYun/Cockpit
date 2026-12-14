@@ -1837,7 +1837,7 @@ async fn audio_pump(
                         out.as_ref().map(|a| a.owns_audio()).unwrap_or(false),
                         out.as_ref().map(|a| a.blocked_samples()).unwrap_or(0),
                         out.as_ref().map_or(0, |a| a.congestion_drops),
-                        out.as_ref().map_or(0, |a| a.aac_queue_dropped_frames)
+                        pacing.aac_input_overflow
                     ));
                     sent_packets = 0;
                     rate_mark = std::time::Instant::now();

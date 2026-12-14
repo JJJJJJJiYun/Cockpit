@@ -914,7 +914,7 @@ async fn negotiate_connection(
     // 激活等待与后续音频协商期间也必须保持会话存活。
     // 句柄由协商结果持有；协商失败/取消时 Drop 自动停止本轮任务。
     let idle_only = crate::udp_keepalive::idle_only(&p.head_unit_profile, p.id9_screen_bootstrap, mbux_media_compat, desktop);
-    let feedback_timeout_retries = if p.head_unit_profile == "bmw_id85" { BMW_ID85_FEEDBACK_TIMEOUT_RETRIES } else { 1 };
+    let feedback_timeout_retries = FeedbackTimeoutPolicy::for_profile(&p.head_unit_profile);
     let mut heartbeat_tasks = spawn_keepalive_loops_with_retries(
         channel.clone(), factory.clone(), keep_alive_port, p.car_ip.clone(), stop.clone(), Some(wifi_iap_id), idle_only,
         p.pipeline.clone(), p.head_unit_profile == "bmw_id9", feedback_timeout_retries,
@@ -1718,7 +1718,7 @@ mod shutdown_tests {
         let tasks = spawn_keepalive_loops_with_retries(
             control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
             Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), false,
-            BMW_ID85_FEEDBACK_TIMEOUT_RETRIES,
+            FeedbackTimeoutPolicy::for_profile("bmw_id85"),
         );
         let mut previous = 0;
         for attempt in 1..=4 {
@@ -1748,7 +1748,7 @@ mod shutdown_tests {
         let mut tasks = spawn_keepalive_loops_with_retries(
             control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
             Arc::new(Notify::new()), None, false, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), false,
-            BMW_ID85_FEEDBACK_TIMEOUT_RETRIES,
+            FeedbackTimeoutPolicy::for_profile("bmw_id85"),
         );
         let mut previous = 0;
         for _ in 1..=4 {
@@ -1760,6 +1760,86 @@ mod shutdown_tests {
         }
         tokio::time::timeout(Duration::from_secs(4), &mut tasks.0[0]).await
             .expect("four consecutive unanswered feedback requests must end BMW ID8.5 worker").unwrap();
+    }
+
+    #[tokio::test]
+    async fn bmw_id85_borrowed_screen_extends_feedback_timeout_budget_and_recovers() {
+        let (control, mut peer) = pair().await;
+        let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+        {
+            let mut guard = pipeline.lock();
+            guard.screen_owned = Some(false);
+            guard.timing.last_request_ms = Some(crate::timing::monotonic_nanos() / 1_000_000);
+        }
+        let tasks = spawn_keepalive_loops_with_retries(
+            control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
+            Arc::new(Notify::new()), None, false, pipeline.clone(), false,
+            FeedbackTimeoutPolicy { normal: 1, screen_borrowed: 2 },
+        );
+        let mut previous = 0;
+        for attempt in 1..=3 {
+            // Keep peer Timing alive while reversing camera owns the screen.
+            pipeline.lock().timing.last_request_ms = Some(crate::timing::monotonic_nanos() / 1_000_000);
+            let request = read_request_with_timeout(&mut peer, Duration::from_secs(6)).await;
+            assert_eq!(request.first_line, "POST /feedback RTSP/1.0");
+            let cseq = request.cseq().unwrap();
+            assert!(cseq > previous);
+            // Attempts 1..=2 time out (exceeding normal=1); attempt 3 recovers within screen_borrowed=2.
+            if attempt == 3 {
+                peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await.unwrap();
+            }
+            previous = cseq;
+        }
+        let request4 = read_request_with_timeout(&mut peer, Duration::from_secs(3)).await;
+        assert_eq!(request4.first_line, "POST /feedback RTSP/1.0");
+        assert!(request4.cseq().unwrap() > previous);
+        assert!(control.session_is_live());
+        assert!(!tasks.0[0].is_finished());
+        tasks.0[0].abort();
+    }
+
+    #[tokio::test]
+    async fn bmw_id85_borrowed_screen_with_stale_timing_stops_at_normal_budget() {
+        let (control, mut peer) = pair().await;
+        let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+        {
+            let mut guard = pipeline.lock();
+            guard.screen_owned = Some(false);
+            // No fresh peer Timing reply observed -> do not extend timeout budget.
+            guard.timing.last_request_ms = None;
+        }
+        let mut tasks = spawn_keepalive_loops_with_retries(
+            control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
+            Arc::new(Notify::new()), None, false, pipeline, false,
+            FeedbackTimeoutPolicy { normal: 1, screen_borrowed: 3 },
+        );
+        let mut previous = 0;
+        for _ in 1..=2 {
+            let request = read_request_with_timeout(&mut peer, Duration::from_secs(6)).await;
+            assert_eq!(request.first_line, "POST /feedback RTSP/1.0");
+            let cseq = request.cseq().unwrap();
+            assert!(cseq > previous);
+            previous = cseq;
+        }
+        tokio::time::timeout(Duration::from_secs(4), &mut tasks.0[0]).await
+            .expect("borrowed screen with stale peer timing must stop at normal budget").unwrap();
+    }
+
+    #[test]
+    fn feedback_timeout_policy_extends_only_when_bmw_id85_receiver_owns_screen() {
+        let bmw = FeedbackTimeoutPolicy::for_profile("bmw_id85");
+        assert_eq!(bmw.retries_for(None, true), BMW_ID85_FEEDBACK_TIMEOUT_RETRIES);
+        assert_eq!(bmw.retries_for(Some(true), true), BMW_ID85_FEEDBACK_TIMEOUT_RETRIES);
+        assert_eq!(bmw.retries_for(Some(false), false), BMW_ID85_FEEDBACK_TIMEOUT_RETRIES);
+        assert_eq!(bmw.retries_for(Some(false), true), BMW_ID85_BORROWED_SCREEN_FEEDBACK_TIMEOUT_RETRIES);
+        assert!(!FeedbackTimeoutPolicy::timing_fresh(None, 50_000));
+        assert!(FeedbackTimeoutPolicy::timing_fresh(Some(45_000), 55_000));
+        assert!(!FeedbackTimeoutPolicy::timing_fresh(Some(44_999), 55_000));
+        let other = FeedbackTimeoutPolicy::for_profile("generic");
+        assert_eq!(other.retries_for(None, true), 1);
+        assert_eq!(other.retries_for(Some(true), true), 1);
+        assert_eq!(other.retries_for(Some(false), true), 1);
     }
 
     #[tokio::test]
@@ -6162,6 +6242,37 @@ impl Drop for KeepaliveTasks {
 
 /// BMW ID8.5 在 2.4GHz 路口瞬时干扰下允许连续 3 次超时重试（共 4 次超时 ≈ 15s）再判保活失败。
 const BMW_ID85_FEEDBACK_TIMEOUT_RETRIES: u8 = 3;
+/// BMW ID8.5 倒车影像/车机借屏期间（`screen_owned == Some(false)` 且对端 Timing 仍活跃）放宽至连续 7 次超时重试（≈ 31s）。
+const BMW_ID85_BORROWED_SCREEN_FEEDBACK_TIMEOUT_RETRIES: u8 = 7;
+/// 判定对端 Timing 仍活跃的窗口：超过 10s 未收到车机 timesync 请求则视为全通道失活，不延长保活等待。
+const BMW_ID85_BORROWED_SCREEN_TIMING_FRESH_MS: u64 = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FeedbackTimeoutPolicy {
+    pub normal: u8,
+    pub screen_borrowed: u8,
+}
+
+impl FeedbackTimeoutPolicy {
+    pub(crate) fn for_profile(profile: &str) -> Self {
+        if profile == "bmw_id85" {
+            Self {
+                normal: BMW_ID85_FEEDBACK_TIMEOUT_RETRIES,
+                screen_borrowed: BMW_ID85_BORROWED_SCREEN_FEEDBACK_TIMEOUT_RETRIES,
+            }
+        } else {
+            Self { normal: 1, screen_borrowed: 1 }
+        }
+    }
+
+    pub(crate) fn timing_fresh(last_request_ms: Option<u64>, now_ms: u64) -> bool {
+        last_request_ms.is_some_and(|last| now_ms.saturating_sub(last) <= BMW_ID85_BORROWED_SCREEN_TIMING_FRESH_MS)
+    }
+
+    pub(crate) fn retries_for(self, screen_owned: Option<bool>, peer_timing_alive: bool) -> u8 {
+        if screen_owned == Some(false) && peer_timing_alive { self.screen_borrowed } else { self.normal }
+    }
+}
 
 #[cfg(test)]
 fn spawn_keepalive_loops(
@@ -6177,7 +6288,7 @@ fn spawn_keepalive_loops(
 ) -> KeepaliveTasks {
     spawn_keepalive_loops_with_retries(
         channel, factory, keep_alive_port, car_ip, stop, wifi_iap_id, idle_only,
-        pipeline, trace_buffered_recovery, 1,
+        pipeline, trace_buffered_recovery, FeedbackTimeoutPolicy { normal: 1, screen_borrowed: 1 },
     )
 }
 
@@ -6191,7 +6302,7 @@ fn spawn_keepalive_loops_with_retries(
     idle_only: bool,
     pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
     trace_buffered_recovery: bool,
-    max_timeout_retries: u8,
+    timeout_policy: FeedbackTimeoutPolicy,
 ) -> KeepaliveTasks {
     let mut tasks = Vec::new();
     if keep_alive_port != 0 {
@@ -6210,7 +6321,7 @@ fn spawn_keepalive_loops_with_retries(
             biased;
             _ = stop.notified() => return,
             cause = &mut teardown => cause,
-            failure = run_feedback_with_timeout_retries(&channel, wifi_iap_id, &pipeline, trace_buffered_recovery, max_timeout_retries) => {
+            failure = run_feedback_with_timeout_retries(&channel, wifi_iap_id, &pipeline, trace_buffered_recovery, timeout_policy) => {
                 if channel.peer_teardown_pending() {
                     tokio::select! {
                         _ = stop.notified() => return,
@@ -6234,7 +6345,10 @@ pub(crate) async fn run_feedback(
     pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>,
     trace_buffered_recovery: bool,
 ) -> RtspEndCause {
-    run_feedback_with_timeout_retries(channel, wifi_iap_id, pipeline, trace_buffered_recovery, 1).await
+    run_feedback_with_timeout_retries(
+        channel, wifi_iap_id, pipeline, trace_buffered_recovery,
+        FeedbackTimeoutPolicy { normal: 1, screen_borrowed: 1 },
+    ).await
 }
 
 pub(crate) async fn run_feedback_with_timeout_retries(
@@ -6242,7 +6356,7 @@ pub(crate) async fn run_feedback_with_timeout_retries(
     wifi_iap_id: Option<u64>,
     pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>,
     trace_buffered_recovery: bool,
-    max_timeout_retries: u8,
+    timeout_policy: FeedbackTimeoutPolicy,
 ) -> RtspEndCause {
     let mut first_reply = true;
     let mut previous_failure = None;
@@ -6270,7 +6384,15 @@ pub(crate) async fn run_feedback_with_timeout_retries(
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let rtsp = channel.trace_id();
-        let target = crate::video_feedback::FeedbackTarget::current(&pipeline.lock(), rtsp);
+        let (target, max_timeout_retries) = {
+            let now_ms = crate::timing::monotonic_nanos() / 1_000_000;
+            let guard = pipeline.lock();
+            let peer_timing_alive = FeedbackTimeoutPolicy::timing_fresh(guard.timing.last_request_ms, now_ms);
+            (
+                crate::video_feedback::FeedbackTarget::current(&guard, rtsp),
+                timeout_policy.retries_for(guard.screen_owned, peer_timing_alive),
+            )
+        };
         let audio_before_queue = audio_snapshot();
         // Bind events before requesting feedback so a reply already in flight cannot be attributed to a later RTP write.
         for _ in 0..crate::nav_recovery_diagnostics::FEEDBACK_QUEUE {

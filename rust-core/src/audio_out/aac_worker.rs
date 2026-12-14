@@ -21,7 +21,6 @@ pub(super) fn recovered_blocks(samples: usize) -> usize {
 struct CodecRecovery {
     timely_units: u8,
     expired_units: u8,
-    restart_after: Instant,
 }
 
 struct Input {
@@ -418,6 +417,7 @@ impl AacWorker {
             let mut pcm = AacInput::default();
             let mut ready = Vec::new();
             let mut recovery: Option<CodecRecovery> = None;
+            let mut last_restart_at: Option<Instant> = None;
             let mut can_catch_up = false;
             while let Ok(job) = jobs.recv() {
                 let state = *worker_owner.borrow();
@@ -427,6 +427,7 @@ impl AacWorker {
                     generation = Some(job.generation);
                     pcm = AacInput { fade_frames, fade_position: fade_frames, ..AacInput::default() };
                     recovery = None;
+                    last_restart_at = None;
                     can_catch_up = false;
                 }
                 // Accepted PCM keeps its original splice across a source transition.
@@ -452,8 +453,10 @@ impl AacWorker {
                 // tearing it down. Keep every old deadline and timestamp on the FIFO.
                 let catch_up = stale_codec && recovery.is_none() && can_catch_up && submitted <= 3
                     && pcm.submitted.iter().all(|t| t.playback_generation == job.timing.playback_generation);
-                let can_restart = stale_codec && !catch_up && recovery.as_ref().is_none_or(|state|
-                    state.expired_units >= RECOVERY_EXPIRED_UNITS && now >= state.restart_after);
+                let cooldown_elapsed = last_restart_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= RECOVERY_RESTART_INTERVAL);
+                let can_restart = stale_codec && !catch_up && cooldown_elapsed && recovery.as_ref().is_none_or(|state|
+                    state.expired_units >= RECOVERY_EXPIRED_UNITS);
                 let (samples, timing) = job.timing.trim_expired_recovery(&job.pcm, now, block_period);
                 let trimmed_recovery = samples.len() != job.pcm.len();
                 let trimmed_frames = (job.pcm.len() - samples.len()) / CHANNELS;
@@ -486,7 +489,8 @@ impl AacWorker {
                     // Keep the new complete unit and any remaining fresh partial PCM.
                     pcm.submitted.drain(..submitted);
                     input_drops.store(job.generation, Ordering::Release);
-                    recovery = Some(CodecRecovery { timely_units: 0, expired_units: 0, restart_after: now + RECOVERY_RESTART_INTERVAL });
+                    last_restart_at = Some(now);
+                    recovery = Some(CodecRecovery { timely_units: 0, expired_units: 0 });
                 }
                 let started = crate::timing::monotonic_nanos();
                 let frames = encode(job.generation, restart, &ready);
@@ -893,9 +897,16 @@ mod tests {
         assert!(worker.submit(0, &[9; AU_SAMPLES], retry).unwrap());
         assert_eq!(observed.recv_timeout(timeout).unwrap(), (false, Some(9), Some(9)));
         assert!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap().is_none());
-        let next = timing(7168, Instant::now() + timeout);
+        // Within the 1s cooldown, even 3 timely outputs must not trigger a back-to-back restart.
+        let blocked = timing(7168, Instant::now() + timeout);
+        assert!(worker.submit(0, &[9; AU_SAMPLES], blocked).unwrap());
+        assert_eq!(observed.recv_timeout(timeout).unwrap(), (false, Some(9), Some(9)), "cooldown must outlive recovery clearing");
+        assert!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap().is_none());
+        // Once the independent 1s restart cooldown elapses, a separate stall rearms cleanly.
+        std::thread::sleep(RECOVERY_RESTART_INTERVAL);
+        let next = timing(8192, Instant::now() + timeout);
         assert!(worker.submit(0, &[10; AU_SAMPLES], next).unwrap());
-        assert_eq!(observed.recv_timeout(timeout).unwrap(), (true, Some(10), Some(10)), "fresh output must rearm recovery for a separate stall");
+        assert_eq!(observed.recv_timeout(timeout).unwrap(), (true, Some(10), Some(10)), "fresh output must rearm recovery for a separate stall after cooldown");
         assert_eq!(worker.output.recv_timeout(timeout).unwrap().timing, Some(next));
     }
 

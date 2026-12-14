@@ -296,7 +296,7 @@ class OppoColorOsControllerTest {
         assertEquals("secure|quick_connect_switch|1", backup)
     }
 
-    private class Night(scope: CoroutineScope) {
+    private class Night(scope: CoroutineScope, debounceMs: Long = 0L) {
         var mode = "auto"
         var backup = ""
         var persist = true
@@ -324,9 +324,34 @@ class OppoColorOsControllerTest {
             },
             shizukuReady = { ready }, readBackup = { backup },
             writeBackup = { if (persist) backup = it; persist },
+            debounceMs = debounceMs,
         )
         fun apply(night: Boolean, attempt: Long = 1) = bridge.apply(attempt, night) { true }
         fun restore(attempt: Long = 1) = bridge.restoreIfNeeded(attempt, "toggle off")
+    }
+
+    @Test fun rapidOppositeNightModeFlipsWithinDebounceWindowAreMerged() = runTest {
+        val n = Night(backgroundScope, debounceMs = 800L)
+        // First sync for the attempt runs immediately without waiting 800ms.
+        n.apply(false, attempt = 1)
+        testScheduler.runCurrent()
+        assertEquals(listOf("no"), n.writes)
+        // Tunnel flicker: dark -> 682ms -> light cancels dark before writing, then light is a no-op.
+        n.apply(true, attempt = 1)
+        testScheduler.advanceTimeBy(682)
+        n.apply(false, attempt = 1)
+        testScheduler.advanceTimeBy(900)
+        assertEquals(listOf("no"), n.writes)
+        // Sustained dark flip (>800ms) applies cleanly.
+        n.apply(true, attempt = 1)
+        testScheduler.advanceTimeBy(850)
+        assertEquals(listOf("no", "yes"), n.writes)
+        // Restore cancels any pending debounced flip and restores immediately.
+        n.apply(false, attempt = 1)
+        n.restore(attempt = 1)
+        testScheduler.runCurrent()
+        assertEquals("auto", n.mode)
+        assertEquals(listOf("no", "yes", "auto"), n.writes)
     }
 
     @Test fun nightTransitionsStayOrderedAndDeduplicateWrites() = runTest {
@@ -675,6 +700,7 @@ class OppoColorOsControllerTest {
             writeBackup = { backup = it; true },
             scope = backgroundScope,
             log = {},
+            debounceMs = 0L,
         )
         bridge.apply(1, night = true) { true }
         testScheduler.runCurrent()

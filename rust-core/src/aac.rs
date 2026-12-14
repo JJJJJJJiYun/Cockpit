@@ -100,13 +100,10 @@ mod platform {
                 Ok(codec)
             }
             unsafe {
-                let (codec, bitrate) = match configure_and_start(sample_rate, 320_000, realtime) {
-                    Ok(codec) => (codec, 320_000),
-                    Err(err) => {
-                        crate::emit_log(&format!("AAC-ENC: 320kbps unavailable (realtime={realtime}, {err}); fallback to 256kbps"));
-                        (configure_and_start(sample_rate, 256_000, realtime)?, 256_000)
-                    }
-                };
+                // Keep standard CarPlay 256kbps AAC-LC: transparent at 48kHz stereo while avoiding
+                // extra MediaCodec software-encoder pressure and queue-recovery restarts.
+                let bitrate = 256_000;
+                let codec = configure_and_start(sample_rate, bitrate, realtime)?;
                 crate::emit_log(&format!("AAC-ENC: configured rate={sample_rate} requested_bitrate={bitrate}bps realtime={realtime}"));
                 Ok(Self { codec, submitted: 0, pending: Vec::new(), sample_rate, bitrate_kbps: (bitrate / 1000) as u32, max_au_bytes: 0, logged_mtu_warn: false })
             }
@@ -202,7 +199,7 @@ pub struct AacEncoder;
 impl AacEncoder {
     pub fn at_rate(_: u32) -> io::Result<Self> { Err(io::Error::other("AAC encoder requires Android")) }
     pub fn sample_rate(&self) -> u32 { 48000 }
-    pub fn bitrate_kbps(&self) -> u32 { 320 }
+    pub fn bitrate_kbps(&self) -> u32 { 256 }
     pub fn realtime(rate: u32) -> io::Result<Self> { Self::at_rate(rate) }
     pub fn encode(&mut self, _: &[i16]) -> io::Result<Vec<Vec<u8>>> { Err(io::Error::other("AAC encoder requires Android")) }
 }

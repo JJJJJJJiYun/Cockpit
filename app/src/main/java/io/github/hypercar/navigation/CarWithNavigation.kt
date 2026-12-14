@@ -195,6 +195,9 @@ internal class CarWithLinkFallbackArbiter(
     private fun NavigationCue.isUsableDirect(): Boolean =
         state == 1 && maneuver != null && instruction.isNotBlank()
 
+    private fun NavigationCue.hasTripMetadata(): Boolean =
+        estimatedArrivalEpochSeconds?.let { it > 0 } == true && remainingDistanceMeters != null
+
     @Synchronized fun resolveSnapshot(
         directCue: NavigationCue?,
         allowLinkFallback: Boolean,
@@ -204,6 +207,25 @@ internal class CarWithLinkFallbackArbiter(
         if (!allowLinkFallback) return directCue
         if (directCue != null && directCue.isUsableDirect()) {
             val gen = ensurePublishedForDirect(directCue.routeGeneration)
+            if (!directCue.hasTripMetadata()) {
+                val linkCue = linkCueProvider()
+                val sameRoad = linkCue != null && !isLinkSuppressed(linkCue.routeGeneration) &&
+                    linkCue.state == 1 && linkCue.hasTripMetadata() &&
+                    directCue.nextRoad.isNotBlank() && directCue.nextRoad == linkCue.nextRoad &&
+                    (linkCue.maneuver == null || linkCue.maneuver == directCue.maneuver)
+                if (sameRoad) {
+                    val merged = directCue.copy(
+                        routeGeneration = gen,
+                        estimatedArrivalEpochSeconds = linkCue!!.estimatedArrivalEpochSeconds,
+                        remainingDistanceMeters = linkCue.remainingDistanceMeters,
+                        remainingTimeSeconds = linkCue.remainingTimeSeconds,
+                        currentRoad = directCue.currentRoad.ifBlank { linkCue.currentRoad },
+                        lanes = directCue.lanes.ifEmpty { linkCue.lanes },
+                    )
+                    if (linkCue.routeGeneration != null) boundLinkGeneration = linkCue.routeGeneration
+                    return merged
+                }
+            }
             return directCue.copy(routeGeneration = gen)
         }
         val linkCue = linkCueProvider()

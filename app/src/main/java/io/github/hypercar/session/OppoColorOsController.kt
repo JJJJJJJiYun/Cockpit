@@ -285,14 +285,18 @@ internal class OppoQuickConnectGuard(
 
 /** Submit from the callback thread in arrival order. Only the IO consumer touches system mode. */
 internal class CarPlusNightModeBridge(
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     private val log: (String) -> Unit,
     private val exec: suspend (String, Long) -> ExecResult = { cmd, timeout -> ShizukuTools.exec(cmd, timeout) },
     private val shizukuReady: () -> Boolean = { ShizukuTools.isReady },
     private val readBackup: () -> String = { SettingsStore.carPlusNightModeBackup },
     private val writeBackup: (String) -> Boolean = SettingsStore::commitCarPlusNightModeBackup,
+    private val debounceMs: Long = 800L,
 ) {
     private val events = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private val debounceLock = Any()
+    private var pendingDebounce: Job? = null
+    private var appliedAttempt = 0L
     private var owner = 0L
     private var overridden = false
     private var lastObserved: String? = null
@@ -338,6 +342,24 @@ internal class CarPlusNightModeBridge(
     }
 
     fun apply(attempt: Long, night: Boolean, enabled: () -> Boolean) {
+        val shouldDebounce = synchronized(debounceLock) {
+            pendingDebounce?.cancel()
+            pendingDebounce = null
+            if (debounceMs > 0L && attempt == appliedAttempt) {
+                pendingDebounce = scope.launch {
+                    delay(debounceMs)
+                    enqueueApply(attempt, night, enabled)
+                }
+                true
+            } else {
+                if (attempt > appliedAttempt) appliedAttempt = attempt
+                false
+            }
+        }
+        if (!shouldDebounce) enqueueApply(attempt, night, enabled)
+    }
+
+    private fun enqueueApply(attempt: Long, night: Boolean, enabled: () -> Boolean) {
         events.trySend {
             if (!enabled() || !accept(attempt) || overridden || !shizukuReady()) return@trySend
             val current = currentMode() ?: return@trySend
@@ -383,6 +405,12 @@ internal class CarPlusNightModeBridge(
     }
 
     fun restoreIfNeeded(attempt: Long, reason: String, valid: () -> Boolean = { true }) {
+        synchronized(debounceLock) {
+            if (attempt >= appliedAttempt) {
+                pendingDebounce?.cancel()
+                pendingDebounce = null
+            }
+        }
         events.trySend {
             if (!valid() || !accept(attempt)) return@trySend
             val backup = readBackup()

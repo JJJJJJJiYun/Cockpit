@@ -22,14 +22,17 @@ import io.github.hypercar.carui.visibleInstrumentMapWindow
 internal object ShellInstrumentMap {
     private const val TAG = "HyperCar-InstrumentMap"
     @Volatile private var nextFailureLogAt = 0L
+    @Volatile internal var lastFailure: String? = null
 
     internal fun noteFailure(stage: String, displayId: Int, detail: String? = null) {
+        val suffix = detail?.let { " detail=$it" }.orEmpty()
+        val message = "stage=$stage display=$displayId$suffix"
+        lastFailure = message
         val now = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
         if (now > 0L && now < nextFailureLogAt) return
         if (now > 0L) nextFailureLogAt = now + 10_000L
         runCatching {
-            val suffix = detail?.let { " detail=$it" }.orEmpty()
-            Log.w(TAG, "capture_failed stage=$stage display=$displayId$suffix")
+            Log.w(TAG, "capture_failed $message")
         }
     }
 
@@ -78,6 +81,7 @@ internal object ShellInstrumentMap {
                         return@publish null
                     }
                 } finally { SharedMemory.unmap(buffer) }
+                lastFailure = null
                 intArrayOf(image.width, image.height)
             }, release = Bitmap::recycle)
         return if (lostWindow) intArrayOf() else result

@@ -19,7 +19,7 @@ internal class AudioScheduling {
         for (line in pending) sample(line)
     }
 
-    data class Stats(val nice: Int?, val group: String, val cpuNs: Long?, val waitNs: Long?)
+    data class Stats(val nice: Int?, val group: String, val cpuNs: Long?, val waitNs: Long?, val comm: String = "hypercar-audio")
     private data class Sample(val stream: String, val tid: Int, val at: Long, val stats: Stats)
     private var last: Sample? = null
     private var reportedAt = 0L
@@ -45,20 +45,24 @@ internal class AudioScheduling {
         reportedAt = at
         fun delta(value: Long?, old: Long?) =
             if (value != null && old != null && value >= old) ((value - old) / 1_000_000).toString() else "NA"
-        return "AUDIO-SCHED: streamConnectionID=$stream tid=$tid monoNs=$at wakeLateMs=$lateMs " +
+        return "AUDIO-SCHED: streamConnectionID=$stream tid=$tid comm=${current.comm} monoNs=$at wakeLateMs=$lateMs " +
             "nice=${current.nice ?: "NA"} group=${current.group} intervalMs=${delta(at, previous?.at)} " +
             "cpuMs=${delta(current.cpuNs, previous?.stats?.cpuNs)} waitMs=${delta(current.waitNs, previous?.stats?.waitNs)}"
     }
 
     private fun readThread(tid: Int): Stats? {
         val task = File("/proc/self/task/$tid")
+        if (!task.isDirectory) return null
         fun read(name: String) = runCatching { File(task, name).readText().trim() }.getOrNull()
-        if (read("comm")?.let { it != "hypercar-audio" } == true) return null
+        // ART renames JNI-attached native daemon threads to "Thread-N"; accept both the original
+        // name and ART's attached daemon name while still rejecting unrelated recycled threads.
+        val comm = read("comm") ?: return null
+        if (comm != "hypercar-audio" && !comm.startsWith("Thread-")) return null
         val stat = read("schedstat")?.split(' ')
         val cpuset = read("cpuset") ?: read("cgroup")?.lineSequence()?.firstOrNull { ":cpuset:" in it }
         val group = cpuset?.substringAfterLast('/')?.takeIf { it in groups } ?: "NA"
         return Stats(runCatching { Process.getThreadPriority(tid) }.getOrNull(), group,
-            stat?.getOrNull(0)?.toLongOrNull(), stat?.getOrNull(1)?.toLongOrNull())
+            stat?.getOrNull(0)?.toLongOrNull(), stat?.getOrNull(1)?.toLongOrNull(), comm)
     }
 
     companion object {

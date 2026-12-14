@@ -1157,13 +1157,13 @@ object HyperCarRepo {
             if (connectionAttemptId != attempt || !SettingsStore.debugLogEnabled || !carWithLinkHudFallbackAllowed) return@launch
             val vdCmd = "timeout 2 dumpsys -t 2 display | grep -E 'DisplayDeviceInfo\\{.*VIRTUAL' | head -n 8"
             val winCmd = """timeout 2 dumpsys -t 2 window displays | awk '/Display: mDisplayId=/{id=${'$'}0; gsub(/.*mDisplayId=/, "", id); gsub(/[^0-9].*/, "", id); keep=(id+0 > 0)} keep && /Display: mDisplayId=|mCurrentFocus=Window\{.*(com\.autonavi\.minimap|com\.oplus\.ocar)|mImeWindow=|type=ime/{print}' | head -n 20"""
-            val amapCmd = """timeout 2 dumpsys -t 2 window windows | awk '/Window #[0-9]+ Window\{.*com\.autonavi\.minimap/{n=18} n>0{if(${'$'}0 ~ /Window #|mDisplayId=|mHasSurface=|isOnScreen=|isVisible=|mObscured=/) print; n--}' | head -n 24"""
+            val amapCmd = """timeout 2 dumpsys -t 2 window windows | awk '/Window #[0-9]+ Window\{.*(com\.autonavi\.minimap|com\.oplus\.ocar)/{n=18} n>0{if(${'$'}0 ~ /Window #|mDisplayId=|mOwnerUid=|mHasSurface=|isOnScreen=|isVisible=|mObscured=/) print; n--}' | head -n 36"""
             val vd = ShizukuTools.exec(vdCmd, timeoutMs = 3_000)
             val win = ShizukuTools.exec(winCmd, timeoutMs = 3_000)
             val amap = ShizukuTools.exec(amapCmd, timeoutMs = 3_000)
             if (connectionAttemptId != attempt || !SettingsStore.debugLogEnabled || !carWithLinkHudFallbackAllowed) return@launch
             fun compact(res: io.github.hypercar.shizuku.ExecResult) =
-                res.out.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" | ").take(600)
+                res.out.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" | ").take(1_200)
             log("CARWITH-MAP-DIAG[VD]: ok=${vd.ok} ${compact(vd)}")
             log("CARWITH-MAP-DIAG[WIN]: ok=${win.ok} ${compact(win)}")
             log("CARWITH-MAP-DIAG[AMAP]: ok=${amap.ok} ${compact(amap)}")
@@ -8887,8 +8887,15 @@ object HyperCarRepo {
                 }.getOrDefault("unknown")
                 log("CARWITH-START: attempt=$diagnosticId version=$version $result")
                 kotlinx.coroutines.delay(6_000)
-                if (current()) CarWithStartupDiagnostics.collect(launchTime, provider) { evidence ->
-                    if (current()) log("CARWITH-START: attempt=$diagnosticId $evidence")
+                if (current()) {
+                    val pipeline = _snapshots.value.pipeline
+                    if (pipeline.hasCarPlusVideo() && pipeline.writtenFrames >= 10) {
+                        log("CARWITH-START: attempt=$diagnosticId startup diagnostics skipped (healthy video frames=${pipeline.writtenFrames})")
+                    } else {
+                        CarWithStartupDiagnostics.collect(launchTime, provider) { evidence ->
+                            if (current()) log("CARWITH-START: attempt=$diagnosticId $evidence")
+                        }
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

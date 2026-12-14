@@ -265,6 +265,12 @@ object SpikeShell {
         return null
     }
 
+    internal fun lastInstrumentMapFailure(expected: IBinder): String? {
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
+        return runCatching { bound.lastInstrumentMapFailure() }.getOrNull()
+            .takeIf { userServiceBinder === expected }
+    }
+
     private inline fun readMapPixels(plan: InstrumentMapCapture,
         capture: (android.os.SharedMemory) -> IntArray?): android.graphics.Bitmap? {
         return runCatching {

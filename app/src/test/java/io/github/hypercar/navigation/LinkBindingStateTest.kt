@@ -30,9 +30,13 @@ class LinkBindingStateTest {
         val state = LinkBindingState()
         val token = state.begin()!!
         state.registered(token)
+        // First reconnect after an authenticated session uses fast 300ms delay instead of 2000ms.
+        assertEquals(LinkBindingState.FAST_RECONNECT_DELAY_MS, state.retryDelayMillis)
         state.invalidate(token)
         val reconnect = state.begin()!!
         assertEquals(1, state.attempts)
+        // If that fast reconnect fails before re-registering, normal backoff resumes.
+        assertEquals(2000L, state.retryDelayMillis)
         state.close()
         assertFalse(state.accepts(token))
         assertFalse(state.accepts(reconnect))

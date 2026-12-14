@@ -74,6 +74,7 @@ internal object CarWithInstrumentMap {
     @Volatile private var activatedAtMs = 0L
     private var emptyProbes = 0
     private var loggedOppoDiagnostics = false
+    private var loggedOppoWindowDiagnostics = false
     private val diagLock = Any()
     private var diagKey: String? = null
     private var diagWindowStartMs = 0L
@@ -82,6 +83,8 @@ internal object CarWithInstrumentMap {
     private var diagStaleFrames = 0
     private var diagCaptureTotalMs = 0L
     private var diagCaptureMaxMs = 0L
+    private var diagLastFailure: String? = null
+    private var nextCaptureFailureLogAt = 0L
 
     init { clock.scheduleWithFixedDelay({ runCatching { probe() } }, 0, 100, TimeUnit.MILLISECONDS) }
 
@@ -124,6 +127,7 @@ internal object CarWithInstrumentMap {
             nextMapDiagnostic = 0L
             emptyProbes = 0
             loggedOppoDiagnostics = false
+            loggedOppoWindowDiagnostics = false
             synchronized(diagLock) {
                 diagKey = null
                 diagWindowStartMs = 0L
@@ -132,6 +136,8 @@ internal object CarWithInstrumentMap {
                 diagStaleFrames = 0
                 diagCaptureTotalMs = 0L
                 diagCaptureMaxMs = 0L
+                diagLastFailure = null
+                nextCaptureFailureLogAt = 0L
             }
         }
     }
@@ -170,8 +176,9 @@ internal object CarWithInstrumentMap {
         val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
         if (frame == null) {
             if (HyperCarRepo.carWithLinkHudFallbackAllowed) {
+                val failure = SpikeShell.lastInstrumentMapFailure(ticket.service)
                 recordOppoCaptureDiag(ticket.source.id, ticket.source.width, ticket.source.height,
-                    plan.areaWidth, plan.areaHeight, ok = false, stale = false, elapsedMs)
+                    plan.areaWidth, plan.areaHeight, ok = false, stale = false, elapsedMs, failure)
             }
             return null
         }
@@ -199,9 +206,11 @@ internal object CarWithInstrumentMap {
         ok: Boolean,
         stale: Boolean,
         captureMs: Long,
+        failure: String? = null,
     ) {
         val now = SystemClock.elapsedRealtime()
         val key = "$displayId:${srcW}x${srcH}->${targetW}x${targetH}"
+        var immediateFailure: String? = null
         val summary = synchronized(diagLock) {
             if (diagKey != key || diagWindowStartMs == 0L) {
                 diagKey = key
@@ -211,11 +220,21 @@ internal object CarWithInstrumentMap {
                 diagStaleFrames = 0
                 diagCaptureTotalMs = 0L
                 diagCaptureMaxMs = 0L
+                diagLastFailure = null
             }
             when {
                 ok -> diagOkFrames++
                 stale -> diagStaleFrames++
-                else -> diagNullFrames++
+                else -> {
+                    diagNullFrames++
+                    if (failure != null) {
+                        diagLastFailure = failure
+                        if (now >= nextCaptureFailureLogAt) {
+                            nextCaptureFailureLogAt = now + 10_000L
+                            immediateFailure = "CARWITH-MAP-CAPTURE: failed $failure src=${srcW}x${srcH} dst=${targetW}x${targetH} elapsedMs=$captureMs"
+                        }
+                    }
+                }
             }
             diagCaptureTotalMs += captureMs
             if (captureMs > diagCaptureMaxMs) diagCaptureMaxMs = captureMs
@@ -224,17 +243,20 @@ internal object CarWithInstrumentMap {
             val total = (diagOkFrames + diagNullFrames + diagStaleFrames).coerceAtLeast(1)
             val fps = diagOkFrames * 1000.0 / windowMs.coerceAtLeast(1L)
             val avgMs = diagCaptureTotalMs / total
+            val failSuffix = diagLastFailure?.let { " lastFail=[$it]" }.orEmpty()
             val line = "CARWITH-MAP-DIAG: display=$displayId src=${srcW}x${srcH} " +
                 "dst=${targetW}x${targetH} ok=$diagOkFrames null=$diagNullFrames stale=$diagStaleFrames " +
-                "fps=${"%.1f".format(java.util.Locale.US, fps)} avgMs=$avgMs maxMs=$diagCaptureMaxMs"
+                "fps=${"%.1f".format(java.util.Locale.US, fps)} avgMs=$avgMs maxMs=$diagCaptureMaxMs$failSuffix"
             diagWindowStartMs = now
             diagOkFrames = 0
             diagNullFrames = 0
             diagStaleFrames = 0
             diagCaptureTotalMs = 0L
             diagCaptureMaxMs = 0L
+            diagLastFailure = null
             line
         }
+        if (immediateFailure != null) HyperCarRepo.log(immediateFailure!!)
         if (summary != null) HyperCarRepo.log(summary)
     }
 
@@ -295,8 +317,8 @@ internal object CarWithInstrumentMap {
                     foreground.observe(observation.focused, observation.parentId)
                     foregroundAccess = access
                     if (source == null) {
+                        val reason = fields?.takeIf { it.size == 2 && it[0] == "away" }?.get(1) ?: "observation_failed"
                         if (owner != CarWithSourceProvider.Xiaomi.packageName && now >= nextMapDiagnostic) {
-                            val reason = fields?.takeIf { it.size == 2 && it[0] == "away" }?.get(1) ?: "observation_failed"
                             HyperCarRepo.log("CARWITH-MAP: $label waiting reason=$reason")
                             nextMapDiagnostic = now + 30_000
                         }
@@ -304,9 +326,14 @@ internal object CarWithInstrumentMap {
                         published = null
                         state.clear()
                         emptyProbes++
-                        if (!loggedOppoDiagnostics && emptyProbes >= 5 && HyperCarRepo.carWithLinkHudFallbackAllowed) {
-                            loggedOppoDiagnostics = true
-                            HyperCarRepo.logCarPlusMapDiscoveryDiagnostics()
+                        if (HyperCarRepo.carWithLinkHudFallbackAllowed) {
+                            if (!loggedOppoDiagnostics && emptyProbes >= 5) {
+                                loggedOppoDiagnostics = true
+                                HyperCarRepo.logCarPlusMapDiscoveryDiagnostics()
+                            } else if (!loggedOppoWindowDiagnostics && reason.startsWith("no_verified_carplus_window")) {
+                                loggedOppoWindowDiagnostics = true
+                                HyperCarRepo.logCarPlusMapDiscoveryDiagnostics()
+                            }
                         }
                     } else {
                         emptyProbes = 0

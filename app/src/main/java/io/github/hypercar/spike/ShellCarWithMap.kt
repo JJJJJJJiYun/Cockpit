@@ -11,6 +11,8 @@ import io.github.hypercar.carui.instrumentMapWindow
 import io.github.hypercar.carui.visibleInstrumentMapWindow
 import io.github.hypercar.carui.visibleInstrumentMapWindows
 
+private const val OPLUS_MIRAGE_CAR_PREFIX = "oplus_mirage_car:"
+
 internal fun carWithMapIdentity(id: Int, info: Any, carPlus: Boolean = false,
     diagnostic: MutableList<String>? = null): CarWithMapIdentity? {
     fun field(name: String) = info.javaClass.getField(name).get(info)?.toString()
@@ -30,12 +32,17 @@ internal fun carWithMapIdentity(id: Int, info: Any, carPlus: Boolean = false,
         }
         diagnostic.add("$id/$role/$uidClass/t${field("type")}/${field("logicalWidth")}x${field("logicalHeight")}")
     }
-    // Physical and system virtual displays can have no owner. They are normal entries
-    // in the same enumeration as CarWith / Car+ displays.
-    val owner = field("ownerPackageName") ?: return null
-    return CarWithMapIdentity.parse(arrayOf(id.toString(), field("uniqueId") ?: return null,
-        field("name") ?: return null, field("ownerUid") ?: return null, owner,
-        field("type") ?: return null, field("logicalWidth") ?: return null, field("logicalHeight") ?: return null), carPlus)
+    val uniqueId = field("uniqueId") ?: return null
+    val ownerUid = field("ownerUid") ?: return null
+    val type = field("type") ?: return null
+    // Physical and system virtual displays can have no owner. On ColorOS 17, OPPO Car+
+    // Mirage displays also report ownerPackageName=null with ownerUid=1000, type=5 and
+    // uniqueId="oplus_mirage_car:<id>"; keep all other ownerless displays rejected.
+    val owner = field("ownerPackageName") ?: if (carPlus && ownerUid == "1000" && type == "5" &&
+        uniqueId.startsWith(OPLUS_MIRAGE_CAR_PREFIX)) "android" else return null
+    return CarWithMapIdentity.parse(arrayOf(id.toString(), uniqueId,
+        field("name") ?: return null, ownerUid, owner,
+        type, field("logicalWidth") ?: return null, field("logicalHeight") ?: return null), carPlus)
 }
 
 private val carPlusWindowOwner = Regex("""^\s*mOwnerUid=(\d+)\b.*\bpackage=com\.oplus\.ocar(?:\s|$)""")
@@ -50,6 +57,13 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
         map.userId != carUid / 100_000) return null
     if (source.ownerPackage == CarWithSourceProvider.Oppo.packageName)
         return (source to map).takeIf { source.ownerUid == carUid }
+    val mirageDisplayIds = if (source.uniqueId.startsWith(OPLUS_MIRAGE_CAR_PREFIX) &&
+        source.ownerPackage == "android" && source.ownerUid == 1000) {
+        candidates.filter {
+            it.uniqueId.startsWith(OPLUS_MIRAGE_CAR_PREFIX) && it.type == 5 &&
+                it.ownerPackage == "android" && it.ownerUid == 1000
+        }.mapTo(mutableSetOf()) { it.id }
+    } else emptySet()
     var display: Int? = null
     var owner: Int? = null
     var surface = false
@@ -70,7 +84,8 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
         else if (line.trimStart().startsWith("mHasSurface=true isReadyForDisplay()=true")) surface = true
         else if (line.trim() == "isVisible=true") visible = true
         else if (line.trim() == "isOnScreen=true") onScreen = true
-        if (surface && visible && onScreen && display == source.id && owner == carUid) return source to map
+        val displayMatches = display == source.id || (display != null && display in mirageDisplayIds)
+        if (surface && visible && onScreen && displayMatches && owner == carUid) return source to map
     }
     return null
 }
