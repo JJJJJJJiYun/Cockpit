@@ -3422,6 +3422,76 @@ async fn bmw_box_alt_audio_requires_the_setting_and_declared_output() {
 }
 
 #[tokio::test]
+async fn bmw_id85_decoupled_box_navigation_preserves_silence_call_guards_and_tears_down_per_prompt() {
+    let mut f = Fixture::with_input(AudioCodec::Aac, |params, _| {
+        params.receiver_id = Some("bt_020000000099".into());
+    }, Input::for_session(true, true).with_box_prompt_teardown(true)).await;
+    // Phone owns CarPlay main media (the exact real-car BMW M2 condition).
+    {
+        let session = &f.controller.session;
+        let mut modes = session.resource.modes.lock();
+        let (generation, requested) = modes.audio_claim(true).unwrap();
+        assert!(modes.commit_audio_claim(generation, &requested));
+        session.control.buffered_ownership.publish_with_gate(&session.resource.owned, true);
+    }
+    assert!(f.controller.session.resource.modes.lock().audio_owned());
+    let kind = Kind::Navigation;
+    let silence = vec![0u8; 640];
+    let pcm = 4000i16.to_le_bytes().repeat(320);
+
+    // 1. Pure-zero PCM after INIT must NOT open type=101 or duck music.
+    f.input.init(kind, 16_000, 1);
+    assert_eq!(f.input.push(kind, 16_000, 1, &silence), super::Route::Drop);
+    assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err(),
+        "pure-zero PCM must not trigger BMW type=101 SETUP");
+
+    // 2. Non-silent PCM opens SETUP type=101 -> receiver duckAudio(-12dB), with NO phone local double-duck.
+    assert_eq!(f.input.push(kind, 16_000, 1, &pcm), super::Route::Independent);
+    let (setup1, body1) = f.request("setup:101:default").await;
+    f.setup_reply(&setup1, &body1).await;
+    let (duck1, _) = f.request("duckAudio").await;
+    f.ack(&duck1, None).await;
+    f.opus_packet(101).await;
+    assert!(f.input.navigation_gain_scope().is_some_and(|scope| !scope.local_duck),
+        "BMW receiver duck mode must not double-duck main music on the phone");
+
+    // 3. Quiet tail without STOP releases prompt -> unduckAudio -> TEARDOWN type=101 -> 100ms supplemental unduckAudio.
+    assert_eq!(f.input.push(kind, 16_000, 1, &silence), super::Route::Independent);
+    let (unduck1, _) = tokio::time::timeout(Duration::from_secs(2), f.request("unduckAudio")).await
+        .expect("quiet tail must release prompt even without TTS STOP");
+    f.ack(&unduck1, None).await;
+    let (teardown1, _) = tokio::time::timeout(Duration::from_secs(1), f.request("teardown:101")).await
+        .expect("released prompt must tear down BMW type=101 promptly");
+    f.ack(&teardown1, None).await;
+    let (post_restore1, _) = tokio::time::timeout(Duration::from_secs(1), f.request("unduckAudio")).await
+        .expect("BMW must receive supplemental unduckAudio 100ms after TEARDOWN");
+    f.ack(&post_restore1, None).await;
+
+    // 4. While a call is active, a second phrase on the SAME INIT must wait and never open type=101.
+    f.controller.session.resource.modes.lock().set_phone_entity(2);
+    assert_eq!(f.input.push(kind, 16_000, 1, &pcm), super::Route::Independent);
+    assert!(tokio::time::timeout(Duration::from_millis(80), f.peer.read_u8()).await.is_err(),
+        "active call must block BMW navigation SETUP");
+
+    // 5. Once call ends, the queued second phrase on the same INIT opens a fresh type=101 -> duck -> STOP -> unduck -> TEARDOWN.
+    f.controller.session.resource.modes.lock().set_phone_entity(0);
+    let (setup2, body2) = tokio::time::timeout(Duration::from_secs(1), f.request("setup:101:default")).await
+        .expect("same-INIT second phrase must reopen type=101 after call ends");
+    f.setup_reply(&setup2, &body2).await;
+    let (duck2, _) = f.request("duckAudio").await;
+    f.ack(&duck2, None).await;
+    f.opus_packet(101).await;
+    f.input.stop(kind);
+    let (unduck2, _) = tokio::time::timeout(Duration::from_secs(1), f.request("unduckAudio")).await.unwrap();
+    f.ack(&unduck2, None).await;
+    let (teardown2, _) = tokio::time::timeout(Duration::from_secs(1), f.request("teardown:101")).await.unwrap();
+    f.ack(&teardown2, None).await;
+    let (post_restore2, _) = tokio::time::timeout(Duration::from_secs(1), f.request("unduckAudio")).await.unwrap();
+    f.ack(&post_restore2, None).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
 async fn carwith_repeat_init_keeps_the_active_navigation_stream() {
     let mut f = Fixture::carwith().await;
     let kind = Kind::Navigation;

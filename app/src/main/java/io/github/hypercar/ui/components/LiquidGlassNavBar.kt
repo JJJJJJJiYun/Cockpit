@@ -120,9 +120,10 @@ fun LiquidGlassNavBar(
 ) {
     if (items.isEmpty()) return
     val clampedSelected = selectedIndex.coerceIn(items.indices)
-    val dark = LocalAppPalette.current.dark
-    val accent = if (dark) ElectricCyan else Color(0xFF0750BC)
-    val inactive = if (dark) Color(0xFFB4C4D8) else Color(0xFF464E60)
+    val palette = LocalAppPalette.current
+    val dark = palette.dark
+    val accent = palette.accent
+    val inactive = palette.secondaryText
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -148,22 +149,22 @@ fun LiquidGlassNavBar(
         if (dark) {
             Brush.verticalGradient(
                 listOf(
-                    accent.copy(alpha = 0.36f),
-                    Color.White.copy(alpha = 0.16f),
-                    Color(0x387C4DFF),
+                    Color.White.copy(alpha = 0.32f),
+                    accent.copy(alpha = 0.18f),
+                    Color.White.copy(alpha = 0.12f),
                 ),
             )
         } else {
             Brush.verticalGradient(
                 listOf(
-                    Color(0xFAFFFFFF),
-                    Color(0x70D2DDEE),
-                    Color(0xD8FFFFFF),
+                    Color(0xFCFFFFFF),
+                    Color(0x90CFE0F8),
+                    Color(0xE8FFFFFF),
                 ),
             )
         }
     }
-    val outerHairline = if (dark) Color.White.copy(alpha = 0.08f) else Color(0x18182946)
+    val outerHairline = if (dark) Color.White.copy(alpha = 0.10f) else Color(0x1F182946)
 
     Box(
         modifier = modifier
@@ -298,9 +299,9 @@ fun LiquidGlassNavBar(
                             .background(
                                 Brush.verticalGradient(
                                     if (dark) {
-                                        listOf(Color(0xF2142033), Color(0xE80B121F))
+                                        listOf(Color(0xF5191C23), Color(0xF014171D))
                                     } else {
-                                        listOf(Color(0xF7FFFFFF), Color(0xEBEEF3FA))
+                                        listOf(Color(0xFAFFFFFF), Color(0xF5F6F6F4))
                                     },
                                 ),
                             ),
@@ -451,17 +452,17 @@ fun LiquidGlassNavBar(
                 if (dark) {
                     Brush.verticalGradient(
                         listOf(
-                            accent.copy(alpha = 0.45f + 0.30f * dragProgress),
-                            Color.White.copy(alpha = 0.14f + 0.12f * dragProgress),
-                            accent.copy(alpha = 0.28f + 0.18f * dragProgress),
+                            Color.White.copy(alpha = 0.42f + 0.24f * dragProgress),
+                            accent.copy(alpha = 0.30f + 0.18f * dragProgress),
+                            Color.White.copy(alpha = 0.16f),
                         ),
                     )
                 } else {
                     Brush.verticalGradient(
                         listOf(
-                            Color.White.copy(alpha = 0.92f),
-                            Color(0xFF8CB6FA).copy(alpha = 0.38f + 0.24f * dragProgress),
-                            Color.White.copy(alpha = 0.84f),
+                            Color.White.copy(alpha = 0.96f),
+                            accent.copy(alpha = 0.28f + 0.20f * dragProgress),
+                            Color.White.copy(alpha = 0.86f),
                         ),
                     )
                 }
@@ -500,11 +501,7 @@ fun LiquidGlassNavBar(
                     .then(
                         if (lensEffect == null) {
                             Modifier.background(
-                                if (dark) {
-                                    accent.copy(alpha = 0.12f + 0.08f * dragProgress)
-                                } else {
-                                    Color(0xFF1265E8).copy(alpha = 0.08f + 0.06f * dragProgress)
-                                },
+                                accent.copy(alpha = (if (dark) 0.16f else 0.10f) + 0.05f * dragProgress),
                             )
                         } else {
                             Modifier
@@ -582,9 +579,9 @@ half4 main(float2 fragCoord) {
     half b = content.eval(clamp(baseUv + normal * dispersion, minUv, maxUv)).b;
     half3 refracted = half3(r, g, b);
 
-    // 通透液态玻璃染色
-    half3 tint = mix(half3(0.97, 0.985, 1.0), half3(0.07, 0.11, 0.18), half(darkMode));
-    half tintAlpha = mix(half(0.72), half(0.82), half(darkMode));
+    // 通透液态玻璃染色（冰白珠光 / 烟熏黑曜石）
+    half3 tint = mix(half3(0.965, 0.98, 1.0), half3(0.08, 0.11, 0.16), half(darkMode));
+    half tintAlpha = mix(half(0.66), half(0.76), half(darkMode));
     half3 color = mix(refracted, tint, tintAlpha);
 
     // 上半弧曲面高光 + 菲涅尔亮边
@@ -645,8 +642,8 @@ half4 main(float2 fragCoord) {
     half b = content.eval(clamp(refractedUv + normal * dispersion, minUv, maxUv)).b;
     half3 color = half3(r, g, b);
 
-    // 冰蓝 / 电光青液态玻璃内染色（拖动时更清透，突出玻璃水滴质感）
-    half3 tint = mix(half3(0.82, 0.90, 1.0), half3(0.04, 0.85, 1.0), half(darkMode));
+    // 克制钴蓝玻璃染色（去除高饱和青色）
+    half3 tint = mix(half3(0.88, 0.92, 0.99), half3(0.37, 0.61, 1.0), half(darkMode));
     half tintAlpha = mix(
         mix(half(0.24), half(0.12), half(dragProgress)),
         mix(half(0.18), half(0.10), half(dragProgress)),

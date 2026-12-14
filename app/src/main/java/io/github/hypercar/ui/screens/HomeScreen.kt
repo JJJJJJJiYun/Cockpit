@@ -396,14 +396,6 @@ private fun FirstConnectGuideCard(startup: StartupReadiness, snapshot: SessionSn
             }
         }
         Spacer(modifier = Modifier.height(8.dp))
-        val identified by Iap2Peer.identifiedModel.collectAsState()
-        val target = remember(revision) { SettingsStore.targetCarMac }
-        val model = identified?.takeIf { target.isNullOrBlank() || it.peer.equals(target, true) }
-        if (ReceiverCompatibility.suggestBmwId6(headUnit?.id, model?.name)) {
-            Text(stringResource(R.string.phone_bmw_nbt_profile_hint),
-                style = MaterialTheme.typography.bodySmall, color = AmberWarning)
-            Spacer(modifier = Modifier.height(8.dp))
-        }
         key(revision) { PhoneVideoPerformance(startup.source, snapshot, headUnit?.protocolProfileId) }
         if (connected) return@GlassPanel
         Spacer(modifier = Modifier.height(4.dp))
@@ -421,7 +413,6 @@ private fun FirstConnectGuideCard(startup: StartupReadiness, snapshot: SessionSn
 
 @Composable
 private fun FirstConnectSteps(startup: StartupReadiness, pairingHint: String?, showBmwReconnectHelp: Boolean) {
-    val context = androidx.compose.ui.platform.LocalContext.current
     val source = startup.source
     val sourceTip = when (source) {
         "car_ui" -> stringResource(R.string.phone_guide_hypercar_source)
@@ -463,19 +454,6 @@ private fun FirstConnectSteps(startup: StartupReadiness, pairingHint: String?, s
             stringResource(R.string.phone_check_the_picture_and_sound),
             stringResource(R.string.phone_guide_verify_connection),
         )
-        TextButton(
-            onClick = {
-                runCatching {
-                    context.startActivity(android.content.Intent(
-                        android.content.Intent.ACTION_VIEW,
-                        android.net.Uri.parse("https://github.com/fw867/hypercar/blob/main/docs/HEADUNIT-PROFILES.md"),
-                    ))
-                }
-            },
-            contentPadding = PaddingValues(end = 12.dp),
-        ) {
-            Text(stringResource(R.string.phone_guide_open_profiles))
-        }
     }
 }
 

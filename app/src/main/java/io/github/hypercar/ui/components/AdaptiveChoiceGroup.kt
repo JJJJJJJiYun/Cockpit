@@ -29,7 +29,11 @@ internal fun <T> AdaptiveChoiceGroup(
     val palette = LocalAppPalette.current
     SingleChoiceSegmentedButtonRow(
         Modifier.fillMaxWidth().height(IntrinsicSize.Min)
-            .liquidSurface(100.dp, palette.inset.copy(alpha = 0.42f), palette.outline),
+            .liquidSurface(
+                100.dp,
+                if (palette.dark) Color(0x661B2435) else Color(0x88EBF1FA),
+                if (palette.dark) Color(0x36FFFFFF) else Color(0xCCFFFFFF),
+            ),
     ) {
         options.forEachIndexed { index, (value, label) ->
             SegmentedButton(
@@ -38,11 +42,12 @@ internal fun <T> AdaptiveChoiceGroup(
                 enabled = enabled(value),
                 modifier = Modifier.fillMaxHeight(),
                 colors = SegmentedButtonDefaults.colors(
-                    activeContainerColor = palette.accent.copy(alpha = 0.16f),
+                    activeContainerColor = palette.accent.copy(alpha = if (palette.dark) 0.24f else 0.14f),
                     activeContentColor = palette.accent,
                     activeBorderColor = palette.accent.copy(alpha = 0.48f),
                     inactiveContainerColor = Color.Transparent,
-                    inactiveBorderColor = palette.outline,
+                    inactiveContentColor = palette.secondaryText,
+                    inactiveBorderColor = palette.outline.copy(alpha = 0.65f),
                 ),
                 shape = SegmentedButtonDefaults.itemShape(index, options.size),
                 label = { Text(label, style = labelStyle, textAlign = TextAlign.Center) },

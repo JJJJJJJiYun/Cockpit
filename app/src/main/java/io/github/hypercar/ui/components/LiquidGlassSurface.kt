@@ -63,8 +63,10 @@ internal fun GlassLightSource(lights: Shader?, frosted: Boolean, content: @Compo
     CompositionLocalProvider(LocalRefraction provides refraction, LocalFrost provides frost, content = content)
 }
 
-/** Share the same soft lights between the page and its glass surfaces. Never sample
- * the page's content layer here: it already contains the panels and their text. */
+/**
+ * 液态玻璃共享氛围光场（克制的冰蓝/银白与深海蓝宝石色阶，去紫去荧光青）：
+ * 供页面背景与所有 [liquidSurface] 的 Android 13+ AGSL 曲面边缘折射共享同一光场。
+ */
 @Composable
 internal fun GlassLighting(content: @Composable () -> Unit) {
     val dark = LocalAppPalette.current.dark
@@ -78,11 +80,11 @@ internal fun GlassLighting(content: @Composable () -> Unit) {
             )
             ComposeShader(
                 ComposeShader(
-                    light(0.04f, 0.12f, 0.88f, if (dark) 0x38105DCC else 0x594CB7FF),
-                    light(0.98f, 0.45f, 0.78f, if (dark) 0x404F34BB else 0x489A85FF),
+                    light(0.08f, 0.10f, 0.92f, if (dark) 0x381D5FD6 else 0x548EC5FF),
+                    light(0.94f, 0.42f, 0.84f, if (dark) 0x2E24488A else 0x42A8D8EA),
                     PorterDuff.Mode.SRC_OVER,
                 ),
-                light(0.12f, 0.88f, 0.82f, if (dark) 0x2913AAAD else 0x452DDACB),
+                light(0.18f, 0.86f, 0.86f, if (dark) 0x28125B6E else 0x3CB5DBDA),
                 PorterDuff.Mode.SRC_OVER,
             )
         }
@@ -118,7 +120,9 @@ private fun glassRefraction(lights: Shader, dark: Boolean): Refraction {
     }
 }
 
-/** A soft highlight and rim remain visible even without runtime shaders. */
+/**
+ * 液态玻璃表面：半透磨砂底 + Android 13+ 曲面边缘折射 + 顶部弯月面高光 + 方向性镜面亮边。
+ */
 @Composable
 internal fun Modifier.liquidSurface(
     radius: Dp,
@@ -135,14 +139,13 @@ internal fun Modifier.liquidSurface(
     val sampleStep = with(LocalDensity.current) { 12.dp.toPx() }
     val dark = LocalAppPalette.current.dark
     val shape = RoundedCornerShape(radius)
-    val highlight = Color.White.copy(alpha = if (dark) 0.18f else 0.76f)
-    val border = remember(rim, highlight) {
-        Brush.verticalGradient(listOf(highlight, rim, rim.copy(alpha = rim.alpha * 0.6f), highlight))
+    val topSpec = Color.White.copy(alpha = if (dark) 0.30f else 0.94f)
+    val bottomSpec = if (dark) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.62f)
+    val border = remember(rim, topSpec, bottomSpec) {
+        Brush.linearGradient(listOf(topSpec, rim.copy(alpha = rim.alpha * 0.72f), bottomSpec))
     }
     return clip(shape)
         .then(if (localLight || (lens == null && frost == null)) Modifier else Modifier.onGloballyPositioned {
-            // Only the soft, screen-sized light field needs an origin. Small scroll
-            // deltas should not invalidate every nested control on every frame.
             val position = it.positionInRoot()
             val previous = origin.value
             if (!previous.isSpecified || frost != null || (position - previous).getDistanceSquared() >= sampleStep * sampleStep) {
@@ -152,14 +155,16 @@ internal fun Modifier.liquidSurface(
         .drawWithCache {
             val r = minOf(radius.toPx(), size.minDimension / 2f)
             val sheen = Brush.verticalGradient(
-                listOf(Color.White.copy(alpha = if (dark) 0.055f else 0.16f), Color.Transparent),
-                endY = r.coerceAtLeast(1f),
+                listOf(
+                    Color.White.copy(alpha = if (dark) 0.11f else 0.34f),
+                    Color.White.copy(alpha = if (dark) 0.02f else 0.06f),
+                    Color.Transparent,
+                ),
+                endY = (size.height * 0.48f).coerceAtLeast(r.coerceAtLeast(1f)),
             )
             onDrawBehind {
                 if (frost != null && origin.value.isSpecified) {
                     val pos = origin.value
-                    // The shader uses root coordinates. Keep the panel's local extent:
-                    // drawRect's default size would subtract the root offset again.
                     withTransform({ translate(-pos.x, -pos.y) }) {
                         drawRect(frost, topLeft = pos, size = size)
                     }
@@ -183,17 +188,22 @@ internal fun GlassSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?
         enabled = enabled,
         onCheckedChange = onCheckedChange,
         colors = SwitchDefaults.colors(
-            checkedTrackColor = p.accent.copy(alpha = 0.82f),
-            checkedBorderColor = p.accent,
-            checkedThumbColor = p.onAccent,
-            uncheckedTrackColor = p.secondaryText.copy(alpha = 0.18f),
-            uncheckedBorderColor = p.secondaryText.copy(alpha = 0.56f),
-            uncheckedThumbColor = p.secondaryText,
+            checkedTrackColor = p.accent.copy(alpha = if (p.dark) 0.88f else 0.92f),
+            checkedBorderColor = Color.White.copy(alpha = if (p.dark) 0.25f else 0.55f),
+            checkedThumbColor = Color.White,
+            uncheckedTrackColor = if (p.dark) Color(0x662B3548) else Color(0x80CFD9E8),
+            uncheckedBorderColor = if (p.dark) Color(0x38FFFFFF) else Color(0xCCFFFFFF),
+            uncheckedThumbColor = if (p.dark) p.text else Color.White,
         ),
         thumbContent = {
-            Box(Modifier.size(SwitchDefaults.IconSize).background(
-                Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.52f), Color.Transparent)), CircleShape,
-            ))
+            Box(
+                Modifier
+                    .size(SwitchDefaults.IconSize)
+                    .background(
+                        Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.52f), Color.Transparent)),
+                        CircleShape,
+                    ),
+            )
         },
     )
 }

@@ -41,8 +41,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
-import io.github.hypercar.session.GitHubFeedback
-import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.SectionLabel
@@ -92,7 +90,6 @@ fun DiagnosticsScreen(
             onClearLogs = onClearLogs,
             onCopy = { toast = context.getString(R.string.phone_copied_log_lines, logs.size) },
             onExport = onExport,
-            onFeedback = { toast = it },
             logs = logs,
         )
         AnimatedVisibility(
@@ -127,8 +124,6 @@ private fun Header(
     onClearLogs: () -> Unit,
     onCopy: () -> Unit,
     onExport: () -> Unit,
-    /** 一键反馈的结果提示（成功/失败文案交给页面统一弹 toast）。 */
-    onFeedback: (String) -> Unit,
     logs: List<String>,
 ) {
     val clipboard = LocalClipboardManager.current
@@ -169,10 +164,8 @@ private fun Header(
         Spacer(modifier = Modifier.height(10.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 四个按钮平分一行：**不放图标**——图标 + 两个汉字在 4 等分宽度里放不下，
-            // 系统会把最后一个字吞掉（2026-10-25 截图："复制"只显示"复"）。
             CapsuleButton(
                 text = stringResource(R.string.phone_copy),
                 onClick = {
@@ -186,7 +179,8 @@ private fun Header(
                     .height(44.dp),
                 filled = false,
                 contentColor = TextPrimary,
-                horizontalPadding = 8.dp,
+                borderColor = io.github.hypercar.ui.theme.StrokeGlass,
+                horizontalPadding = 12.dp,
             )
             CapsuleButton(
                 text = stringResource(R.string.phone_export),
@@ -194,10 +188,8 @@ private fun Header(
                 modifier = Modifier
                     .weight(1f)
                     .height(44.dp),
-                filled = false,
-                contentColor = ElectricCyan,
-                borderColor = ElectricCyan.copy(alpha = 0.5f),
-                horizontalPadding = 8.dp,
+                filled = true,
+                horizontalPadding = 12.dp,
             )
             CapsuleButton(
                 text = stringResource(R.string.phone_clear_log),
@@ -207,37 +199,8 @@ private fun Header(
                     .height(44.dp),
                 filled = false,
                 contentColor = CoralError,
-                borderColor = CoralError.copy(alpha = 0.5f),
-                horizontalPadding = 8.dp,
-            )
-            // 一键反馈：预填 GitHub Issue（标题/环境/日志尾部）+ 完整日志进剪贴板。
-            // 不做"静默创建"：GitHub 写 Issue 需要 token，APK 里放 token 等于公开泄露；
-            // 预填 URL + 浏览器打开是零配置方案，用户点一下 Submit 就成。
-            // 注意 URL 预算只有 1.6k（实测 ~7.1k 就 500，见 GitHubFeedback.MAX_URL_CHARS）。
-            val context = LocalContext.current
-            CapsuleButton(
-                text = stringResource(R.string.phone_feedback),
-                onClick = {
-                    // 先把文件也导出一份：Issue 里可以直接拖附件，比纯文本更好读
-                    HyperCarRepo.exportLogs()
-                    val prepared = GitHubFeedback.prepare(context, logs)
-                    clipboard.setText(AnnotatedString(prepared.clipboard))
-                    val opened = GitHubFeedback.open(context, prepared.url)
-                    onFeedback(
-                        if (opened) {
-                            context.getString(R.string.phone_feedback_opened)
-                        } else {
-                            context.getString(R.string.phone_feedback_no_browser, GitHubFeedback.REPO)
-                        },
-                    )
-                },
-                modifier = Modifier
-                    .weight(1f)
-                    .height(44.dp),
-                filled = true,
-                containerColor = ElectricCyan,
-                borderColor = ElectricCyan,
-                horizontalPadding = 8.dp,
+                borderColor = CoralError.copy(alpha = 0.48f),
+                horizontalPadding = 12.dp,
             )
         }
     }

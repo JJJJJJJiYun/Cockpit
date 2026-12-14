@@ -287,6 +287,19 @@ fn phone_hid_reaches_local_call_control_and_retains_its_usage_page() {
 const TARGET_RATE: u32 = 48_000;
 const SPF: usize = 352; // AirPlay 每包样本帧（512 在真车无声）
 
+fn session_auxiliary_input(cfg: &EngineConfig) -> crate::aux_audio::Input {
+    // BMW MGU-77 iDrive 8.5 keeps audio focus/volume locked to the navigation overlay while type=101
+    // stays open. Keep `retain_navigation = true` (zero-PCM filter, quiet tail, silence timeout,
+    // route-end drain, and full call guards), while enabling `box_prompt_teardown` so BMW uses
+    // receiver duck/unduck, tears down type=101 once each prompt releases, and reasserts unduckAudio
+    // 100ms after TEARDOWN.
+    let bmw_box_navigation = cfg.head_unit_profile == "bmw_id85" && cfg.independent_navigation_audio;
+    crate::aux_audio::Input::for_session(
+        cfg.carlife_source && !cfg.system_carlife_source,
+        bmw_box_navigation,
+    ).with_box_prompt_teardown(bmw_box_navigation)
+}
+
 /// 引擎主入口：control FD → AirPlay 协商 → 双向泵。
 ///
 /// 数据来源由 Kotlin 侧主动投喂（`nativePushVideoFrame` / `nativePushAudioPcm`），
@@ -322,10 +335,7 @@ pub async fn run_engine(
     let video_queue_observer = video_rx.observer();
     let (audio_tx, audio_rx) = mpsc::unbounded_channel::<SourceEvent>();
     let fallback_audio_tx=audio_tx.clone();
-    let auxiliary_input = Arc::new(crate::aux_audio::Input::for_session(
-        cfg.carlife_source && !cfg.system_carlife_source,
-        cfg.head_unit_profile == "bmw_id85" && cfg.independent_navigation_audio,
-    ));
+    let auxiliary_input = Arc::new(session_auxiliary_input(&cfg));
 
     // ---- CarWith 模式：把本机 CarLife（CarWith）的 H.264 / PCM 灌进同一条事件流 ----
     // 与自绘 UI 的区别只在"源"：视频帧来源换成 CarLife 的 8240 通道，音频换成 9240/9241/9242。
@@ -2312,6 +2322,34 @@ mod video_pump_tests {
         json["independent_navigation_audio"] = serde_json::json!(true);
         let config: EngineConfig = serde_json::from_value(json).unwrap();
         assert!(config.independent_navigation_audio);
+    }
+
+    #[test]
+    fn bmw_id85_independent_navigation_uses_prompt_scoped_box_alt_audio() {
+        let base = serde_json::json!({
+            "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
+            "width":2736,"height":800,"fps":60,"identity_path":"unused",
+            "carlife_source":true,"head_unit_profile":"bmw_id85","independent_navigation_audio":true,
+        });
+        let bmw_nav: EngineConfig = serde_json::from_value(base.clone()).unwrap();
+        let bmw_input = session_auxiliary_input(&bmw_nav);
+        assert!(bmw_input.box_navigation);
+        assert!(bmw_input.retains_navigation(), "keep zero-PCM, silence release, route-end, and call guards");
+        assert!(bmw_input.box_prompt_teardown, "BMW iD8.5 must use receiver duck/unduck + per-prompt teardown");
+
+        let mut generic = base.clone();
+        generic["head_unit_profile"] = serde_json::json!("generic");
+        let generic_input = session_auxiliary_input(&serde_json::from_value(generic).unwrap());
+        assert!(!generic_input.box_navigation);
+        assert!(generic_input.retains_navigation());
+        assert!(!generic_input.box_prompt_teardown);
+
+        let mut bmw_mixed = base;
+        bmw_mixed["independent_navigation_audio"] = serde_json::json!(false);
+        let mixed_input = session_auxiliary_input(&serde_json::from_value(bmw_mixed).unwrap());
+        assert!(!mixed_input.box_navigation);
+        assert!(mixed_input.retains_navigation());
+        assert!(!mixed_input.box_prompt_teardown);
     }
 
     #[test]

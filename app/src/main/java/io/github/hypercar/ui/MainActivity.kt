@@ -16,6 +16,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -90,8 +91,6 @@ import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
-import io.github.hypercar.settings.ProjectionTarget
-import io.github.hypercar.yadea.YadeaProjectionService
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -271,14 +270,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         session.copy(link = connected.copy(carName = nameProfile.displayText(context).label))
     } else session
     val discoveryOffer by ReconnectDiscoverability.bmwInvitationOffer.collectAsStateWithLifecycle()
-    val dashboardState by YadeaProjectionService.sessionState.collectAsStateWithLifecycle()
-    val yadea = when (val link = dashboardState.link) {
-        is LinkState.Connected -> dashboardState.copy(link = link.copy(carName = stringResource(R.string.status_yadea)))
-        else -> dashboardState
-    }
-    val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
-    val showingYadea = target == ProjectionTarget.Yadea || yadea.active
-    val currentLink = if (showingYadea) yadea.link else snapshot.link
+    val currentLink = snapshot.link
     val projectionBusy = currentLink is LinkState.Connected || currentLink is LinkState.Negotiating ||
         currentLink is LinkState.Stopping
     val visibleConnectionAttempt = snapshot.connectionAttemptId
@@ -341,8 +333,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     LaunchedEffect(resumedOnce) {
         if (!resumedOnce || AppPermissions.wasPrompted(context)) return@LaunchedEffect
         AppPermissions.markPrompted(context)
-        val all = AppPermissions.missingForPermissionSetup(context,
-            !showingYadea && SettingsStore.carSourceSelected && SettingsStore.carSource == "car_ui")
+        val all = AppPermissions.missingForPermissionSetup(context, false)
         if (all.isEmpty()) return@LaunchedEffect
         delay(300)
         permissionLauncher.launch(all)
@@ -352,8 +343,6 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         val perms = AppPermissions.perms(group)
         if (perms.isNotEmpty()) permissionLauncher.launch(perms)
     }
-
-    UpdateDialogs()
 
     val navItems = tabs.map { tab ->
         LiquidGlassNavItem(label = stringResource(tab.title), icon = tab.icon)
@@ -391,9 +380,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                                 label = "tab-crossfade",
                             ) { tab ->
                                 when (tab) {
-                                    AppTab.Home -> if (showingYadea) {
-                                        io.github.hypercar.ui.screens.YadeaHomeScreen(startup, yadea)
-                                    } else HomeScreen(
+                                    AppTab.Home -> HomeScreen(
                                         startup = startup,
                                         onRefreshSetup = { permVersion++ },
                                         snapshot = snapshot,
@@ -465,6 +452,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
  */
 @Composable
 private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
+    val palette = io.github.hypercar.ui.theme.LocalAppPalette.current
     val dotColor = when (link) {
         is LinkState.Connected -> MintGreen
         is LinkState.Negotiating -> ElectricCyan
@@ -472,51 +460,61 @@ private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
         is LinkState.Stopping -> AmberWarning
         is LinkState.Idle -> TextSecondary
     }
-    val carAbbreviation = (link as? LinkState.Connected)?.carName
-        ?.uppercase()
-        ?.take(4)
-        ?: when (link) {
-            is LinkState.Negotiating -> stringResource(R.string.phone_negotiating)
-            is LinkState.Failed -> stringResource(R.string.phone_connection_failed)
-            is LinkState.Stopping -> stringResource(R.string.phone_disconnecting_status)
-            else -> stringResource(R.string.phone_standby)
-        }
+    val statusText = when (link) {
+        is LinkState.Connected -> link.carName
+        is LinkState.Negotiating -> stringResource(R.string.phone_negotiating)
+        is LinkState.Failed -> stringResource(R.string.phone_connection_failed)
+        is LinkState.Stopping -> stringResource(R.string.phone_disconnecting_status)
+        is LinkState.Idle -> stringResource(R.string.phone_standby)
+    }
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(DeepSpace.copy(alpha = 0.24f))
+            .background(Color.Transparent)
             .windowInsetsPadding(WindowInsets.statusBars)
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .background(dotColor, CircleShape),
-        )
-        Spacer(modifier = Modifier.width(10.dp))
         Text(
             text = "HyperCar",
-            style = MaterialTheme.typography.titleSmall.copy(
-                letterSpacing = 2.sp,
-                fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
             ),
             color = TextPrimary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(2f),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = carAbbreviation,
-            style = MaterialTheme.typography.labelSmall,
-            color = TextSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.End,
             modifier = Modifier.weight(1f),
         )
+        Spacer(modifier = Modifier.width(12.dp))
+        Row(
+            modifier = Modifier
+                .background(
+                    if (palette.dark) Color(0x8A172030) else Color(0xC8FFFFFF),
+                    CircleShape,
+                )
+                .border(
+                    1.dp,
+                    if (palette.dark) Color(0x40A9C4F5) else Color(0xDCFFFFFF),
+                    CircleShape,
+                )
+                .padding(horizontal = 11.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .background(dotColor, CircleShape),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (link is LinkState.Idle) TextSecondary else TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

@@ -32,6 +32,8 @@ internal data class PairedReceiver(val mac: String, val protocolName: String, va
 object SettingsStore {
     const val DEFAULT_VIDEO_WIDTH = 1920
     const val DEFAULT_VIDEO_HEIGHT = 1080
+    const val BMW_ID85_DEFAULT_VIDEO_WIDTH = 2736
+    const val BMW_ID85_DEFAULT_VIDEO_HEIGHT = 800
 
 
     @Volatile
@@ -43,10 +45,20 @@ object SettingsStore {
             synchronized(this) {
                 if (prefs == null) {
                     prefs = context.applicationContext.getSharedPreferences("hypercar_settings", Context.MODE_PRIVATE).also {
+                        val edit = it.edit()
+                        var changed = false
                         // Retired Wi-Fi experiments must not survive an upgrade as saved opt-ins.
                         if (it.contains("proactive_wifi_reconnect") || it.contains("proactive_wifi_session")) {
-                            it.edit().remove("proactive_wifi_reconnect").remove("proactive_wifi_session").apply()
+                            edit.remove("proactive_wifi_reconnect").remove("proactive_wifi_session")
+                            changed = true
                         }
+                        // Pure BMW M2 private edition hides Yadea UI; auto-migrate legacy yadea target back to CarPlay
+                        // so upgraded installs can never be locked out of connecting.
+                        if (it.getString("projection_target", null) == "yadea") {
+                            edit.putString("projection_target", "carplay")
+                            changed = true
+                        }
+                        if (changed) edit.apply()
                     }
                 }
             }
@@ -363,6 +375,28 @@ object SettingsStore {
         get() = p().getInt(KEY_HEIGHT, DEFAULT_VIDEO_HEIGHT)
         set(v) = p().edit().putInt(KEY_HEIGHT, v.coerceAtLeast(2)).apply()
 
+    fun defaultVideoSize(profileId: String = headUnitProfileId): Pair<Int, Int> =
+        if (profileId == io.github.hypercar.headunit.HeadUnitProfiles.BMW_ID85.id) {
+            BMW_ID85_DEFAULT_VIDEO_WIDTH to BMW_ID85_DEFAULT_VIDEO_HEIGHT
+        } else {
+            DEFAULT_VIDEO_WIDTH to DEFAULT_VIDEO_HEIGHT
+        }
+
+    val hasCustomVideoSize: Boolean
+        get() = p().contains(KEY_WIDTH) || p().contains(KEY_HEIGHT)
+
+    fun effectiveFallbackVideoSize(profileId: String = headUnitProfileId): Pair<Int, Int> {
+        val (defW, defH) = defaultVideoSize(profileId)
+        return p().getInt(KEY_WIDTH, defW) to p().getInt(KEY_HEIGHT, defH)
+    }
+
+    val effectiveFallbackVideoSize: Pair<Int, Int>
+        get() = effectiveFallbackVideoSize(headUnitProfileId)
+
+    fun resetVideoSize() {
+        p().edit().remove(KEY_WIDTH).remove(KEY_HEIGHT).apply()
+    }
+
     var videoCodec: String
         get() = VideoCodecPolicy.storedPreference(p().getString("video_codec", null))
         set(v) = p().edit().putString("video_codec", if (v == "hevc") "hevc" else "h264").apply()
@@ -415,7 +449,7 @@ object SettingsStore {
         get() {
             // 有 /info 时用它；没有 /info 才回退设置。编码画布与引擎必须同源，
             // 但最终比例要跟车机实际 viewport 一致，否则接收端会横向压缩。
-            val viewport = receiverViewport ?: (videoWidth to videoHeight)
+            val viewport = receiverViewport ?: effectiveFallbackVideoSize
             return VideoEncodingPlan.fit(viewport.first, viewport.second, videoFps).withReceiverMaxFps(receiverMaxFps)
         }
 
@@ -612,8 +646,8 @@ object SettingsStore {
         airplayPort: Int,
         deviceBluetoothMac: String,
         identityPath: String,
-        width: Int = videoWidth,
-        height: Int = videoHeight,
+        width: Int = -1,
+        height: Int = -1,
         receiverBluetoothMac: String? = null,
         carWithSource: Boolean = carLifeMode,
         receiverModel: String? = null,
@@ -629,12 +663,15 @@ object SettingsStore {
         // 屏幕推送分辨率（与视频编码一致）。真车 /info 有尺寸时仍优先 /info。
         val profile = headUnitProfile.connectionPolicy()
         val selectedProfileId = profile.id
+        val fallbackSize = effectiveFallbackVideoSize(selectedProfileId)
+        val effectiveWidth = if (width > 0) width else fallbackSize.first
+        val effectiveHeight = if (height > 0) height else fallbackSize.second
         val m2ProHandoff = io.github.hypercar.headunit.ReceiverCompatibility.useM2ProHandoff(
             selectedProfileId, bondedReceiverName,
         )
         val profileTouch = profile.touchDisplay
-        val fallbackW = width.coerceAtLeast(2) / 2 * 2
-        val fallbackH = height.coerceAtLeast(2) / 2 * 2
+        val fallbackW = effectiveWidth.coerceAtLeast(2) / 2 * 2
+        val fallbackH = effectiveHeight.coerceAtLeast(2) / 2 * 2
         val (tdW, tdH) = profileTouch
             ?.split('x', 'X')
             ?.takeIf { it.size == 2 }
@@ -642,8 +679,8 @@ object SettingsStore {
             ?.takeIf { it.first > 0 && it.second > 0 }
             ?: (fallbackW to fallbackH)
         val plan = VideoEncodingPlan.fit(
-            (receiverViewport?.first ?: width),
-            (receiverViewport?.second ?: height),
+            (receiverViewport?.first ?: effectiveWidth),
+            (receiverViewport?.second ?: effectiveHeight),
             videoFps,
         )
         return buildString {

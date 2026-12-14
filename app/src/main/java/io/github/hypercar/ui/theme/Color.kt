@@ -27,20 +27,42 @@ data class AppPalette(
 )
 
 val DarkAppPalette = AppPalette(
-    true, Color(0xFF05070C), Color(0xB3101826), Color(0xFF1E2A3A),
-    Color(0xFF00E5FF), Color(0xFF7C4DFF), Color(0xFF00FFA3), Color(0xFFFFB300),
-    Color(0xFFFF5252), Color(0xFFE8F1F8), Color(0xFF7C8DA0), Color(0xFF02040A),
-    Color(0xFF0B1220), Color(0xF2080D16), Color(0xB303060B),
+    dark = true,
+    background = Color(0xFF0A0E16),
+    panel = Color(0xFF151C28),
+    outline = Color(0xFF2B3548),
+    accent = Color(0xFF5E9BFF),
+    secondary = Color(0xFF3E7BFA),
+    success = Color(0xFF34C38F),
+    warning = Color(0xFFE6A23C),
+    error = Color(0xFFF06565),
+    text = Color(0xFFF1F4F9),
+    secondaryText = Color(0xFF96A3B8),
+    onAccent = Color(0xFF080C14),
+    inset = Color(0xFF1C2535),
+    navigation = Color(0xFF121824),
+    scrim = Color(0xBA060910),
 )
 
 val LightAppPalette = AppPalette(
-    false, Color(0xFFF3F4F7), Color.White, Color(0xFFDFE2E8),
-    Color(0xFF1265E8), Color(0xFF1265E8), Color(0xFF117854), Color(0xFF956000),
-    Color(0xFFC9343A), Color(0xFF1C1D22), Color(0xFF606571), Color.White,
-    Color(0xFFECEEF3), Color.White, Color(0x99000000),
+    dark = false,
+    background = Color(0xFFF1F4F9),
+    panel = Color.White,
+    outline = Color(0xFFD9E1EE),
+    accent = Color(0xFF1459D1),
+    secondary = Color(0xFF2B6DE0),
+    success = Color(0xFF0F7652),
+    warning = Color(0xFF945B00),
+    error = Color(0xFFC42B31),
+    text = Color(0xFF131720),
+    secondaryText = Color(0xFF545F71),
+    onAccent = Color.White,
+    inset = Color(0xFFEAF0F8),
+    navigation = Color.White,
+    scrim = Color(0x8A101622),
 )
 
-val LocalAppPalette = staticCompositionLocalOf { DarkAppPalette }
+val LocalAppPalette = staticCompositionLocalOf { LightAppPalette }
 
 // Preserve the existing component API while resolving colors per composition.
 val DeepSpace: Color

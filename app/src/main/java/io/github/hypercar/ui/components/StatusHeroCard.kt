@@ -170,11 +170,11 @@ fun StatusHeroCard(
                     ),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .size(48.dp)
+                        .size(44.dp)
                         .liquidSurface(
-                            24.dp,
-                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.14f) else StrokeGlass.copy(alpha = 0.35f),
-                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.56f) else StrokeGlass,
+                            22.dp,
+                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.16f) else io.github.hypercar.ui.theme.SurfaceInset.copy(alpha = 0.72f),
+                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.50f) else StrokeGlass,
                         )
                         .semantics { stateDescription = toggleState },
                 ) {
@@ -351,7 +351,7 @@ private fun HeroGlyph(link: LinkState, badgeKey: String, profileLabel: String) {
         when (link) {
             is LinkState.Idle -> IdleGlyph(badgeKey, profileLabel)
             is LinkState.Negotiating -> ArcGlyph(
-                colors = listOf(ElectricCyan, NebulaViolet, ElectricCyan),
+                colors = listOf(ElectricCyan, ElectricCyan.copy(alpha = 0.25f), ElectricCyan),
                 centerIcon = Icons.Rounded.Bluetooth,
                 centerTint = ElectricCyan,
             )
@@ -447,18 +447,13 @@ private fun ArcGlyph(
 @Composable
 private fun ConnectedGlyph() {
     val success = MintGreen
-    val accent = ElectricCyan
 
     Canvas(modifier = Modifier.size(88.dp)) {
-        drawCircle(
-            brush = Brush.linearGradient(
-                listOf(success.copy(alpha = 0.24f), accent.copy(alpha = 0.10f)),
-            ),
-        )
+        drawCircle(color = success.copy(alpha = 0.12f))
     }
     Canvas(modifier = Modifier.size(88.dp)) {
         drawCircle(
-            color = success.copy(alpha = 0.55f),
+            color = success.copy(alpha = 0.42f),
             radius = size.minDimension / 2f - 1.dp.toPx(),
             style = Stroke(width = 1.5.dp.toPx()),
         )
@@ -467,25 +462,20 @@ private fun ConnectedGlyph() {
         imageVector = Icons.Rounded.Check,
         contentDescription = stringResource(R.string.phone_connected),
         tint = success,
-        modifier = Modifier.size(44.dp),
+        modifier = Modifier.size(40.dp),
     )
 }
 
 @Composable
 private fun FailedGlyph() {
     val error = CoralError
-    val warning = AmberWarning
 
     Canvas(modifier = Modifier.size(88.dp)) {
-        drawCircle(
-            brush = Brush.linearGradient(
-                listOf(error.copy(alpha = 0.22f), warning.copy(alpha = 0.10f)),
-            ),
-        )
+        drawCircle(color = error.copy(alpha = 0.12f))
     }
     Canvas(modifier = Modifier.size(88.dp)) {
         drawCircle(
-            color = error.copy(alpha = 0.55f),
+            color = error.copy(alpha = 0.42f),
             radius = size.minDimension / 2f - 1.dp.toPx(),
             style = Stroke(width = 1.5.dp.toPx()),
         )
@@ -494,7 +484,7 @@ private fun FailedGlyph() {
         imageVector = Icons.Rounded.Warning,
         contentDescription = stringResource(R.string.phone_failed),
         tint = error,
-        modifier = Modifier.size(40.dp),
+        modifier = Modifier.size(38.dp),
     )
 }
 

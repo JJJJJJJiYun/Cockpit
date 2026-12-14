@@ -96,22 +96,37 @@ private fun StatChip(
     onClick: (() -> Unit)? = null,
     valueStyle: TextStyle = MonoMetric,
 ) {
+    val palette = io.github.hypercar.ui.theme.LocalAppPalette.current
+    val chipTint = if (palette.dark) Color(0x661E2738) else Color(0x99F3F7FD)
+    val chipRim = if (palette.dark) Color(0x36FFFFFF) else Color(0xCCFFFFFF)
     Row(
         modifier = modifier
-            .heightIn(min = 52.dp)
-            .liquidSurface(16.dp, SurfaceInset.copy(alpha = 0.58f), accent.copy(alpha = 0.24f))
+            .heightIn(min = 54.dp)
+            .liquidSurface(16.dp, chipTint, chipRim)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .padding(horizontal = 11.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (leadingIcon != null) {
-            Icon(
-                imageVector = leadingIcon,
-                contentDescription = null,
-                tint = accent,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
+            androidx.compose.foundation.layout.Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .liquidSurface(
+                        radius = 100.dp,
+                        tint = accent.copy(alpha = if (palette.dark) 0.16f else 0.12f),
+                        rim = accent.copy(alpha = 0.28f),
+                        refract = false,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Spacer(modifier = Modifier.width(9.dp))
         } else {
             StatusDot(color = accent)
             Spacer(modifier = Modifier.width(8.dp))
@@ -126,7 +141,7 @@ private fun StatChip(
             Text(
                 text = value,
                 style = valueStyle,
-                color = accent,
+                color = if (accent == TextSecondary) TextSecondary else palette.text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

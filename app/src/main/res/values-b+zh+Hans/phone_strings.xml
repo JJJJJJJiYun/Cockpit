@@ -121,7 +121,15 @@
     <string name="phone_later">"稍后"</string>
     <string name="phone_disconnecting_status">"断开中"</string>
     <string name="phone_hypercar_logo">"HyperCar 标志"</string>
-    <string name="phone_about_summary">"Android 无线 CarPlay 互联\n支持自绘界面与 CarWith"</string>
+    <string name="phone_about_summary">"BMW M2 · OPPO Car+ 专属纯净版"</string>
+    <string name="phone_about_edition_section">"专属配置"</string>
+    <string name="phone_about_vehicle">"适配车型"</string>
+    <string name="phone_about_channel">"投屏链路"</string>
+    <string name="phone_about_distribution">"运行模式"</string>
+    <string name="phone_about_distribution_value">"本地离线纯净版"</string>
+    <string name="phone_oppo_carplus_section">"OPPO Car+ 专属护航"</string>
+    <string name="phone_oppo_carplus_enable_button">"启用 OPPO Car+ 投屏源"</string>
+    <string name="phone_oppo_carplus_active_hint">"当前已锁定 OPPO Car+ 画面链路，仪表地图、HUD 导航与 ColorOS 17 护航均已接入。"</string>
     <string name="phone_version">"版本"</string>
     <string name="phone_installed_version_label">"当前版本"</string>
     <string name="phone_core">"核心层"</string>
@@ -250,19 +258,19 @@
     <string name="phone_appearance">"主题与外观"</string>
     <string name="phone_back">"‹ 返回"</string>
     <string name="phone_choose_a_setting">"选择要调整的功能"</string>
-    <string name="phone_car_settings_summary">"车机型号、目标设备与上车自动连接"</string>
-    <string name="phone_display_settings_summary">"画面来源、音频格式与显示参数"</string>
+    <string name="phone_car_settings_summary">"上车自动连接、BMW M2 档案与目标蓝牙车机"</string>
+    <string name="phone_display_settings_summary">"OPPO Car+ 护航、音频格式与显示参数"</string>
     <string name="phone_selected_apps_count">"仅对自绘车机 UI 生效 · 已选 %1$s 个"</string>
-    <string name="phone_appearance_settings_summary">"跟随系统、液态玻璃浅色与深色"</string>
+    <string name="phone_appearance_settings_summary">"跟随系统、高对比液态玻璃浅色与深色"</string>
     <string name="phone_permission_settings_summary">"系统权限、后台运行与 Shizuku 授权"</string>
-    <string name="phone_advanced_settings_summary">"启动时检查更新、手动蓝牙地址与配对重置"</string>
+    <string name="phone_advanced_settings_summary">"本机蓝牙地址与车机配对重置"</string>
     <string name="phone_theme_mode">"主题模式"</string>
     <string name="phone_theme_takes_effect">"跟随手机系统自动切换；手动选择即时生效。"</string>
     <string name="phone_phone_theme_hint">"仅改变 App 的主题风格，车机主题请在车机中设置。"</string>
     <string name="phone_current_theme_dark">"当前：液态玻璃深色"</string>
     <string name="phone_current_theme_light">"当前：液态玻璃浅色"</string>
-    <string name="phone_dark_theme_palette">"深空背景 · 青色强调 · 玻璃卡片"</string>
-    <string name="phone_light_theme_palette">"浅色背景 · 蓝色强调 · 玻璃卡片"</string>
+    <string name="phone_dark_theme_palette">"黑曜石光场 · 钴蓝强调 · 曲面折射玻璃卡片"</string>
+    <string name="phone_light_theme_palette">"冰白光场 · 钴蓝强调 · 曲面折射高对比玻璃卡片"</string>
     <string name="phone_shizuku_ready">"已就绪"</string>
     <string name="phone_running_authorization_required">"已运行 · 待授权"</string>
     <string name="phone_installed_stopped">"已安装 · 未启动"</string>
@@ -342,7 +350,7 @@
     <string name="phone_clear_all">"清除全部"</string>
     <string name="phone_clear_this_head_unit">"清除该车机"</string>
     <string name="phone_resolution_and_frame_rate">"分辨率与帧率"</string>
-    <string name="phone_fallback_resolution_hint">"优先使用车机上报的分辨率，无上报时使用以下兜底值。默认 1920×1080，下次连接生效。"</string>
+    <string name="phone_fallback_resolution_hint">"优先使用车机上报的分辨率，无上报时使用以下兜底值。默认 %1$s，下次连接生效。"</string>
     <string name="phone_width">"宽"</string>
     <string name="phone_height">"高"</string>
     <string name="phone_restore_defaults">"恢复默认"</string>
@@ -479,4 +487,5 @@
     <string name="phone_coloros_shizuku_tip">在 ColorOS 上，请先启动 Shizuku 并授权 HyperCar，以便检测 Shell 能力。</string>
     <string name="phone_bmw_id85_mac_warning">未获取本机蓝牙 MAC，可能影响首次连接或重连宝马 ID8.5。请授权 Shizuku 或手动填写本机蓝牙 MAC。</string>
     <string name="phone_resolution_preset_bmw_wide">1920×720 宝马宽屏</string>
+    <string name="phone_resolution_preset_bmw_m2">2736×800 BMW M2</string>
 </resources>

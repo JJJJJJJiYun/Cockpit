@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import io.github.hypercar.headunit.HeadUnitProfile
 import io.github.hypercar.headunit.HeadUnitProfiles
 import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -65,6 +66,56 @@ class SettingsEngineConfigTest {
                 assertFalse(profile.id, config(profile, gateway = true))
                 assertFalse(profile.id, config(profile, gateway = true, system = true))
             }
+        } finally {
+            prefs.set(SettingsStore, original)
+        }
+    }
+
+    @Test fun bmwId85DefaultAndFallbackResolutionMatchNativeCanvas() {
+        val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
+        val original = prefs.get(SettingsStore)
+        val stored = mutableMapOf<String, Any>()
+        try {
+            prefs.set(SettingsStore, Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
+                when (method.name) {
+                    "contains" -> stored.containsKey(args[0] as String)
+                    "getInt" -> (stored[args[0] as String] as? Int) ?: args[1]
+                    "getString" -> (stored[args[0] as String] as? String) ?: args[1]
+                    "getBoolean", "getStringSet" -> args[1]
+                    else -> error("Unexpected preference call: ${method.name}")
+                }
+            })
+            assertEquals(2736 to 800, SettingsStore.defaultVideoSize(HeadUnitProfiles.BMW_ID85.id))
+            assertEquals(1920 to 1080, SettingsStore.defaultVideoSize(HeadUnitProfiles.GENERIC.id))
+            assertFalse(SettingsStore.hasCustomVideoSize)
+            assertEquals(2736 to 800, SettingsStore.effectiveFallbackVideoSize)
+
+            val bmwJson = JSONObject(SettingsStore.engineConfigJson(
+                "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity",
+                headUnitProfile = HeadUnitProfiles.BMW_ID85, carWithSource = true,
+            ))
+            assertEquals(2736, bmwJson.getInt("width"))
+            assertEquals(800, bmwJson.getInt("height"))
+            assertEquals(2736, bmwJson.getInt("touch_display_w"))
+            assertEquals(800, bmwJson.getInt("touch_display_h"))
+
+            val genericJson = JSONObject(SettingsStore.engineConfigJson(
+                "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity",
+                headUnitProfile = HeadUnitProfiles.GENERIC, carWithSource = true,
+            ))
+            assertEquals(1920, genericJson.getInt("width"))
+            assertEquals(1080, genericJson.getInt("height"))
+
+            // Single-dimension override keeps BMW M2 height default (800) instead of generic 1080.
+            stored["video_width"] = 2560
+            assertTrue(SettingsStore.hasCustomVideoSize)
+            assertEquals(2560 to 800, SettingsStore.effectiveFallbackVideoSize)
+
+            // Explicit manual 1920x1080 stays distinct from untouched default.
+            stored["video_width"] = 1920
+            stored["video_height"] = 1080
+            assertTrue(SettingsStore.hasCustomVideoSize)
+            assertEquals(1920 to 1080, SettingsStore.effectiveFallbackVideoSize)
         } finally {
             prefs.set(SettingsStore, original)
         }

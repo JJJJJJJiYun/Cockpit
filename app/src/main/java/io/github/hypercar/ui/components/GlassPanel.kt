@@ -47,56 +47,52 @@ fun Modifier.glassPanel(
 ): Modifier {
     val glass = LocalGlass.current
     val dark = LocalAppPalette.current.dark
-    val glowPaint = remember {
-        Paint().apply {
-            style = Paint.Style.STROKE
-            strokeJoin = Paint.Join.ROUND
-            strokeCap = Paint.Cap.ROUND
+    val rim = if (glow) {
+        glowColor.copy(alpha = if (dark) 0.56f else 0.44f)
+    } else {
+        glass.strokeColor
+    }
+    val shadowPaint = remember(dark) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = (if (dark) Color(0x48000000) else Color(0x18122444)).toArgb()
         }
     }
-    val glowModifier = if (glow && dark) {
-        Modifier.drawWithCache {
-            val strokeWidthPx = 2.dp.toPx()
-            val radiusPx = cornerRadius.toPx()
-            glowPaint.strokeWidth = strokeWidthPx
-            glowPaint.maskFilter = BlurMaskFilter(radiusPx * 1.25f, BlurMaskFilter.Blur.NORMAL)
-            // android.graphics.Paint.color 是 ARGB Int，需把 Compose Color 转过去
-            glowPaint.color = glowColor.copy(alpha = 0.28f).toArgb()
-            onDrawBehind {
-                // 带 BlurMaskFilter 的辉光必须走 nativeCanvas（Compose 的 drawRoundRect 不接 Paint）
-                drawIntoCanvas { canvas ->
-                    val inset = strokeWidthPx / 2f
-                    val rect = RectF(
-                        inset,
-                        inset,
-                        size.width - inset,
-                        size.height - inset,
-                    )
-                    canvas.nativeCanvas.drawRoundRect(rect, radiusPx, radiusPx, glowPaint)
-                }
+    val elevationShadow = Modifier.drawWithCache {
+        val insetX = 2.dp.toPx()
+        val blur = if (dark) 16.dp.toPx() else 18.dp.toPx()
+        val canDraw = size.width > insetX * 2f && size.height > 0f && blur > 0f
+        val radiusPx = minOf(cornerRadius.toPx(), size.minDimension / 2f).coerceAtLeast(0f)
+        val dy = if (dark) 6.dp.toPx() else 8.dp.toPx()
+        if (canDraw) {
+            shadowPaint.maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.OUTER)
+        }
+        val rect = RectF(insetX, dy, size.width - insetX, size.height + dy * 0.4f)
+        onDrawBehind {
+            if (!canDraw || rect.width() <= 0f || rect.height() <= 0f) return@onDrawBehind
+            drawIntoCanvas { canvas ->
+                canvas.nativeCanvas.drawRoundRect(rect, radiusPx, radiusPx, shadowPaint)
             }
         }
-    } else {
-        Modifier
     }
     return this
-        .then(glowModifier)
+        .then(elevationShadow)
         .liquidSurface(
             radius = cornerRadius,
             tint = glass.panelTint,
-            rim = glass.strokeColor,
+            rim = rim,
             stroke = glass.strokeWidth,
         )
 }
 
-/** 玻璃拟态卡片：半透背景 + 1px 描边 + 圆角 20dp + 可选辉光，内容统一 20dp 内边距。 */
+/** 液态玻璃卡片：半透磨砂 + AGSL 曲面边缘折射 + 方向性高光描边 + 柔和悬浮投影。 */
 @Composable
 fun GlassPanel(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = LocalGlass.current.cornerRadius,
     glow: Boolean = false,
     glowColor: Color = LocalGlass.current.glowColor,
-    contentPadding: PaddingValues = PaddingValues(20.dp),
+    contentPadding: PaddingValues = PaddingValues(18.dp),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(
@@ -111,17 +107,14 @@ fun GlassPanel(
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text,
-        style = MaterialTheme.typography.labelLarge,
-        color = ElectricCyan.copy(alpha = 0.85f),
-        modifier = modifier.padding(start = 4.dp, top = 4.dp),
+        style = MaterialTheme.typography.labelMedium,
+        color = LocalAppPalette.current.secondaryText,
+        modifier = modifier.padding(start = 6.dp, top = 4.dp),
     )
 }
 
 /**
- * 胶囊按钮（主按钮全宽 52dp，最小触达 44dp）：
- * [filled] = true 电光青实心；false 描边（用于停止 / 断开等次要动作）。
- *
- * 实心按钮使用主题的强调色前景，描边按钮保留各自的文字颜色。
+ * 液态玻璃胶囊按钮（全胶囊圆角 + 顶部弯月面高光 + 半透磨砂次要态）。
  */
 @Composable
 fun CapsuleButton(
@@ -134,10 +127,6 @@ fun CapsuleButton(
     contentColor: Color = Color.Unspecified,
     borderColor: Color = ElectricCyan,
     leadingIcon: ImageVector? = null,
-    /**
-     * 左右内边距。默认 20dp；**四等分一行的窄按钮要传小值**
-     * （20dp × 2 + 图标 + 两个汉字会超宽，系统把最后一个字吞掉，2026-10-25 诊断页截图）。
-     */
     horizontalPadding: Dp = 20.dp,
 ) {
     val palette = LocalAppPalette.current
@@ -146,16 +135,25 @@ fun CapsuleButton(
     } else {
         contentColor
     }
-    val tint = resolvedContent.copy(alpha = if (enabled) 1f else 0.4f)
-    val borderTint = borderColor.copy(alpha = if (enabled) borderColor.alpha else borderColor.alpha * 0.4f)
+    val tint = resolvedContent.copy(alpha = if (enabled) 1f else 0.42f)
+    val effectiveBorder = if (filled) {
+        Color.White.copy(alpha = if (palette.dark) 0.28f else 0.55f)
+    } else {
+        borderColor.copy(alpha = if (enabled) (borderColor.alpha.coerceAtLeast(0.42f)) else 0.22f)
+    }
+    val fillTint = if (filled) {
+        containerColor.copy(alpha = if (enabled) 0.90f else 0.34f)
+    } else {
+        if (palette.dark) Color(0x521B2436) else Color(0xB8FFFFFF)
+    }
     Row(
         modifier = modifier
-            .heightIn(min = 52.dp)
+            .heightIn(min = 50.dp)
             .liquidSurface(
                 radius = 100.dp,
-                tint = if (filled) containerColor.copy(alpha = if (enabled) 0.94f else 0.32f)
-                    else borderTint.copy(alpha = borderTint.alpha * 0.09f),
-                rim = borderTint,
+                tint = fillTint,
+                rim = effectiveBorder,
+                stroke = 1.dp,
             )
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = horizontalPadding),

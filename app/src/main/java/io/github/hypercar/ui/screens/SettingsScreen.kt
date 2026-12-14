@@ -116,7 +116,6 @@ import io.github.hypercar.ui.theme.StrokeGlass
 import io.github.hypercar.ui.theme.SurfaceInset
 import io.github.hypercar.ui.theme.TextPrimary
 import io.github.hypercar.ui.theme.TextSecondary
-import io.github.hypercar.update.UpdateCenter
 
 /**
  * 分辨率预设（**兜底用**）。实际分辨率以车机 `/info` 回报为准，手机回报实际
@@ -153,12 +152,14 @@ fun SettingsScreen(
     var pageName by rememberSaveable { mutableStateOf(SettingsPage.Main.name) }
     var electricProfile by rememberSaveable { mutableStateOf(ElectricVehicleProfile.Yadea.name) }
     val pickerState = rememberSaveableStateHolder()
-    var showProjectionApps by rememberSaveable { mutableStateOf(false) }
     val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
     val developerMode = remember(SettingsRevision.value) { SettingsStore.developerModeEnabled }
     val developerMenuVisible = remember(SettingsRevision.value) { SettingsStore.developerMenuVisible }
     val page = SettingsPage.entries.firstOrNull {
-        it.name == pageName && (it != SettingsPage.Developer || developerMenuVisible)
+        it.name == pageName &&
+            it != SettingsPage.HeadUnitPicker &&
+            it != SettingsPage.ElectricVehicle &&
+            (it != SettingsPage.Developer || developerMenuVisible)
     } ?: SettingsPage.Main
     fun open(destination: SettingsPage) { pageName = destination.name }
     BackHandler(enabled = page != SettingsPage.Main && page != SettingsPage.HeadUnitPicker) { open(page.parent) }
@@ -197,28 +198,23 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall)
                         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
                             SettingsMenuItem(stringResource(R.string.phone_my_head_unit), stringResource(R.string.phone_car_settings_summary)) { open(SettingsPage.Car) }
-                            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+                            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
                             SettingsMenuItem(stringResource(R.string.phone_display_and_sound), stringResource(R.string.phone_display_settings_summary)) { open(SettingsPage.Display) }
-                            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                            SettingsMenuItem(stringResource(R.string.phone_projection_apps), stringResource(R.string.phone_selected_apps_count, CarUiSettings.projectionPackages.size)) {
-                                showProjectionApps = true
-                            }
-                            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+                            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
                             SettingsMenuItem(stringResource(R.string.phone_appearance), stringResource(R.string.phone_appearance_settings_summary)) { open(SettingsPage.Appearance) }
-                            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+                            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
                             SettingsMenuItem(stringResource(R.string.phone_permissions_and_background), stringResource(R.string.phone_permission_settings_summary)) { open(SettingsPage.Permissions) }
-                            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+                            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
                             SettingsMenuItem(stringResource(R.string.phone_advanced_settings), stringResource(R.string.phone_advanced_settings_summary)) { open(SettingsPage.Advanced) }
                             if (developerMenuVisible) {
-                                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+                                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
                                 SettingsMenuItem(stringResource(R.string.phone_developer_menu)) { open(SettingsPage.Developer) }
                             }
                         }
                     }
                     SettingsPage.Car -> {
                         AutoConnectSection(startup)
-                        HeadUnitSection(target = target, connected = linkConnected && target == ProjectionTarget.CarPlay,
-                            onOpenPicker = { open(SettingsPage.HeadUnitPicker) })
+                        HeadUnitSection(target = target, connected = linkConnected, onOpenPicker = null)
                         TargetCarSection()
                     }
                     SettingsPage.ElectricVehicle -> when (ElectricVehicleProfile.entries.firstOrNull { it.name == electricProfile }
@@ -227,7 +223,7 @@ fun SettingsScreen(
                     }
                     SettingsPage.Display -> {
                         CarSourceSection(startup, onRefreshSetup, connected = linkConnected,
-                            title = stringResource(R.string.phone_projection_source), compact = true)
+                            title = stringResource(R.string.phone_oppo_carplus_section), compact = true)
                         AudioSection()
                         ResolutionSection()
                         ScreenResourceSection()
@@ -238,19 +234,6 @@ fun SettingsScreen(
                     }
                     SettingsPage.Appearance -> AppearanceSection()
                     SettingsPage.Advanced -> {
-                        val context = LocalContext.current
-                        var autoCheck by remember { mutableStateOf(UpdateCenter.startupEnabled(context)) }
-                        GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
-                            SwitchRow(
-                                title = stringResource(R.string.phone_update_on_start),
-                                subtitle = stringResource(R.string.phone_update_on_start_hint),
-                                checked = autoCheck,
-                                onCheckedChange = {
-                                    UpdateCenter.setStartupEnabled(context, it)
-                                    autoCheck = it
-                                },
-                            )
-                        }
                         IdentitySection(startup.shizukuReady)
                         ResetPairingSection()
                         if (developerMode) {
@@ -273,9 +256,6 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp + LocalFloatingNavBarClearance.current))
             }
         }
-    }
-    if (page == SettingsPage.Main && showProjectionApps) {
-        ProjectionAppsDialog { showProjectionApps = false }
     }
 }
 
@@ -324,7 +304,7 @@ private fun SettingsMenuItem(title: String, description: String? = null, onClick
             }
         }
         Spacer(Modifier.width(12.dp))
-        Text("›", color = ElectricCyan, style = MaterialTheme.typography.titleLarge)
+        Text("›", color = TextSecondary, style = MaterialTheme.typography.titleLarge)
     }
 }
 
@@ -1182,8 +1162,10 @@ private fun DialogTextField(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ResolutionSection() {
-    var widthText by rememberSaveable { mutableStateOf(SettingsStore.videoWidth.toString()) }
-    var heightText by rememberSaveable { mutableStateOf(SettingsStore.videoHeight.toString()) }
+    val defaultSize = SettingsStore.defaultVideoSize()
+    val initialSize = remember { SettingsStore.effectiveFallbackVideoSize }
+    var widthText by rememberSaveable { mutableStateOf(initialSize.first.toString()) }
+    var heightText by rememberSaveable { mutableStateOf(initialSize.second.toString()) }
     var fps by rememberSaveable { mutableStateOf(SettingsStore.videoFps) }
     var videoCodec by rememberSaveable { mutableStateOf(SettingsStore.videoCodec) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1192,7 +1174,7 @@ private fun ResolutionSection() {
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
         ) {
             Text(
-                text = stringResource(R.string.phone_fallback_resolution_hint),
+                text = stringResource(R.string.phone_fallback_resolution_hint, "${defaultSize.first}×${defaultSize.second}"),
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
             )
@@ -1226,10 +1208,9 @@ private fun ResolutionSection() {
                 )
                 TextButton(
                     onClick = {
-                        SettingsStore.videoWidth = SettingsStore.DEFAULT_VIDEO_WIDTH
-                        SettingsStore.videoHeight = SettingsStore.DEFAULT_VIDEO_HEIGHT
-                        widthText = SettingsStore.DEFAULT_VIDEO_WIDTH.toString()
-                        heightText = SettingsStore.DEFAULT_VIDEO_HEIGHT.toString()
+                        SettingsStore.resetVideoSize()
+                        widthText = defaultSize.first.toString()
+                        heightText = defaultSize.second.toString()
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                 ) {
@@ -1239,8 +1220,8 @@ private fun ResolutionSection() {
             Spacer(modifier = Modifier.height(8.dp))
             AdaptiveChoiceGroup(
                 options = listOf(
+                    (SettingsStore.BMW_ID85_DEFAULT_VIDEO_WIDTH to SettingsStore.BMW_ID85_DEFAULT_VIDEO_HEIGHT) to stringResource(R.string.phone_resolution_preset_bmw_m2),
                     (1920 to 1080) to "1920×1080",
-                    (1920 to 720) to stringResource(R.string.phone_resolution_preset_bmw_wide),
                     (2560 to 960) to "2560×960",
                 ),
                 selected = (widthText.toIntOrNull() ?: 0) to (heightText.toIntOrNull() ?: 0),
@@ -1323,23 +1304,25 @@ private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadin
                     }
                 },
             )
-            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-            SwitchRow(
-                title = stringResource(R.string.phone_compatibility_caff),
-                subtitle = stringResource(if (supportsCompatibility && target == null) R.string.phone_compatibility_caff_choose_car
-                    else R.string.phone_compatibility_caff_hint),
-                checked = compatibilityEnabled,
-                enabled = supportsCompatibility && target != null,
-                onCheckedChange = { enabled ->
-                    if (target != null) {
-                        SettingsStore.setCompatibilityCaffEnabled(target, enabled)
-                        HyperCarRepo.startAutomaticListening(context)
-                    }
-                },
-            )
-            Text(stringResource(R.string.phone_compatibility_caff_scope),
-                color = TextSecondary, style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(bottom = 8.dp))
+            if (supportsCompatibility) {
+                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
+                SwitchRow(
+                    title = stringResource(R.string.phone_compatibility_caff),
+                    subtitle = stringResource(if (target == null) R.string.phone_compatibility_caff_choose_car
+                        else R.string.phone_compatibility_caff_hint),
+                    checked = compatibilityEnabled,
+                    enabled = target != null,
+                    onCheckedChange = { enabled ->
+                        if (target != null) {
+                            SettingsStore.setCompatibilityCaffEnabled(target, enabled)
+                            HyperCarRepo.startAutomaticListening(context)
+                        }
+                    },
+                )
+                Text(stringResource(R.string.phone_compatibility_caff_scope),
+                    color = TextSecondary, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(bottom = 8.dp))
+            }
     }
 }
 
@@ -1459,30 +1442,28 @@ private fun agoText(atMillis: Long): String {
 /* ---------- 车机档案（品牌/型号） ---------- */
 
 @Composable
-private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpenPicker: () -> Unit) {
+private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpenPicker: (() -> Unit)?) {
     val context = LocalContext.current
     val selection = remember(SettingsRevision.value) { io.github.hypercar.headunit.HeadUnitProfiles.selection() }
     val current = selection.profile ?: selection.lockedProfile
     LocalConfiguration.current
-    val yadeaSelected = target == ProjectionTarget.Yadea
-    val badge = if (yadeaSelected) ElectricVehicleProfile.Yadea.id else current?.badgeKey.orEmpty()
-    val label = if (yadeaSelected) stringResource(R.string.phone_yadea_profile_title) else selection.displayLabel(context)
+    val badge = current?.badgeKey.orEmpty()
+    val label = selection.displayLabel(context)
     val profileText = current?.displayText(context)
-    val model = if (yadeaSelected) stringResource(R.string.phone_electric_vehicle_dashboard) else profileText?.model
-    val description = if (yadeaSelected) stringResource(R.string.phone_yadea_profile_description)
-        else selection.blockReason(context) ?: profileText?.notes.orEmpty()
+    val model = profileText?.model
+    val description = selection.blockReason(context) ?: profileText?.notes.orEmpty()
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(text = stringResource(R.string.phone_head_unit_profile))
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .clickable(enabled = !connected, onClick = onOpenPicker)
-                    .padding(vertical = 16.dp, horizontal = 8.dp),
+                    .then(if (onOpenPicker != null) Modifier.clickable(enabled = !connected, onClick = onOpenPicker) else Modifier)
+                    .padding(vertical = 14.dp, horizontal = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                CarBrandBadge(badge, label, size = 48.dp)
+                CarBrandBadge(badge, label, size = 46.dp)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(label, color = TextPrimary, style = MaterialTheme.typography.titleMedium)
                     model?.takeIf { it.isNotBlank() }?.let {
@@ -1490,14 +1471,16 @@ private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpen
                     }
                     if (description.isNotBlank()) {
                         Text(description, style = MaterialTheme.typography.bodySmall,
-                            color = if (yadeaSelected || selection.blockReason == null) TextSecondary else AmberWarning)
+                            color = if (selection.blockReason == null) TextSecondary else AmberWarning)
                     }
                 }
-                Text("›", color = if (connected) TextSecondary else ElectricCyan,
-                    style = MaterialTheme.typography.titleLarge)
+                if (onOpenPicker != null) {
+                    Text("›", color = if (connected) TextSecondary else ElectricCyan,
+                        style = MaterialTheme.typography.titleLarge)
+                }
             }
         }
-        if (connected) {
+        if (onOpenPicker != null && connected) {
             Text(stringResource(R.string.phone_disconnect_to_change_profile), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
         }
     }
@@ -1508,21 +1491,17 @@ fun CarSourceSection(
     startup: io.github.hypercar.session.StartupReadiness,
     onRefreshSetup: () -> Unit,
     connected: Boolean = false,
-    title: String = stringResource(R.string.phone_2_choose_the_projection_source),
+    title: String = stringResource(R.string.phone_oppo_carplus_section),
     compact: Boolean = false,
 ) {
     val ctx = LocalContext.current
     val current = startup.source
     val carWithProvider = startup.carWithSourceProvider
-    val carWithLabel = carWithProvider?.label
     val shizukuState by ShizukuTools.status.collectAsStateWithLifecycle()
-    val shizukuReadyForSwitches = shizukuState == ShizukuState.Ready
     val scope = rememberCoroutineScope()
     val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
     fun selectSource(source: String) = scope.launch {
-        if (connectedNow || source == "car_ui" && !ShizukuTools.verifyReady()) return@launch
-        if (connectedNow || HyperCarRepo.hasCurrentSession || current != SettingsStore.carSource.takeIf { SettingsStore.carSourceSelected } ||
-            source == "car_ui" && !ShizukuTools.isReady) return@launch
+        if (connectedNow || HyperCarRepo.hasCurrentSession) return@launch
         if (source == "carwith" && StartupRequirements.carWithSourceProvider(ctx) == null) return@launch
         if (source != current) HyperCarRepo.clearVideoAssessment()
         SettingsStore.carSource = source
@@ -1530,130 +1509,40 @@ fun CarSourceSection(
         HyperCarRepo.log("STARTUP: 画面来源=$source，重新检查启动条件")
         onRefreshSetup()
     }
-    if (compact) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionLabel(text = title)
-            GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-                AdaptiveChoiceGroup(
-                    options = buildList {
-                        add("car_ui" to stringResource(R.string.phone_hypercar_interface))
-                        if (carWithLabel != null) add("carwith" to carWithLabel)
-                        add("system_carlife" to "CarLife+")
-                    },
-                    selected = current,
-                    onSelect = { selectSource(it) },
-                    enabled = { source -> !connected && when (source) {
-                        "car_ui" -> shizukuReadyForSwitches
-                        else -> true
-                    } },
-                    labelStyle = MaterialTheme.typography.labelMedium,
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(when {
-                    connected -> stringResource(R.string.phone_disconnect_to_switch_projection_sources)
-                    current == "system_carlife" -> stringResource(R.string.phone_carlife_wireless_instructions)
-                    current == "carwith" && carWithLabel != null -> stringResource(R.string.phone_carwith_scaling_hint, carWithLabel)
-                    current == "carwith" -> stringResource(R.string.phone_carwith_unavailable)
-                    !shizukuReadyForSwitches -> stringResource(R.string.phone_hypercar_authorization_needed)
-                    else -> stringResource(R.string.phone_hypercar_display_hint)
-                }, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-                if (current == "carwith" && carWithProvider == CarWithSourceProvider.Xiaomi) {
-                    CarWithSettingsShortcut()
-                }
-                if (current == "carwith" && carWithProvider == CarWithSourceProvider.Oppo) {
-                    OppoCarPlusOptions(enabled = !connected)
-                }
-                if (current == "system_carlife") {
-                    SystemCarLifeSettingsShortcut(!connected)
-                }
-                if (current == "system_carlife" || current == "carwith" && carWithLabel != null) {
-                    InstrumentMapSwitch(current, connected, shizukuState)
-                }
-                if (current == "car_ui" || current == "system_carlife") {
-                    CallAudioSwitch(current, connected, shizukuReadyForSwitches)
-                }
-            }
-        }
-        return
-    }
+    val oppoReady = carWithProvider == CarWithSourceProvider.Oppo
+    val oppoSelected = current == "carwith" && oppoReady
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(text = title)
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
-            if (connected) {
-                Text(stringResource(R.string.phone_disconnect_to_change_source), color = AmberWarning,
-                    style = MaterialTheme.typography.bodySmall)
-            }
-            Text(stringResource(R.string.phone_hypercar_head_unit_interface), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-            Text(if (compact) stringResource(R.string.phone_hypercar_source_summary)
-                else stringResource(R.string.phone_hypercar_source_details),
-                color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            if (current == "car_ui") {
-                CallAudioSwitch(current, connected, shizukuReadyForSwitches)
-            }
-            Spacer(Modifier.height(8.dp))
-            if (shizukuReadyForSwitches) {
-                CapsuleButton(if (current == "car_ui") stringResource(R.string.phone_hypercar_interface_selected) else stringResource(R.string.phone_select_hypercar_interface),
-                    onClick = { selectSource("car_ui") }, enabled = !connected,
-                    modifier = Modifier.fillMaxWidth(), filled = current == "car_ui")
+            if (!oppoSelected) {
+                Text(
+                    text = if (oppoReady) stringResource(R.string.phone_oppo_carplus_active_hint)
+                        else stringResource(R.string.phone_carwith_unavailable),
+                    color = if (oppoReady) TextSecondary else AmberWarning,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (oppoReady) {
+                    Spacer(Modifier.height(10.dp))
+                    CapsuleButton(
+                        text = stringResource(R.string.phone_oppo_carplus_enable_button),
+                        onClick = { selectSource("carwith") },
+                        enabled = !connected,
+                        modifier = Modifier.fillMaxWidth(),
+                        filled = true,
+                    )
+                }
             } else {
-                Text(when (shizukuState) {
-                    ShizukuState.NotInstalled -> stringResource(R.string.phone_shizuku_setup_steps)
-                    ShizukuState.NotRunning -> stringResource(R.string.phone_shizuku_start_instructions)
-                    ShizukuState.NotGranted -> stringResource(R.string.phone_shizuku_grant_instructions)
-                    ShizukuState.Ready -> stringResource(R.string.phone_authorized_refreshing_status)
-                }, color = AmberWarning, style = MaterialTheme.typography.bodySmall)
-                Spacer(Modifier.height(8.dp))
-                CapsuleButton(when (shizukuState) {
-                    ShizukuState.NotInstalled -> stringResource(R.string.phone_download_shizuku)
-                    ShizukuState.NotRunning -> stringResource(R.string.phone_open_shizuku)
-                    ShizukuState.NotGranted -> stringResource(R.string.phone_request_shizuku_authorization)
-                    ShizukuState.Ready -> stringResource(R.string.phone_check_authorization_again)
-                }, onClick = {
-                    when (shizukuState) {
-                        ShizukuState.NotInstalled -> ShizukuTools.openShizukuSite(ctx)
-                        ShizukuState.NotRunning -> ShizukuTools.openShizukuApp(ctx)
-                        ShizukuState.NotGranted -> ShizukuTools.requestPermissionIfNeeded()
-                        ShizukuState.Ready -> onRefreshSetup()
-                    }
-                }, modifier = Modifier.fillMaxWidth(), enabled = !connected)
+                Text(
+                    text = if (connected) stringResource(R.string.phone_disconnect_to_switch_projection_sources)
+                        else stringResource(R.string.phone_oppo_carplus_active_hint),
+                    color = TextSecondary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-            Spacer(Modifier.height(16.dp))
-            if (carWithLabel != null) {
-                Text(stringResource(R.string.phone_carwith_mode, carWithLabel), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-                Text(stringResource(R.string.phone_carwith_available_hint, carWithLabel), color = TextSecondary,
-                    style = MaterialTheme.typography.bodySmall)
-                Spacer(Modifier.height(8.dp))
-                CapsuleButton(if (current == "carwith") stringResource(R.string.phone_carwith_selected, carWithLabel)
-                    else stringResource(R.string.phone_select_carwith, carWithLabel),
-                    onClick = { selectSource("carwith") }, enabled = !connected,
-                    modifier = Modifier.fillMaxWidth(), filled = current == "carwith")
-                if (carWithProvider == CarWithSourceProvider.Xiaomi) CarWithSettingsShortcut()
-                if (carWithProvider == CarWithSourceProvider.Oppo) OppoCarPlusOptions(enabled = !connected)
-                if (current == "carwith") InstrumentMapSwitch(current, connected, shizukuState)
-            } else if (current == "carwith") {
-                Text(stringResource(R.string.phone_carwith_unavailable), color = AmberWarning,
-                    style = MaterialTheme.typography.bodySmall)
-            }
-            if (carWithLabel != null || current == "carwith") {
-                Spacer(Modifier.height(16.dp))
-                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
-                Spacer(Modifier.height(16.dp))
-            }
-            Text(stringResource(R.string.phone_phone_carlife), color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-            Text(stringResource(R.string.phone_carlife_source_instructions),
-                color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            CapsuleButton(if (current == "system_carlife") stringResource(R.string.phone_carlife_selected) else stringResource(R.string.phone_select_carlife),
-                onClick = { selectSource("system_carlife") }, enabled = !connected,
-                modifier = Modifier.fillMaxWidth(), filled = current == "system_carlife")
-            SystemCarLifeSettingsShortcut(!connected)
-            if (current == "system_carlife") InstrumentMapSwitch(current, connected, shizukuState)
-            if (current == "system_carlife") CallAudioSwitch(current, connected, shizukuReadyForSwitches)
-            if (!compact) {
-                Spacer(Modifier.height(8.dp))
-                Text(stringResource(R.string.phone_authorization_refresh_hint), color = TextSecondary,
-                    style = MaterialTheme.typography.labelSmall)
+            if (oppoSelected) {
+                OppoCarPlusOptions(enabled = !connected)
+                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
+                InstrumentMapSwitch("carwith", connected, shizukuState)
             }
         }
     }

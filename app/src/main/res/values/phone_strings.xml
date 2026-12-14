@@ -121,7 +121,15 @@
     <string name="phone_later">"Later"</string>
     <string name="phone_disconnecting_status">"Disconnecting"</string>
     <string name="phone_hypercar_logo">"HyperCar logo"</string>
-    <string name="phone_about_summary">"Wireless CarPlay for Android\nSupports the HyperCar interface and CarWith"</string>
+    <string name="phone_about_summary">"Private Edition · BMW M2 &amp; OPPO Car+"</string>
+    <string name="phone_about_edition_section">"Configuration"</string>
+    <string name="phone_about_vehicle">"Vehicle"</string>
+    <string name="phone_about_channel">"Projection"</string>
+    <string name="phone_about_distribution">"Edition"</string>
+    <string name="phone_about_distribution_value">"Offline Private Edition"</string>
+    <string name="phone_oppo_carplus_section">"OPPO Car+ Controls"</string>
+    <string name="phone_oppo_carplus_enable_button">"Enable OPPO Car+ source"</string>
+    <string name="phone_oppo_carplus_active_hint">"Locked to OPPO Car+ for cluster map, HUD guidance, and ColorOS 17 safeguards."</string>
     <string name="phone_version">"Version"</string>
     <string name="phone_installed_version_label">"Installed version"</string>
     <string name="phone_core">"Core"</string>
@@ -250,19 +258,19 @@
     <string name="phone_appearance">"Appearance"</string>
     <string name="phone_back">"‹ Back"</string>
     <string name="phone_choose_a_setting">"Choose a setting"</string>
-    <string name="phone_car_settings_summary">"Head unit profile, target device, and automatic connection"</string>
-    <string name="phone_display_settings_summary">"Projection source, audio format, and display settings"</string>
+    <string name="phone_car_settings_summary">"Automatic connection, BMW M2 profile, and target Bluetooth head unit"</string>
+    <string name="phone_display_settings_summary">"OPPO Car+ controls, audio format, and display settings"</string>
     <string name="phone_selected_apps_count">"HyperCar interface only · Selected apps: %1$s"</string>
-    <string name="phone_appearance_settings_summary">"Follow system or choose Liquid Glass Light or Dark"</string>
+    <string name="phone_appearance_settings_summary">"Follow system or choose High-Contrast Liquid Glass Light or Dark"</string>
     <string name="phone_permission_settings_summary">"System permissions, background operation, and Shizuku access"</string>
-    <string name="phone_advanced_settings_summary">"Startup updates, manual Bluetooth address and pairing reset"</string>
+    <string name="phone_advanced_settings_summary">"Manual Bluetooth address and pairing reset"</string>
     <string name="phone_theme_mode">"Theme"</string>
     <string name="phone_theme_takes_effect">"Follow the phone’s theme or choose a theme to apply immediately."</string>
     <string name="phone_phone_theme_hint">"This setting applies to the app. Change the head unit theme on the head unit."</string>
     <string name="phone_current_theme_dark">"Current theme: Liquid Glass Dark"</string>
     <string name="phone_current_theme_light">"Current theme: Liquid Glass Light"</string>
-    <string name="phone_dark_theme_palette">"Dark background · cyan accents · glass cards"</string>
-    <string name="phone_light_theme_palette">"Light background · blue accents · glass cards"</string>
+    <string name="phone_dark_theme_palette">"Obsidian light field · cobalt accent · refractive glass cards"</string>
+    <string name="phone_light_theme_palette">"Ice-pearl light field · cobalt accent · high-contrast glass cards"</string>
     <string name="phone_shizuku_ready">"Ready"</string>
     <string name="phone_running_authorization_required">"Running · authorization required"</string>
     <string name="phone_installed_stopped">"Installed · stopped"</string>
@@ -342,7 +350,7 @@
     <string name="phone_clear_all">"Clear all"</string>
     <string name="phone_clear_this_head_unit">"Clear this head unit"</string>
     <string name="phone_resolution_and_frame_rate">"Resolution and frame rate"</string>
-    <string name="phone_fallback_resolution_hint">"HyperCar uses the resolution reported by the head unit when available. Set a fallback below (default 1920×1080). Changes apply at the next connection."</string>
+    <string name="phone_fallback_resolution_hint">"HyperCar uses the resolution reported by the head unit when available. Set a fallback below (default %1$s). Changes apply at the next connection."</string>
     <string name="phone_width">"Width"</string>
     <string name="phone_height">"Height"</string>
     <string name="phone_restore_defaults">"Restore defaults"</string>
@@ -479,4 +487,5 @@
     <string name="phone_coloros_shizuku_tip">On ColorOS, start Shizuku and authorize HyperCar to check Shell capabilities.</string>
     <string name="phone_bmw_id85_mac_warning">A missing phone Bluetooth MAC address may affect the first connection or reconnection to BMW iDrive 8.5. Authorize Shizuku or enter the address manually.</string>
     <string name="phone_resolution_preset_bmw_wide">1920×720 (BMW)</string>
+    <string name="phone_resolution_preset_bmw_m2">2736×800 (BMW M2)</string>
 </resources>

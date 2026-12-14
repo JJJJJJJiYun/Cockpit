@@ -8788,8 +8788,9 @@ object HyperCarRepo {
                 } else null
         }
         val candidate = PairingEvidence.cachedDisplay(candidateKey, SettingsStore::carWithDisplay)
-        val manualSize = SettingsStore.videoWidth to SettingsStore.videoHeight
-        val outbackManualSize = outbackKey != null &&
+        val manualSize = SettingsStore.effectiveFallbackVideoSize(profile)
+        val hasCustomSize = SettingsStore.hasCustomVideoSize
+        val outbackManualSize = outbackKey != null && hasCustomSize &&
             manualSize != (SettingsStore.DEFAULT_VIDEO_WIDTH to SettingsStore.DEFAULT_VIDEO_HEIGHT)
         val guarded = systemCarLife || outbackKey != null
         val outbackValidator = outbackKey?.let {
@@ -8800,11 +8801,12 @@ object HyperCarRepo {
         val cached = candidate.takeIf { key != null && !outbackManualSize }
         val bmwOppoDedicated = profile == "bmw_id85" && !systemCarLife && provider == CarWithSourceProvider.Oppo
         val bmwOppoPreset = bmwOppoDedicated && !guarded && cached == null &&
-            manualSize == (SettingsStore.DEFAULT_VIDEO_WIDTH to SettingsStore.DEFAULT_VIDEO_HEIGHT)
+            (!hasCustomSize ||
+                manualSize == (SettingsStore.BMW_ID85_DEFAULT_VIDEO_WIDTH to SettingsStore.BMW_ID85_DEFAULT_VIDEO_HEIGHT))
         val (width, height) = when {
             guarded -> manualSize
             cached != null -> CarLifeSourcePolicy.prewarmSize(false, cached, manualSize)
-            bmwOppoPreset -> 2736 to 800
+            bmwOppoPreset -> SettingsStore.BMW_ID85_DEFAULT_VIDEO_WIDTH to SettingsStore.BMW_ID85_DEFAULT_VIDEO_HEIGHT
             else -> CarLifeSourcePolicy.prewarmSize(false, cached, manualSize)
         }
         val guardedCache = cached.takeIf { guarded }

@@ -170,6 +170,7 @@ pub struct Input {
     retain_navigation: bool,
     reuse_carwith_navigation: bool,
     pub(crate) box_navigation: bool,
+    pub(crate) box_prompt_teardown: bool,
     realtime_playback: watch::Sender<RealtimePlayback>,
     realtime_grant_wake: Notify,
     pub(crate) buffered_owner: std::sync::OnceLock<tokio::sync::watch::Receiver<crate::buffered_ownership::Ownership>>,
@@ -195,6 +196,14 @@ impl Input {
     pub(crate) fn for_session(reuse_carwith_navigation: bool, box_navigation: bool) -> Self {
         Self { retain_navigation: true, reuse_carwith_navigation, box_navigation, ..Self::default() }
     }
+
+    pub(crate) fn with_box_prompt_teardown(mut self, enabled: bool) -> Self {
+        self.box_prompt_teardown = enabled;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retains_navigation(&self) -> bool { self.retain_navigation }
 
     fn without_aux_audio<T>(&self, allocated: &[AtomicBool; 2], run: impl FnOnce() -> T) -> Option<T> {
         // FLUSH is optional. Yield if an auxiliary source is changing state.
@@ -1071,11 +1080,14 @@ impl NavigationAudioGrant {
                 _ = tokio::time::sleep_until(ready_at) => (),
             }
             let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
-                grant.while_valid_if(|modes| modes.phone_entity() == 0 && modes.call_audio_epochs() == call_epochs, || {
-                    let queued = grant.queued_prompt.borrow();
-                    if *queued != grant.prompt_epoch { return None; }
-                    grant.while_restore_prompt(write)
-                }).flatten()
+                grant.stop.with_call_idle(|| grant.while_valid_if(
+                    |modes| modes.phone_entity() == 0 && modes.call_audio_epochs() == call_epochs,
+                    || {
+                        let queued = grant.queued_prompt.borrow();
+                        if *queued != grant.prompt_epoch { return None; }
+                        grant.while_restore_prompt(write)
+                    },
+                ).flatten())
             };
             let restore = crate::aux_setup::VolumeRestore::for_session(&params, Kind::Navigation, None);
             if let Err(error) = restore.reassert_after_box_teardown(control, &check, interrupted).await {
@@ -1171,7 +1183,8 @@ fn needs_receiver_duck(modes: &crate::modes::Modes) -> bool {
 impl NavigationGain {
     fn follow_prompts(session: Arc<Session>, grant: NavigationAudioGrant,
         playback: watch::Sender<NavigationPlayback>, initial_duck: Option<Arc<AtomicBool>>,
-        gain_scope: watch::Sender<Option<NavigationGainScope>>, stream_id: i64, receiver_ducked: bool) -> Self {
+        gain_scope: watch::Sender<Option<NavigationGainScope>>, stream_id: i64,
+        receiver_ducked: bool, always_receiver_duck: bool) -> Self {
         let (mut alive, lifetime) = oneshot::channel();
         let pcm_ready = Arc::new(AtomicBool::new(false));
         let can_send_pcm = pcm_ready.clone();
@@ -1193,7 +1206,7 @@ impl NavigationGain {
                 let call_idle = phone_idle && grant.stop.with_call_idle(|| Some(())).is_some();
                 let deadline = phase.release_at.filter(|_| phase.drained);
                 let prompt_active = deadline.is_none_or(|at| tokio::time::Instant::now() < at);
-                let local_duck = prompt_active && phone_owned && call_idle && !phase.gain_failed;
+                let local_duck = !always_receiver_duck && prompt_active && phone_owned && call_idle && !phase.gain_failed;
                 let scope = (prompt_active && call_idle && !phase.gain_failed).then_some(NavigationGainScope {
                     rtsp: session.control.trace_id(), stream: stream_id, epoch: phase.epoch,
                     prompt: phase.revision, phone_owned, local_duck,
@@ -1203,7 +1216,7 @@ impl NavigationGain {
                     *current = scope;
                     true
                 });
-                let duck = prompt_active && !phone_owned;
+                let duck = prompt_active && (always_receiver_duck || !phone_owned);
                 // After unduck, an idle retained stream must wait for the next
                 // gain decision before draining the first packet of a new phrase.
                 can_send_pcm.store(prompt_active && call_idle && !phase.gain_failed && (!duck || ducked), Ordering::Release);
@@ -1234,7 +1247,7 @@ impl NavigationGain {
                 } else {
                     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| grant.stop.with_call_idle(|| grant.while_valid_if(
                         |modes| modes.phone_entity() == 0 && modes.call_audio_epochs() == call_epochs
-                            && modes.audio_owned() == phone_owned,
+                            && (always_receiver_duck || modes.audio_owned() == phone_owned),
                         || {
                             let current = playback.borrow();
                             (*current == phase).then(|| grant.while_current_prompt(|| {
@@ -2143,6 +2156,7 @@ struct Cleanup {
     close_state:crate::aux_setup::CloseState,
     phone_handles_gain: bool,
     retained_navigation: bool,
+    box_prompt_teardown: bool,
     navigation_waiting_for_call: bool,
     shared_input: Option<(InputStream, i64)>,
     main_transition: Option<tokio::sync::OwnedMutexGuard<MainAudioTransition>>,
@@ -2170,7 +2184,8 @@ impl Cleanup {
                 .with_box_navigation(box_navigation)
                 .with_retained_navigation(self.retained_navigation)
                 .with_phone_gain(self.phone_handles_gain);
-            let box_call_epochs = if box_navigation && !self.retained_navigation && !stopping && !self.close_state.no_duck {
+            let box_call_epochs = if box_navigation && (!self.retained_navigation || self.box_prompt_teardown)
+                && !stopping && !self.close_state.no_duck {
                 let modes = session.resource.modes.lock();
                 (modes.phone_entity() == 0).then(|| modes.call_audio_epochs())
             } else { None };
@@ -2285,15 +2300,18 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
     // R14G17 delegates receiver ducking when the session does not own main audio.
     let box_navigation = navigation.is_some() && session.box_navigation;
     let retained_navigation = navigation.is_some() && input.retain_navigation;
+    let box_prompt_teardown = box_navigation && retained_navigation && input.box_prompt_teardown;
     cleanup.retained_navigation = retained_navigation;
+    cleanup.box_prompt_teardown = box_prompt_teardown;
+    let desired_receiver_duck = |modes: &crate::modes::Modes| box_prompt_teardown || needs_receiver_duck(modes);
     let receiver_duck = (navigation.is_some() && (retained_navigation ||
         session.params.head_unit_profile == "bmw_id85" && !box_navigation))
-        .then(|| needs_receiver_duck(&session.resource.modes.lock()));
+        .then(|| desired_receiver_duck(&session.resource.modes.lock()));
     cleanup.phone_handles_gain = receiver_duck == Some(false);
     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>, owns_gain: bool| navigation.and_then(|grant| {
         let mut write_prompt = || grant.while_valid_if(
             |modes| (!retained_navigation || modes.phone_entity() == 0)
-                && receiver_duck.is_none_or(|duck| duck == needs_receiver_duck(modes)),
+                && receiver_duck.is_none_or(|duck| duck == desired_receiver_duck(modes)),
             || grant.while_current_prompt(|| {
                 let result = write();
                 if owns_gain && matches!(result, Ok(bytes) if bytes > 0) {
@@ -2360,7 +2378,8 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
                 NavigationGain::track(session.clone(), grant.clone(), ducked, initial_duck.clone()));
             let retained_gain = navigation.filter(|_| retained_navigation)
                 .map(|grant| NavigationGain::follow_prompts(session.clone(), grant.clone(), input.navigation_playback.clone(),
-                    initial_duck, input.navigation_gain_scope.clone(), stream_id, !cleanup.phone_handles_gain));
+                    initial_duck, input.navigation_gain_scope.clone(), stream_id,
+                    !cleanup.phone_handles_gain, box_prompt_teardown));
             Ok(Active { output, lease, restore_media, stream_id, navigation_gain, retained_gain, pending_duck })
         }
         Err(error)=>{
@@ -2538,7 +2557,11 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                 let gain_failed = retain_navigation && !stale && input.navigation_playback.borrow().gain_failed;
                 let end_drained = retain_navigation && lane.route_ended && tail_empty &&
                     (lane.ended || last_data.elapsed() >= Duration::from_secs(1));
-                let retire_route = end_drained && !stale && !gain_failed && !late_rejected;
+                let prompt_released = retain_navigation && input.box_prompt_teardown && tail_empty && {
+                    let phase = input.navigation_playback.borrow();
+                    phase.epoch == handled && phase.released
+                };
+                let retire_route = (end_drained || prompt_released) && !stale && !gain_failed && !late_rejected;
                 let close = stale || idle || gain_failed || late_rejected || retire_route || (drained && !waiting);
                 let epoch = lane.epoch;
                 if close && lane.epoch == handled {
@@ -2553,7 +2576,11 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                         let retired_format = lane.format;
                         input.replace_input(kind, &mut lane, None);
                         lane.retired_navigation_format = retired_format;
-                        crate::emit_log("AUX-AUDIO: route ended; drained type 101");
+                        if end_drained {
+                            crate::emit_log("AUX-AUDIO: route ended; drained type 101");
+                        } else {
+                            crate::emit_log("AUX-AUDIO: prompt released; drained BMW type 101");
+                        }
                     }
                 }
                 (epoch, stale, idle, late_rejected || gain_failed && (!lane.ended || !tail_empty), close, silence_prompt)
