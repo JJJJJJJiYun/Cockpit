@@ -75,14 +75,14 @@ internal object CarWithNavigation {
         }
     }
 
-    fun snapshot(): NavigationCue? = if (HyperCarRepo.carWithHudNavigationAllowed) {
+    fun snapshot(forHud: Boolean = false): NavigationCue? = if (HyperCarRepo.carWithHudNavigationAllowed) {
         val now = SystemClock.elapsedRealtime()
         val useLinkTrip = HyperCarRepo.carLifeLinkTripAllowed
         val continuity = HyperCarRepo.carWithBmwHudTripContinuityAllowed
         val cue = if (HyperCarRepo.carPlusLinkTripAllowed) {
-            state.carPlusSnapshot(now, AmapLinkNavigation.carPlusTrip(now), continuity)
+            state.carPlusSnapshot(now, AmapLinkNavigation.carPlusTrip(now, forHud), continuity)
         } else {
-            state.snapshot(now, if (useLinkTrip) AmapLinkNavigation.clusterRoute(now) else null, continuity)
+            state.snapshot(now, if (useLinkTrip) AmapLinkNavigation.clusterRoute(now, forHud) else null, continuity)
         }
         cue?.copy(usesMatchedTrip = useLinkTrip)
     } else null
@@ -221,6 +221,7 @@ internal class CarWithLinkFallbackArbiter(
                         remainingTimeSeconds = linkCue.remainingTimeSeconds,
                         currentRoad = directCue.currentRoad.ifBlank { linkCue.currentRoad },
                         lanes = directCue.lanes.ifEmpty { linkCue.lanes },
+                        hudSignal = directCue.hudSignal ?: linkCue.hudSignal,
                     )
                     if (linkCue.routeGeneration != null) boundLinkGeneration = linkCue.routeGeneration
                     return merged
@@ -285,6 +286,8 @@ internal class CarWithLinkFallbackArbiter(
 internal object NavigationSources {
     private val arbiter = CarWithLinkFallbackArbiter()
     @Volatile private var nextLinkFallbackLogAt = 0L
+    // A debug test drive never owns the projected map or a live route.
+    internal val preview = java.util.concurrent.atomic.AtomicReference<((Long) -> NavigationCue?)?>()
 
     internal fun resetArbiter() {
         arbiter.reset()
@@ -296,8 +299,8 @@ internal object NavigationSources {
         arbiter.onCarLifeRouteEnded(activeLinkGen)
     }
 
-    internal fun carWithSnapshot(now: Long = SystemClock.elapsedRealtime()): NavigationCue? {
-        val direct = CarWithNavigation.snapshot()
+    internal fun carWithSnapshot(now: Long = SystemClock.elapsedRealtime(), forHud: Boolean = true): NavigationCue? {
+        val direct = CarWithNavigation.snapshot(forHud = forHud)
         val cue = arbiter.resolveSnapshot(
             directCue = direct,
             allowLinkFallback = HyperCarRepo.carWithLinkHudFallbackAllowed,
@@ -315,13 +318,20 @@ internal object NavigationSources {
     fun snapshot(): NavigationCue? {
         // Local map guidance must survive when a receiver has no HUD subscription/support.
         if (!HyperCarRepo.hudNavigationAllowed) return null
-        val cue = when {
-            HyperCarRepo.carWithHudNavigationAllowed -> carWithSnapshot()
+        val simulation = if (io.github.hypercar.BuildConfig.DEBUG) preview.get() else null
+        val live = when {
+            HyperCarRepo.carWithHudNavigationAllowed -> carWithSnapshot(forHud = true)
             HyperCarRepo.googleHudNavigationAllowed -> GoogleNavigation.snapshot()
             else -> {
                 val now = SystemClock.elapsedRealtime()
                 AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
             }
+        }
+        val cue = if (simulation == null) live else {
+            val simulated = if (live == null && ownedRouteGeneration() == null)
+                simulation(SystemClock.elapsedRealtime()) else null
+            if (simulated == null) preview.compareAndSet(simulation, null)
+            live ?: simulated
         } ?: return null
         val resources = HyperCarRepo.applicationResources ?: return cue
         return cue.withDisplayInstruction(StatusStrings(resources::getString))
@@ -344,6 +354,11 @@ internal object NavigationSources {
 
     fun clear() {
         resetArbiter()
-        AmapNavigation.clear(); GoogleNavigation.clear(); AmapLinkNavigation.clear(); CarWithNavigation.clear(); AmapLinkProbe.stop()
+        if (io.github.hypercar.BuildConfig.DEBUG) HudSourceWrites.publish { preview.set(null) }
+        AmapNavigation.clear()
+        GoogleNavigation.clear()
+        AmapLinkNavigation.clear()
+        CarWithNavigation.clear()
+        AmapLinkProbe.stop()
     }
 }

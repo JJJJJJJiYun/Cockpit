@@ -116,6 +116,7 @@ import io.github.hypercar.ui.theme.StrokeGlass
 import io.github.hypercar.ui.theme.SurfaceInset
 import io.github.hypercar.ui.theme.TextPrimary
 import io.github.hypercar.ui.theme.TextSecondary
+import io.github.hypercar.update.UpdateCenter
 
 /**
  * 分辨率预设（**兜底用**）。实际分辨率以车机 `/info` 回报为准，手机回报实际
@@ -237,6 +238,19 @@ fun SettingsScreen(
                     }
                     SettingsPage.Appearance -> AppearanceSection()
                     SettingsPage.Advanced -> {
+                        val context = LocalContext.current
+                        var autoCheck by remember { mutableStateOf(UpdateCenter.startupEnabled(context)) }
+                        GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
+                            SwitchRow(
+                                title = stringResource(R.string.phone_update_on_start),
+                                subtitle = stringResource(R.string.phone_update_on_start_hint),
+                                checked = autoCheck,
+                                onCheckedChange = {
+                                    UpdateCenter.setStartupEnabled(context, it)
+                                    autoCheck = it
+                                },
+                            )
+                        }
                         IdentitySection(startup.shizukuReady)
                         ResetPairingSection()
                         if (developerMode) {
