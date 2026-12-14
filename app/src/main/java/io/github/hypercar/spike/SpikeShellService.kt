@@ -757,6 +757,20 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         return ShellInstrumentMap.lastFailure
     }
 
+    override fun releaseInstrumentMapMirror() {
+        val ctx = appContext ?: return
+        if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
+            android.os.Process.myUid() !in listOf(0, 2000)) return
+        ShellInstrumentMap.releaseCachedMirror()
+    }
+
+    override fun lastInstrumentMapTimings(): LongArray? {
+        val ctx = appContext ?: return null
+        if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
+            android.os.Process.myUid() !in listOf(0, 2000)) return null
+        return ShellInstrumentMap.lastTimingsMs?.clone()
+    }
+
     override fun captureInstrumentMap(owner: IBinder, displayId: Int, width: Int, height: Int,
                                       areaWidth: Int, areaHeight: Int, fillBackground: Boolean, cropLeft: Int,
                                       pixels: android.os.SharedMemory?): IntArray? {

@@ -419,6 +419,7 @@ impl AacWorker {
             let mut recovery: Option<CodecRecovery> = None;
             let mut last_restart_at: Option<Instant> = None;
             let mut can_catch_up = false;
+            let mut startup_silence_catch_up_used = false;
             while let Ok(job) = jobs.recv() {
                 let state = *worker_owner.borrow();
                 if !state.owned || state.losses != job.generation { continue; }
@@ -429,6 +430,7 @@ impl AacWorker {
                     recovery = None;
                     last_restart_at = None;
                     can_catch_up = false;
+                    startup_silence_catch_up_used = false;
                 }
                 // Accepted PCM keeps its original splice across a source transition.
                 // A lost splice may only be retried within the same source and grant.
@@ -451,8 +453,16 @@ impl AacWorker {
                 // A delayed Android worker can have completed AUs waiting in MediaCodec.
                 // Let a previously healthy encoder drain once with fresh input before
                 // tearing it down. Keep every old deadline and timestamp on the FIFO.
-                let catch_up = stale_codec && recovery.is_none() && can_catch_up && submitted <= 3
-                    && pcm.submitted.iter().all(|t| t.playback_generation == job.timing.playback_generation);
+                let startup_silence_catch_up = stale_codec && recovery.is_none()
+                    && !startup_silence_catch_up_used && submitted <= 3
+                    && job.timing.auxiliary == AuxiliaryPcm::None
+                    && job.timing.playback_generation.is_none()
+                    && job.pcm.iter().all(|&sample| sample == 0)
+                    && pcm.submitted.iter().all(|t| t.auxiliary == AuxiliaryPcm::None && t.playback_generation.is_none());
+                let catch_up = stale_codec && recovery.is_none() && submitted <= 3 && (
+                    (can_catch_up && pcm.submitted.iter().all(|t| t.playback_generation == job.timing.playback_generation))
+                    || startup_silence_catch_up
+                );
                 let cooldown_elapsed = last_restart_at
                     .is_none_or(|at| now.saturating_duration_since(at) >= RECOVERY_RESTART_INTERVAL);
                 let can_restart = stale_codec && !catch_up && cooldown_elapsed && recovery.as_ref().is_none_or(|state|
@@ -485,6 +495,7 @@ impl AacWorker {
                 }
                 let restart = can_restart && !ready.is_empty();
                 if (catch_up || restart) && !ready.is_empty() { can_catch_up = false; }
+                if startup_silence_catch_up && !ready.is_empty() { startup_silence_catch_up_used = true; }
                 if restart {
                     // Keep the new complete unit and any remaining fresh partial PCM.
                     pcm.submitted.drain(..submitted);
@@ -1316,5 +1327,46 @@ mod tests {
         assert_eq!(result.generation, 1);
         assert_eq!(result.payload.unwrap(), Some(vec![9]));
         assert!(worker.try_output().unwrap().is_none());
+    }
+
+    #[test]
+    fn startup_silence_gets_one_bounded_drain_before_restarting_aac_encoder() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let restarts = Arc::new(AtomicU64::new(0));
+        let calls = Arc::new(AtomicU64::new(0));
+        let restarts_clone = restarts.clone();
+        let calls_clone = calls.clone();
+        let worker = AacWorker::spawn_resettable(owner.subscribe(), 48_000, move |_gen, restart, _pcm| {
+            let n = calls_clone.fetch_add(1, Ordering::AcqRel);
+            if restart { restarts_clone.fetch_add(1, Ordering::AcqRel); }
+            // First cold-start call buffers inside codec (returns 0 AUs); second drains both AUs.
+            if n == 0 { Ok(vec![]) } else { Ok(vec![vec![1], vec![2]]) }
+        }).unwrap();
+        let timeout = Duration::from_secs(1);
+        let now = Instant::now();
+        let first_timing = AacTiming {
+            ts: 0,
+            recover_until: None,
+            live_until: Some(now + Duration::from_millis(20)),
+            schedule: None,
+            rtp_generation: Some(0),
+            playback_generation: None,
+            auxiliary: AuxiliaryPcm::None,
+            media_fade: None,
+        };
+        assert!(worker.submit(0, &[0; AU_SAMPLES], first_timing).unwrap());
+        std::thread::sleep(Duration::from_millis(35));
+        let second_timing = AacTiming {
+            ts: crate::aac::FRAMES as u32,
+            live_until: Some(Instant::now() + Duration::from_millis(200)),
+            ..first_timing
+        };
+        assert!(worker.submit(0, &[0; AU_SAMPLES], second_timing).unwrap());
+        let first_out = worker.output.recv_timeout(timeout).unwrap();
+        let second_out = worker.output.recv_timeout(timeout).unwrap();
+        assert_eq!(first_out.generation, 0);
+        assert_eq!(second_out.generation, 0);
+        assert_eq!(restarts.load(Ordering::Acquire), 0, "pure startup silence should drain once without restarting encoder");
     }
 }

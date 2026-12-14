@@ -271,6 +271,18 @@ object SpikeShell {
             .takeIf { userServiceBinder === expected }
     }
 
+    internal fun releaseInstrumentMapMirror(expected: IBinder?) {
+        if (expected == null) return
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return
+        runCatching { bound.releaseInstrumentMapMirror() }
+    }
+
+    internal fun lastInstrumentMapTimings(expected: IBinder): LongArray? {
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
+        return runCatching { bound.lastInstrumentMapTimings() }.getOrNull()
+            ?.takeIf { it.size >= 3 && userServiceBinder === expected }
+    }
+
     private inline fun readMapPixels(plan: InstrumentMapCapture,
         capture: (android.os.SharedMemory) -> IntArray?): android.graphics.Bitmap? {
         return runCatching {
@@ -407,7 +419,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 39)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 40)
         }
         synchronized(bindingState) { binding = attempt }
         SpikeReport.add("SHELL", "调用 bindUserService → ${context.packageName}:spike")

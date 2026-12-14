@@ -5,6 +5,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
+import io.github.hypercar.ui.components.LocalFloatingTopBarClearance
 import io.github.hypercar.R
 import io.github.hypercar.core.localizedStatus
 import androidx.activity.compose.BackHandler
@@ -105,6 +106,7 @@ import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.ui.components.AdaptiveChoiceGroup
 import io.github.hypercar.ui.components.CarBrandBadge
 import io.github.hypercar.ui.components.CapsuleButton
+import io.github.hypercar.ui.components.GlassDialog
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.InfoRow
 import io.github.hypercar.ui.components.SectionLabel
@@ -178,20 +180,24 @@ fun SettingsScreen(
         return
     }
 
-    Column(modifier = modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            if (page != SettingsPage.Main) {
+    Column(modifier = modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        if (page != SettingsPage.Main) {
+            Spacer(Modifier.height(LocalFloatingTopBarClearance.current))
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { open(page.parent) }) { Text(stringResource(R.string.phone_back), color = ElectricCyan) }
                 Spacer(Modifier.width(8.dp))
+                Text(stringResource(page.title), color = TextPrimary, style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.padding(vertical = 8.dp))
             }
-            Text(stringResource(page.title), color = TextPrimary, style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.padding(vertical = 12.dp))
         }
         key(page) {
             Column(
                 modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                if (page == SettingsPage.Main) {
+                    Spacer(Modifier.height(8.dp + LocalFloatingTopBarClearance.current))
+                }
                 when (page) {
                     SettingsPage.Main -> {
                         Text(stringResource(R.string.phone_choose_a_setting), color = TextSecondary,
@@ -1660,7 +1666,7 @@ internal fun SystemCarLifeSettingsShortcut(enabled: Boolean, showFallback: Boole
         }
     }, enabled = enabled, modifier = Modifier.fillMaxWidth(), filled = filled)
     manualHint?.let { hint ->
-        AlertDialog(
+        GlassDialog(
             onDismissRequest = { manualHint = null },
             title = { Text(stringResource(R.string.phone_wireless_carlife_manual_title)) },
             text = { Text(stringResource(hint)) },

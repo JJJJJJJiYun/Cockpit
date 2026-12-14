@@ -171,8 +171,14 @@ class WifiJoiner(
         // not proof that every SSID-only failure has the same cause.
         val declaredFrequency = CarWifiJoinPolicy.frequency(channel)
         val prefer5Ghz = declaredFrequency == null || declaredFrequency >= 5000
-        val directed = if (preferSuccessfulAp) WifiApRetry.matchingSuccessfulAp(successfulAp, declaredFrequency) else null
-        val hint = if (announcedAp == null && directed == null && ShizukuTools.isReady) withContext(Dispatchers.IO) {
+        val directed = if (preferSuccessfulAp) {
+            WifiApRetry.matchingSuccessfulAp(
+                successfulAp,
+                declaredFrequency,
+                prefer5Ghz = prefer5Ghz && ShizukuTools.isReady,
+            )
+        } else null
+        suspend fun resolveScanHint(): WifiApHint? = if (ShizukuTools.isReady) withContext(Dispatchers.IO) {
             WifiApHint.resolve(ssid, deviceIdentifierHint,
                 scan = { ShizukuTools.exec("cmd wifi list-scan-results", 3_000).out },
                 startScan = { ShizukuTools.exec("cmd wifi start-scan", 3_000); Unit },
@@ -183,6 +189,7 @@ class WifiJoiner(
                     diagnostic("BMW-WIFI-BAND: scan declared_ch=${channel ?: 0} declared_freq=${declaredFrequency ?: 0} prefer5g=$prefer5Ghz $summary")
                 })
         } else null
+        val hint = if (announcedAp == null && directed == null) resolveScanHint() else null
         currentCoroutineContext().ensureActive()
         if (!credentialsCurrent()) {
             lastFailureReason = "现场热点凭据已更新"
@@ -245,8 +252,11 @@ class WifiJoiner(
                 now = SystemClock::uptimeMillis, mayStartRequest = mayStartRequest, preferSuccessfulAp = preferSuccessfulAp,
                 successfulAp = directed, declaredFrequency = if (preferSuccessfulAp) declaredFrequency else protocolFrequency,
                 fullScanFailure = fullScanFailure, associationInProgress = associationInProgress,
-                advertisedBssid = announcedAp) { target, budget ->
-                val allowShellSelection = !budget.repeatedFullScan && (firstAttempt || !preferSuccessfulAp)
+                advertisedBssid = announcedAp,
+                resolveFallback5Ghz = if (preferSuccessfulAp && directed != null && prefer5Ghz && ShizukuTools.isReady) {
+                    { resolveScanHint() }
+                } else null) { target, budget ->
+                val allowShellSelection = !budget.repeatedFullScan && (firstAttempt || !preferSuccessfulAp || target.ap != null)
                 val submit: (() -> Unit) -> Boolean = when {
                     budget.repeatedFullScan -> { request ->
                         checkNotNull(fullScanFailure).submit(requireMissingAp = true) {
@@ -255,7 +265,7 @@ class WifiJoiner(
                         }
                     }
                     !firstAttempt -> { request ->
-                        fallbackDecision.submit {
+                        fallbackDecision.submit(consume = !budget.watchHintFailure) {
                             channelCurrent() && currentNetwork == null && isWifiEnabled() &&
                                 SystemClock.uptimeMillis() < budget.deadlineMillis && admission.submit(request)
                         }

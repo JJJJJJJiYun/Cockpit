@@ -8,11 +8,21 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** Pick a channel for each request and share one deadline across the initial join and fallback. */
 internal object WifiApRetry {
     private const val HISTORICAL_CHECK_MS = 4_000L
+    private const val MIN_FALLBACK_5GHZ_CHECK_MS = 2_000L
+    private const val FULL_SCAN_RESERVE_MS = 4_000L
     private const val PROTOCOL_CHECK_MS = 12_000L
     private const val MISSING_AP_BACKOFF_MS = 2_000L
 
-    fun matchingSuccessfulAp(ap: CarWifiApMemory.AccessPoint?, declaredFrequency: Int?): CarWifiApMemory.AccessPoint? =
-        ap?.takeIf { it.frequency != null && (declaredFrequency == null || it.frequency == declaredFrequency) }
+    fun matchingSuccessfulAp(
+        ap: CarWifiApMemory.AccessPoint?,
+        declaredFrequency: Int?,
+        prefer5Ghz: Boolean = false,
+    ): CarWifiApMemory.AccessPoint? =
+        ap?.takeIf {
+            it.frequency != null &&
+                (declaredFrequency == null || it.frequency == declaredFrequency) &&
+                (!prefer5Ghz || declaredFrequency != null || it.frequency >= 5000)
+        }
 
     data class Budget(val associationWaitMs: Long, val deadlineMillis: Long, val hintCheckMillis: Long? = null,
         val repeatedFullScan: Boolean = false, val guardedFullScan: Boolean = false,
@@ -41,6 +51,7 @@ internal object WifiApRetry {
         declaredFrequency: Int? = protocolFrequency,
         fullScanFailure: FallbackDecision? = null, associationInProgress: suspend () -> Boolean = { false },
         advertisedBssid: String? = null,
+        resolveFallback5Ghz: (suspend () -> WifiApHint?)? = null,
         attempt: suspend (Target, Budget) -> T?): T? {
         val started = now()
         val deadline = started + normalWaitMs
@@ -86,6 +97,27 @@ internal object WifiApRetry {
         }
         if (fallback != null) {
             if (guardedFullScan && withTimeoutOrNull(500L) { associationInProgress() } != false) return null
+            if (preferSuccessfulAp && first.successfulAp != null && fallback.bssid == null && fallback.frequency == null &&
+                resolveFallback5Ghz != null) {
+                currentCoroutineContext().ensureActive()
+                val minBudgetForOptional5g = FULL_SCAN_RESERVE_MS + MIN_FALLBACK_5GHZ_CHECK_MS
+                if (current() && !associated() && retryAllowed() && deadline - now() >= minBudgetForOptional5g) {
+                    val scanned5g = resolveFallback5Ghz()?.takeIf {
+                        it.frequency in 5000..5925 && (it.bssid != first.bssid || it.frequency != first.frequency)
+                    }
+                    if (scanned5g != null) {
+                        val retry5g = remainingForRetry(retryAllowed)
+                        val checkWindow = (retry5g - FULL_SCAN_RESERVE_MS).coerceAtMost(HISTORICAL_CHECK_MS)
+                        if (checkWindow >= MIN_FALLBACK_5GHZ_CHECK_MS) {
+                            val check5g = now() + checkWindow
+                            attempt(
+                                Target(scanned5g),
+                                Budget(retry5g, deadline, hintCheckMillis = check5g, watchHintFailure = true),
+                            )?.let { return it }
+                        }
+                    }
+                }
+            }
             val remaining = remainingForRetry(retryAllowed)
             if (remaining == 0L) return null
             attempt(fallback, Budget(remaining, deadline, guardedFullScan = guardedFullScan))?.let { return it }
@@ -127,9 +159,11 @@ internal object WifiApRetry {
         @Synchronized fun mayAwaitMissingAp(): Boolean = detachedUnavailable && blockingStage == null && !submitted
         @Synchronized fun canRepeatFullScan(): Boolean = mayAwaitMissingAp() && missingAp
 
-        @Synchronized fun submit(requireMissingAp: Boolean = false, request: () -> Boolean): Boolean {
+        @Synchronized fun submit(requireMissingAp: Boolean = false, consume: Boolean = true, request: () -> Boolean): Boolean {
             if (blockingStage != null || submitted || requireMissingAp && !canRepeatFullScan()) return false
-            return request().also { submitted = it }
+            val accepted = request()
+            if (consume) submitted = accepted
+            return accepted
         }
     }
 

@@ -44,6 +44,7 @@ import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.InfoRow
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
+import io.github.hypercar.ui.components.LocalFloatingTopBarClearance
 import io.github.hypercar.ui.components.SectionLabel
 import io.github.hypercar.ui.theme.LocalAppPalette
 import io.github.hypercar.ui.theme.TextPrimary
@@ -63,9 +64,10 @@ fun AboutScreen(modifier: Modifier = Modifier) {
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 16.dp),
+            .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        Spacer(modifier = Modifier.height(8.dp + LocalFloatingTopBarClearance.current))
         // ---- 品牌头 ----
         GlassPanel(
             modifier = Modifier.fillMaxWidth(),

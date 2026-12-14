@@ -123,4 +123,8 @@ interface ISpikeShell {
     String restoreProjectionDisplayPower(IBinder owner, int displayId);
     /** Sanitized last stage/display failure recorded by ShellInstrumentMap, or null when healthy. */
     String lastInstrumentMapFailure();
+    /** Release any cached SurfaceControl mirror held by ShellInstrumentMap. */
+    void releaseInstrumentMapMirror();
+    /** Last capture stage timings in ms: [verifyMs, mirrorCaptureMs, publishMs], or null. */
+    long[] lastInstrumentMapTimings();
 }

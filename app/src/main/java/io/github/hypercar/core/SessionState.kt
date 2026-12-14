@@ -59,6 +59,12 @@ data class SessionSnapshot(
     val videoSourceStatus: VideoSourceStatus? = null,
     val receiverVideoTarget: VideoReceiverTarget? = null,
     val audio: AudioStats = AudioStats(),
+    /** 当前已绑定车机热点的 Wi-Fi 频率（MHz，如 5785 / 2462；未绑定时为 null）。 */
+    val wifiFrequencyMhz: Int? = null,
+    /** 仪表地图显示源是否已发现并就绪（OPPO Car+ / CarWith / CarLife+）。 */
+    val clusterMapReady: Boolean = false,
+    /** 当前会话是否启用了仪表地图通道。 */
+    val clusterMapEnabled: Boolean = false,
     val shizukuReady: Boolean = false,
     val targetCar: String? = null,
 

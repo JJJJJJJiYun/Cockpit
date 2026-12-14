@@ -280,10 +280,15 @@ impl State {
     }
 
     fn take_discontinuity(&mut self) -> Option<SourceEvent> {
+        let retained_live_keyframe = self.events.iter()
+            .take_while(|event| !is_generation_boundary(event))
+            .find(|event| frame_bytes(event).is_some())
+            .is_some_and(is_complete_live_keyframe);
         (self.dropped_frames > 0).then(|| SourceEvent::VideoBacklogDropped {
             frames: std::mem::take(&mut self.dropped_frames),
             bytes: std::mem::take(&mut self.dropped_bytes),
             oldest_ms: std::mem::take(&mut self.dropped_oldest_ms),
+            retained_live_keyframe,
         })
     }
 
@@ -452,7 +457,10 @@ mod tests {
         }
         // Frame 32 triggers MAX_FRAMES=32 overflow; frames 0..25 drop while IDR@25..32 stay intact.
         tx.send(SourceEvent::VideoFrame { pts_us: 32, data: h264_p_frame() }).unwrap();
-        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoBacklogDropped { frames: 25, .. })));
+        assert!(matches!(
+            rx.recv(Some(1)).await,
+            Some(SourceEvent::VideoBacklogDropped { frames: 25, retained_live_keyframe: true, .. })
+        ));
         assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us: 25, .. })));
         for expected in 26..=32 {
             assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us, .. }) if pts_us == expected));
@@ -469,7 +477,10 @@ mod tests {
         }
         // Keyframe pts=1 was before EncoderResolution, so overflow must discard all 32 frames and keep the control event.
         tx.send(SourceEvent::VideoFrame { pts_us: 33, data: h264_p_frame() }).unwrap();
-        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoBacklogDropped { frames: 32, .. })));
+        assert!(matches!(
+            rx.recv(Some(1)).await,
+            Some(SourceEvent::VideoBacklogDropped { frames: 32, retained_live_keyframe: false, .. })
+        ));
         assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::EncoderResolution { width: 2736, height: 800, .. })));
         assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us: 33, .. })));
     }

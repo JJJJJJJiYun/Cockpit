@@ -3,6 +3,7 @@ package io.github.hypercar.ui.screens
 import android.Manifest
 import androidx.compose.ui.res.stringResource
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
+import io.github.hypercar.ui.components.LocalFloatingTopBarClearance
 import io.github.hypercar.R
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -157,10 +158,11 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
     val showPreview = state.active && state.display != null
     BoxWithConstraints(Modifier.fillMaxSize()) {
         if (maxWidth > maxHeight && showPreview) {
-            Row(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp),
+            Row(Modifier.fillMaxSize().padding(horizontal = 20.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Spacer(Modifier.height(LocalFloatingTopBarClearance.current))
                     ConnectionCard()
                     Spacer(Modifier.height(LocalFloatingNavBarClearance.current))
                 }
@@ -168,14 +170,16 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
                     Modifier.weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
+                    Spacer(Modifier.height(LocalFloatingTopBarClearance.current))
                     PreviewPanel(state)
                     YadeaAudioOutputPanel(sectionTitle = stringResource(R.string.phone_yadea_output_device))
                     Spacer(Modifier.height(LocalFloatingNavBarClearance.current))
                 }
             }
         } else {
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Spacer(Modifier.height(8.dp + LocalFloatingTopBarClearance.current))
                 ConnectionCard()
                 if (showPreview) {
                     PreviewPanel(state)

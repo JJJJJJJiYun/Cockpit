@@ -61,7 +61,12 @@ internal object AmapLinkProbe {
             catch (_: RejectedExecutionException) { }
         }
         fun bind(mapStarted: Boolean = false) { main.post {
-            if (closed || current != null) return@post
+            if (closed) return@post
+            val existing = current
+            if (existing != null) {
+                if (mapStarted) existing.refreshGuidanceIfNeeded()
+                return@post
+            }
             main.removeCallbacks(retry)
             if (mapStarted) state.mapStarted()
             val token = state.begin() ?: run { log("binding stopped after 8 failures; check map startup/关联启动 permission"); return@post }
@@ -91,6 +96,8 @@ internal object AmapLinkProbe {
             @Volatile private var authenticated = false
             @Volatile private var registered = false
             @Volatile private var remote: IBinder? = null
+            @Volatile private var authToken: String = ""
+            @Volatile private var lastRefreshAt = 0L
             var bound = false // main thread
             private fun alive() = !closed && !retired && state.accepts(token)
             val watchdog = Runnable { if (alive() && !registered) retry(this, "bind/auth timeout") }
@@ -174,23 +181,44 @@ internal object AmapLinkProbe {
                         else retry(this, "registration not accepted")
                     }
                     // Documented read-only commands: refresh key guidance and query structure.
-                    val authToken = authResult.optJSONObject("data")?.optString("token").orEmpty()
-                    if (accepted && authToken.isNotEmpty()) for (cmd in listOf(7, 5)) {
-                        if (!alive()) break
-                        val request = JSONObject().put("cmd", cmd).put("requestId", (System.nanoTime() % 900000 + 100000).toInt())
-                            .put("token", authToken).put("sessionId", "hypercar-$token")
-                        runCatching { call(service, 2) { it.writeString(request.toString()) }.let { response -> try {
-                            val result = JSONObject(response.readString().orEmpty())
-                            log("guidance query cmd=$cmd status=${result.optString("status")} error=${result.optInt("errorCode", 0)}; token not logged")
-                        } finally { response.recycle() } } }
+                    val issuedToken = authResult.optJSONObject("data")?.optString("token").orEmpty()
+                    authToken = issuedToken
+                    if (accepted && issuedToken.isNotEmpty()) {
+                        queryGuidance(service, issuedToken, "register")
                     }
                 } catch (error: Exception) {
                     log("registration error=${error.javaClass.simpleName}")
                     main.post { retry(this, "registration failed") }
                 }
             }
+            private fun queryGuidance(service: IBinder, issuedToken: String, reason: String) {
+                lastRefreshAt = android.os.SystemClock.elapsedRealtime()
+                for (cmd in listOf(7, 5)) {
+                    if (!alive() || !registered) break
+                    val request = JSONObject().put("cmd", cmd).put("requestId", (System.nanoTime() % 900000 + 100000).toInt())
+                        .put("token", issuedToken).put("sessionId", "hypercar-$token")
+                    runCatching { call(service, 2) { it.writeString(request.toString()) }.let { response -> try {
+                        val result = JSONObject(response.readString().orEmpty())
+                        log("guidance query($reason) cmd=$cmd status=${result.optString("status")} error=${result.optInt("errorCode", 0)}; token not logged")
+                    } finally { response.recycle() } } }
+                }
+            }
+            fun refreshGuidanceIfNeeded() {
+                if (diagnosticOnly || !alive() || !registered) return
+                val service = remote ?: return
+                val issuedToken = authToken.takeIf { it.isNotEmpty() } ?: return
+                if (AmapLinkNavigation.snapshot() != null) return
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastRefreshAt < 3_000L) return
+                lastRefreshAt = now
+                queue {
+                    if (alive() && registered && AmapLinkNavigation.snapshot() == null) {
+                        queryGuidance(service, issuedToken, "map_ready")
+                    }
+                }
+            }
             fun retire() {
-                retired = true; authenticated = false
+                retired = true; authenticated = false; authToken = ""
                 AmapLinkNavigation.clear(navigationToken)
                 state.invalidate(token)
                 main.removeCallbacks(watchdog)

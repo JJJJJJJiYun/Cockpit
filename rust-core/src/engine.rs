@@ -46,7 +46,7 @@ pub enum SourceEvent {
     EncoderFrameRate(u32),
     ResetVideoSource(u64),
     ReplayVideoSource,
-    VideoBacklogDropped { frames: usize, bytes: usize, oldest_ms: u64 },
+    VideoBacklogDropped { frames: usize, bytes: usize, oldest_ms: u64, retained_live_keyframe: bool },
     RequestHostUi,
     RequestViewArea(crate::display_layout::ViewRequest),
     OfferFocus(crate::receiver_ui::FocusOffer),
@@ -1288,7 +1288,7 @@ async fn audio_pump(
                     let limit = if kind == crate::aux_setup::Kind::Speech {
                         voice.queue_limit(mix_rate, hold_mixed_voice)
                     } else {
-                        mix_rate as usize
+                        tts_mixed_limit(mix_rate, auxiliary.box_prompt_teardown, true, tts_mix.len())
                     };
                     let queue=if kind==crate::aux_setup::Kind::Speech {&mut voice.mix} else {&mut tts_mix};
                     // A failed independent setup hands us one buffered 48 kHz stereo clip.
@@ -1501,8 +1501,12 @@ async fn audio_pump(
                             pacing.expired_media += discarded as u64;
                         }
                     }
-                    // Half a second of interleaved stereo at the negotiated rate.
-                    let cap = mix_rate as usize;
+                    // Half a second of interleaved stereo at the negotiated rate, or up to 2 s while draining BMW nav fallback.
+                    let cap = if tts {
+                        tts_mixed_limit(mix_rate, auxiliary.box_prompt_teardown, false, mix.len())
+                    } else {
+                        mix_rate as usize
+                    };
                     let overflow = trim_mixed_pcm(mix, cap);
                     if tts {
                         pacing.dropped.tts_overflow += overflow as u64;
@@ -1893,6 +1897,7 @@ pub(crate) async fn video_pump(
     let mut recovering_backlog = false;
     let mut waiting_for_live_sync = false;
     let mut last_backlog_request = None;
+    let mut defer_backlog_idr_until: Option<tokio::time::Instant> = None;
     let mut observed_viewport_revision = 0;
     let mut applied_source_epoch = 0;
     // 16ms tick：仅用于 keepAlive 节拍（真帧由视频泵推送）
@@ -1933,9 +1938,13 @@ pub(crate) async fn video_pump(
             if let Some(owner) = source_owner { crate::carwith_source::request_fresh_video(owner); }
             else { crate::emit_force_keyframe(); }
         }
+        let backlog_idr_ready = defer_backlog_idr_until
+            .is_none_or(|until| tokio::time::Instant::now() >= until);
         if recovering_backlog
+            && backlog_idr_ready
             && last_backlog_request.is_none_or(|at: tokio::time::Instant| at.elapsed() >= Duration::from_secs(3)) {
             if let Some(s) = &sender {
+                defer_backlog_idr_until = None;
                 last_backlog_request = Some(tokio::time::Instant::now());
                 s.note_keyframe_request("backlog_recovery");
                 if let Some(owner) = source_owner { crate::carwith_source::request_fresh_video(owner); }
@@ -1960,6 +1969,7 @@ pub(crate) async fn video_pump(
                     recovering_backlog = false;
                     waiting_for_live_sync = false;
                     last_backlog_request = None;
+                    defer_backlog_idr_until = None;
                     crate::emit_force_keyframe();
                     if let Some(owner)=source_owner {crate::carwith_source::replay(owner);}
                     emit_log(&format!("VIDEO: sender ready; discarded_before_ready_units={before_ready_units}; request fresh SPS/PPS/IDR"));
@@ -1987,6 +1997,7 @@ pub(crate) async fn video_pump(
                         recovering_backlog = false;
                         waiting_for_live_sync = false;
                         last_backlog_request = None;
+                        defer_backlog_idr_until = None;
                         if let Some(s) = &sender { s.note_keyframe_request("resume"); }
                         if let Some(owner)=source_owner {crate::carwith_source::replay(owner);}
                         crate::emit_force_keyframe();
@@ -2000,6 +2011,7 @@ pub(crate) async fn video_pump(
                     recovering_backlog = false;
                     waiting_for_live_sync = false;
                     last_backlog_request = None;
+                    defer_backlog_idr_until = None;
                     let _=reply.send(());
                     emit_log("VIDEO: old sender released; screen lifecycle pause acknowledged");
                 }
@@ -2021,15 +2033,17 @@ pub(crate) async fn video_pump(
                     (None,video_rx.recv(connection).await)
                 }
             } => { let (output_mode,ev)=ev; match ev {
-                Some(SourceEvent::VideoBacklogDropped { frames, bytes, oldest_ms }) => {
+                Some(SourceEvent::VideoBacklogDropped { frames, bytes, oldest_ms, retained_live_keyframe }) => {
                     if viewport_projection.is_some() { video_pipeline.lock().withdraw_viewport(); }
                     converted.clear();
                     converter.discard_backlog();
                     recovering_backlog = sender.is_some();
                     waiting_for_live_sync = recovering_backlog;
+                    defer_backlog_idr_until = (recovering_backlog && retained_live_keyframe)
+                        .then(|| tokio::time::Instant::now() + Duration::from_millis(120));
                     if let Some(s) = sender.as_mut() {
                         s.reset_source();
-                        emit_log(&format!("VIDEO-QUEUE: recovery conn={:?} dropped_frames={frames} dropped_bytes={bytes} oldest_ms={oldest_ms}; waiting for live sync", s.connection_id()));
+                        emit_log(&format!("VIDEO-QUEUE: recovery conn={:?} dropped_frames={frames} dropped_bytes={bytes} oldest_ms={oldest_ms} retained_idr={retained_live_keyframe}; waiting for live sync", s.connection_id()));
                     }
                 }
                 Some(event @ (SourceEvent::ResetVideoSource(_) | SourceEvent::ReplayVideoSource)) => {
@@ -2045,6 +2059,7 @@ pub(crate) async fn video_pump(
                     };
                     converted.clear();
                     waiting_for_live_sync = recovering_backlog;
+                    defer_backlog_idr_until = None;
                     if let Some(s) = sender.as_mut() { s.reset_source(); }
                     let path = if fresh_source { "fresh source round" } else { "cached replay in current source round" };
                     emit_log(&format!("CARWITH-VIDEO: {path}; waiting for current configuration and IDR"));
@@ -2222,6 +2237,7 @@ pub(crate) async fn video_pump(
                             if recovering_backlog {
                                 recovering_backlog = false;
                                 last_backlog_request = None;
+                                defer_backlog_idr_until = None;
                                 emit_log(&format!("VIDEO-QUEUE: recovered conn={:?} first_frame_pts_us={pts}", s.connection_id()));
                             }
                         }
@@ -2754,6 +2770,16 @@ impl VoicePcm {
     }
 }
 
+fn tts_mixed_limit(mix_rate: u32, bmw_prompt_teardown: bool, fallback_handoff: bool, queued_len: usize) -> usize {
+    let regular = mix_rate as usize; // Half a second of interleaved stereo.
+    // Match BMW's 2 s independent-nav opening buffer during fallback handoff and while draining.
+    if bmw_prompt_teardown && (fallback_handoff || queued_len > regular) {
+        4 * regular
+    } else {
+        regular
+    }
+}
+
 // Queues are interleaved stereo. Retire whole frames and report frames, not samples.
 fn trim_mixed_pcm(queue: &mut VecDeque<i16>, sample_limit: usize) -> usize {
     let overflow = (queue.len() / 2).saturating_sub(sample_limit / 2);
@@ -2779,6 +2805,15 @@ mod voice_mix_tests {
         for _ in 0..200 { hold = mixed_duck_hold(hold, &navigation, SPF, false); }
         assert_eq!(hold, 0);
         assert_eq!(navigation.len(), SPF * 4);
+    }
+
+    #[test]
+    fn bmw_navigation_fallback_preserves_two_second_opening_and_returns_to_half_second_after_drain() {
+        let regular = 48_000usize;
+        assert_eq!(tts_mixed_limit(48_000, false, true, 0), regular);
+        assert_eq!(tts_mixed_limit(48_000, true, true, 0), 4 * regular);
+        assert_eq!(tts_mixed_limit(48_000, true, false, regular + 2), 4 * regular);
+        assert_eq!(tts_mixed_limit(48_000, true, false, regular), regular);
     }
 
     #[test]

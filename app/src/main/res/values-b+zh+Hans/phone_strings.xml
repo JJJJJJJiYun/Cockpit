@@ -82,6 +82,13 @@
     <string name="phone_ducking_for_navigation">"导航闪避中"</string>
     <string name="phone_playing">"播放中"</string>
     <string name="phone_audio">"音频"</string>
+    <string name="phone_wifi_band">"Wi-Fi 频段"</string>
+    <string name="phone_wifi_band_6g">"6GHz · %1$dMHz"</string>
+    <string name="phone_wifi_band_5g">"5GHz · %1$dMHz"</string>
+    <string name="phone_wifi_band_24g">"2.4GHz · %1$dMHz"</string>
+    <string name="phone_cluster_map">"仪表地图"</string>
+    <string name="phone_cluster_map_ready">"已就绪"</string>
+    <string name="phone_cluster_map_waiting">"等待导航"</string>
     <string name="phone_shizuku_enhanced_mode">"增强已启用 · 静默入网、真实蓝牙 MAC"</string>
     <string name="phone_off_tap_to_set_up">"未启用 · 点此设置"</string>
     <string name="phone_control_channel_connected">"控制已连接"</string>

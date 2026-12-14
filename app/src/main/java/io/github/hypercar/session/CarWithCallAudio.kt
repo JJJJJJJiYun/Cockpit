@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Binder
+import android.os.Build
 import android.os.SystemClock
 import io.github.hypercar.bluetooth.CarHfpAudio
 import io.github.hypercar.core.RustCoreBridge
@@ -14,11 +15,13 @@ import io.github.hypercar.spike.SpikeShell
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicReference
 
 internal object CarWithCallAudio {
@@ -99,8 +102,18 @@ internal object CarWithCallAudio {
             identityPolled = false
             runCatching { SpikeShell.pollCallAudioIdentity(verify = false, log) }
         }
+        val modeChanged = Channel<Unit>(Channel.CONFLATED)
+        val modeListener = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            AudioManager.OnModeChangedListener {
+                modeChanged.trySend(Unit)
+                bluetooth?.signalChange()
+            }.also { listener ->
+                runCatching { audio.addOnModeChangedListener({ it.run() }, listener) }
+            }
+        } else null
         suspend fun awaitRouteChange() {
-            if (bluetooth == null) delay(250) else bluetooth.awaitChange(250)
+            if (bluetooth == null) withTimeoutOrNull(250) { modeChanged.receive() }
+            else bluetooth.awaitChange(250)
         }
 
         try {
@@ -291,6 +304,10 @@ internal object CarWithCallAudio {
                 awaitRouteChange()
             }
         } finally {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && modeListener != null) {
+                runCatching { audio.removeOnModeChangedListener(modeListener) }
+            }
+            modeChanged.close()
             hfpIdentityProbe?.cancel()
             shellOffer.set(null)
             if (foreground?.offer != null) runCatching { SpikeShell.closeCallAudio(token) }

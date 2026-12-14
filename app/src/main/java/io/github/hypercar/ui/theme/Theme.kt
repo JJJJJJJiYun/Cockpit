@@ -67,12 +67,12 @@ private fun gradientsFor(p: AppPalette) = GradientSpecs(
 )
 
 private fun glassFor(p: AppPalette) = GlassSpecs(
-    panelTint = if (p.dark) Color(0x9C151D2B) else Color(0xBAFFFFFF),
-    strokeColor = if (p.dark) Color(0x40A9C4F5) else Color(0xB8FFFFFF),
-    strokeWidth = 1.dp,
+    panelTint = if (p.dark) Color(0xB8171F2E) else Color(0xE0FFFFFF),
+    strokeColor = if (p.dark) Color(0x28FFFFFF) else Color(0x160F172A),
+    strokeWidth = 0.75.dp,
     glowColor = p.accent,
     scrimColor = p.scrim,
-    cornerRadius = 22.dp,
+    cornerRadius = 24.dp,
 )
 
 val LocalGradients = staticCompositionLocalOf { gradientsFor(LightAppPalette) }

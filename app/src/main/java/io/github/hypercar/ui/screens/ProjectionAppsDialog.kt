@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.AlertDialog
+import io.github.hypercar.ui.components.GlassDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -50,7 +50,7 @@ internal fun ProjectionAppsDialog(onClose: () -> Unit) {
     val visible = (candidates.orEmpty() + unavailable.sorted().map { ProjectionApps.Candidate(it, it) })
         .filter { it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true) }
         .sortedBy { it.packageName !in selected }
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onClose,
         title = { Text(stringResource(R.string.phone_projection_apps)) },
         text = {

@@ -6,6 +6,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
+import io.github.hypercar.ui.components.LocalFloatingTopBarClearance
 import io.github.hypercar.R
 import io.github.hypercar.core.localizedStatus
 import androidx.compose.foundation.rememberScrollState
@@ -147,7 +148,7 @@ fun HomeScreen(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                    .padding(horizontal = 20.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Column(
@@ -157,6 +158,7 @@ fun HomeScreen(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
+                    Spacer(modifier = Modifier.height(LocalFloatingTopBarClearance.current))
                     Setup()
                     StatusHeroCard(
                         startEnabled = startup.manualReady && selection.profile != null,
@@ -187,6 +189,7 @@ fun HomeScreen(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
+                    Spacer(modifier = Modifier.height(LocalFloatingTopBarClearance.current))
                     if (startup.manualReady) Checklist()
                     if (snapshot.link is io.github.hypercar.core.LinkState.Connected) {
                         ConnectionStageCard(snapshot.pipeline.takeIf { it.active }
@@ -201,9 +204,10 @@ fun HomeScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 16.dp),
+                    .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
+                Spacer(modifier = Modifier.height(8.dp + LocalFloatingTopBarClearance.current))
                 Setup()
                 // 第一张卡：实时步骤（Negotiating 时显示 link.step）
                 StatusHeroCard(

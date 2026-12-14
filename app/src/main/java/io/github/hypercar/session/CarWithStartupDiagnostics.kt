@@ -42,8 +42,18 @@ internal object CarWithStartupDiagnostics {
             "CarlifeAdbActivity|CarlifeDialogActivity|CarlinkService|com.miui.carlink.*PermissionActivity|" +
             "connect has started!|isShowCta|connectSwitch.*is false|carWithEnable.*is false|" +
             "samsung_carlife_begin_to_listened|com.baidu.carlife.samsung|com.baidu.carlife.honor"
-        val events = ShizukuTools.exec("logcat -d -T '$since' -v brief -e '$markers' HyperCar:S HyperCar-Core:S adbd:S '*:V' | tail -n 12")
-        val lines = events.out.lineSequence().filter { it.isNotBlank() && !it.startsWith("---------") }.toList()
+        val events = ShizukuTools.exec("logcat -d -T '$since' -v brief -e '$markers' HyperCar:S HyperCar-Core:S adbd:S '*:V' | tail -n 20")
+        val oppoAllowedTag = Regex("""^[VDIWEF]/(?:ActivityTaskManager|ActivityManager|WindowManager|DisplayManager|OCar|CarLife|OplusCar|CarLink)""")
+        val oppoCarlifeActivity = Regex("""com\.oplus\.ocar/[.\w]*CarlifeActivity""")
+        val lines = events.out.lineSequence()
+            .filter { it.isNotBlank() && !it.startsWith("---------") }
+            .filter { line ->
+                provider != CarWithSourceProvider.Oppo ||
+                    oppoAllowedTag.containsMatchIn(line) ||
+                    oppoCarlifeActivity.containsMatchIn(line)
+            }
+            .take(12)
+            .toList()
         lines.forEach { emit("system=${it.take(360)}") }
         if (lines.isEmpty() || events.err.isNotBlank()) {
             emit("system_events=${if (lines.isEmpty()) "none_visible" else "partial"} stderr=${events.err.take(160)}")

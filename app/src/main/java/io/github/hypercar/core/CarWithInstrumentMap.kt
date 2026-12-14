@@ -83,6 +83,10 @@ internal object CarWithInstrumentMap {
     private var diagStaleFrames = 0
     private var diagCaptureTotalMs = 0L
     private var diagCaptureMaxMs = 0L
+    private var diagVerifyTotalMs = 0L
+    private var diagMirrorTotalMs = 0L
+    private var diagPublishTotalMs = 0L
+    private var diagTimingSamples = 0
     private var diagLastFailure: String? = null
     private var nextCaptureFailureLogAt = 0L
 
@@ -113,12 +117,14 @@ internal object CarWithInstrumentMap {
     }
 
     fun invalidate() {
+        val activeBinder = SpikeShell.userServiceBinder
         synchronized(lifecycle) {
             active = false
             activatedAtMs = 0L
             probes.retire()
             revisions.incrementAndGet()
             published = null
+            HyperCarRepo.updateClusterMapReady(false)
             foregroundAccess = null
             // A source reset can occur without the projected page actually changing.
             foreground.observe(null, null)
@@ -136,9 +142,16 @@ internal object CarWithInstrumentMap {
                 diagStaleFrames = 0
                 diagCaptureTotalMs = 0L
                 diagCaptureMaxMs = 0L
+                diagVerifyTotalMs = 0L
+                diagMirrorTotalMs = 0L
+                diagPublishTotalMs = 0L
+                diagTimingSamples = 0
                 diagLastFailure = null
                 nextCaptureFailureLogAt = 0L
             }
+        }
+        if (activeBinder != null) {
+            worker.execute { runCatching { SpikeShell.releaseInstrumentMapMirror(activeBinder) } }
         }
     }
 
@@ -170,6 +183,7 @@ internal object CarWithInstrumentMap {
                     published = null
                     foreground.observe(null, null)
                     nextProbe = 0L
+                    HyperCarRepo.updateClusterMapReady(false)
                 }
             }
         }
@@ -184,8 +198,9 @@ internal object CarWithInstrumentMap {
         }
         if (isCurrent(binding) && HyperCarRepo.verifyInstrumentMapAccess() === ticket.access && isCurrent(binding)) {
             if (HyperCarRepo.carWithLinkHudFallbackAllowed) {
+                val stages = SpikeShell.lastInstrumentMapTimings(ticket.service)
                 recordOppoCaptureDiag(ticket.source.id, ticket.source.width, ticket.source.height,
-                    plan.areaWidth, plan.areaHeight, ok = true, stale = false, elapsedMs)
+                    plan.areaWidth, plan.areaHeight, ok = true, stale = false, elapsedMs, stages = stages)
             }
             return frame
         }
@@ -207,6 +222,7 @@ internal object CarWithInstrumentMap {
         stale: Boolean,
         captureMs: Long,
         failure: String? = null,
+        stages: LongArray? = null,
     ) {
         val now = SystemClock.elapsedRealtime()
         val key = "$displayId:${srcW}x${srcH}->${targetW}x${targetH}"
@@ -220,10 +236,22 @@ internal object CarWithInstrumentMap {
                 diagStaleFrames = 0
                 diagCaptureTotalMs = 0L
                 diagCaptureMaxMs = 0L
+                diagVerifyTotalMs = 0L
+                diagMirrorTotalMs = 0L
+                diagPublishTotalMs = 0L
+                diagTimingSamples = 0
                 diagLastFailure = null
             }
             when {
-                ok -> diagOkFrames++
+                ok -> {
+                    diagOkFrames++
+                    if (stages != null && stages.size >= 3) {
+                        diagVerifyTotalMs += stages[0]
+                        diagMirrorTotalMs += stages[1]
+                        diagPublishTotalMs += stages[2]
+                        diagTimingSamples++
+                    }
+                }
                 stale -> diagStaleFrames++
                 else -> {
                     diagNullFrames++
@@ -243,16 +271,23 @@ internal object CarWithInstrumentMap {
             val total = (diagOkFrames + diagNullFrames + diagStaleFrames).coerceAtLeast(1)
             val fps = diagOkFrames * 1000.0 / windowMs.coerceAtLeast(1L)
             val avgMs = diagCaptureTotalMs / total
+            val stageSuffix = if (diagTimingSamples > 0) {
+                " verifyAvgMs=${diagVerifyTotalMs / diagTimingSamples} mirrorAvgMs=${diagMirrorTotalMs / diagTimingSamples} publishAvgMs=${diagPublishTotalMs / diagTimingSamples}"
+            } else ""
             val failSuffix = diagLastFailure?.let { " lastFail=[$it]" }.orEmpty()
             val line = "CARWITH-MAP-DIAG: display=$displayId src=${srcW}x${srcH} " +
                 "dst=${targetW}x${targetH} ok=$diagOkFrames null=$diagNullFrames stale=$diagStaleFrames " +
-                "fps=${"%.1f".format(java.util.Locale.US, fps)} avgMs=$avgMs maxMs=$diagCaptureMaxMs$failSuffix"
+                "fps=${"%.1f".format(java.util.Locale.US, fps)} avgMs=$avgMs maxMs=$diagCaptureMaxMs$stageSuffix$failSuffix"
             diagWindowStartMs = now
             diagOkFrames = 0
             diagNullFrames = 0
             diagStaleFrames = 0
             diagCaptureTotalMs = 0L
             diagCaptureMaxMs = 0L
+            diagVerifyTotalMs = 0L
+            diagMirrorTotalMs = 0L
+            diagPublishTotalMs = 0L
+            diagTimingSamples = 0
             diagLastFailure = null
             line
         }
@@ -295,6 +330,7 @@ internal object CarWithInstrumentMap {
                     published = null
                     foreground.observe(null, null)
                     state.clear()
+                    HyperCarRepo.updateClusterMapReady(false)
                 }
             }
         }, 2500, TimeUnit.MILLISECONDS)
@@ -324,9 +360,10 @@ internal object CarWithInstrumentMap {
                         }
                         if (published != null) HyperCarRepo.log("CARWITH-MAP: native map display no longer available")
                         published = null
+                        HyperCarRepo.updateClusterMapReady(false)
                         state.clear()
                         emptyProbes++
-                        if (HyperCarRepo.carWithLinkHudFallbackAllowed) {
+                        if (HyperCarRepo.carWithLinkHudFallbackAllowed && HyperCarRepo.isMainVideoFlowing()) {
                             if (!loggedOppoDiagnostics && emptyProbes >= 5) {
                                 loggedOppoDiagnostics = true
                                 HyperCarRepo.logCarPlusMapDiscoveryDiagnostics()
@@ -340,6 +377,7 @@ internal object CarWithInstrumentMap {
                         val ticket = state.update(source, binder, access)
                         if (published?.ticket !== ticket) {
                             published = Binding(ticket)
+                            HyperCarRepo.updateClusterMapReady(true)
                             val elapsed = activatedAtMs.takeIf { it > 0L }?.let { (SystemClock.elapsedRealtime() - it).coerceAtLeast(0L) }
                             HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height} windowBound=${source.windowToken != null}" +
                                 (elapsed?.let { " discoveredMs=$it" } ?: ""))

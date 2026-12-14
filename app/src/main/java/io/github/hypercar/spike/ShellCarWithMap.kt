@@ -208,9 +208,9 @@ internal object ShellCarWithMap {
     }
 
     fun currentSystemWindow(context: Context, source: CarWithMapIdentity, displays: List<String>,
-        onWindowLost: () -> Unit): InstrumentMapWindow? {
+        preloadedWindows: List<String>? = null, onWindowLost: () -> Unit): InstrumentMapWindow? {
         val (api, service) = manager()
-        val windows = ShellInstrumentMap.windowDump("windows") ?: return null
+        val windows = preloadedWindows ?: ShellInstrumentMap.windowDump("windows") ?: return null
         val selected = if (source.carPlusOwner) {
             verifiedCarPlusWindow(context, candidates(api, service, CarWithSourceProvider.Oppo.packageName), displays, windows)
         } else {

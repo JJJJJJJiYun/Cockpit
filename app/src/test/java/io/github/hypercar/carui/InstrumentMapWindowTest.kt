@@ -173,4 +173,61 @@ class InstrumentMapWindowTest {
                 }),
         )
     }
+
+    @Test fun reusableMirrorCacheReusesSameIdentityAndRecreatesOnIdentityBinderOrFailureChange() {
+        data class FakeMirror(val seq: Int, val displayId: Int, var valid: Boolean = true)
+        val cache = ShellInstrumentMap.ReusableMirrorCache<ShellInstrumentMap.MirrorKey, FakeMirror>()
+        var nextSeq = 1
+        val released = mutableListOf<Int>()
+        var freshCalls = 0
+        var onceCalls = 0
+        val binderA = Any()
+        val binderB = Any()
+
+        fun key(displayId: Int, token: String? = "tok1", uniqueId: String? = "virt:1", binder: Any = binderA) =
+            ShellInstrumentMap.MirrorKey(displayId, uniqueId, token, "com.oplus.ocar", binder)
+
+        fun take(
+            k: ShellInstrumentMap.MirrorKey,
+            onceResult: (FakeMirror) -> String? = { "once:${it.seq}" },
+            freshResult: (FakeMirror) -> String? = { "fresh:${it.seq}" },
+        ) = cache.capture(
+            key = k,
+            isValid = { it.valid },
+            create = { FakeMirror(nextSeq++, k.displayId) },
+            release = { released += it.seq },
+            captureOnce = { onceCalls++; onceResult(it) },
+            captureFresh = { freshCalls++; freshResult(it) },
+        )
+
+        val k1 = key(12)
+        assertEquals("fresh:1", take(k1))
+        assertEquals("once:1", take(k1))
+        assertEquals(1, freshCalls)
+        assertEquals(1, onceCalls)
+        assertTrue(released.isEmpty())
+
+        // Stale mirror returning null triggers release + 1-shot fresh recreate.
+        assertEquals("fresh:2", take(k1, onceResult = { null }))
+        assertEquals(listOf(1), released)
+
+        // Same displayId with different windowToken invalidates and releases previous mirror.
+        assertEquals("fresh:3", take(key(12, token = "tok2")))
+        assertEquals(listOf(1, 2), released)
+
+        // Same displayId with restarted WM binder invalidates and releases previous mirror.
+        assertEquals("fresh:4", take(key(12, token = "tok2", binder = binderB)))
+        assertEquals(listOf(1, 2, 3), released)
+
+        // Exception inside fresh capture still releases newly created mirror without caching it.
+        try {
+            take(key(15), freshResult = { throw IllegalStateException("boom") })
+            assertTrue("expected exception", false)
+        } catch (_: IllegalStateException) { }
+        assertEquals(listOf(1, 2, 3, 4, 5), released)
+
+        // Clear on empty cache does nothing extra.
+        cache.clear { released += it.seq }
+        assertEquals(listOf(1, 2, 3, 4, 5), released)
+    }
 }

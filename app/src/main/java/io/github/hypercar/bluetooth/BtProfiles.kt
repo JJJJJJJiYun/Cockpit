@@ -548,6 +548,8 @@ internal class CarHfpAudio(context: Context, private val address: String, privat
 
     suspend fun awaitChange(timeoutMs: Long) { withTimeoutOrNull(timeoutMs) { changed.receive() } }
 
+    fun signalChange() { changed.trySend(Unit) }
+
     override fun onServiceConnected(profile: Int, service: BluetoothProfile) {
         if (profile != BluetoothProfile.HEADSET || service !is BluetoothHeadset) return
         val release = synchronized(lock) {

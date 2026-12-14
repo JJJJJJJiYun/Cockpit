@@ -106,10 +106,12 @@ import io.github.hypercar.ui.theme.ElectricCyan
 import io.github.hypercar.ui.theme.HyperCarBackground
 import io.github.hypercar.ui.theme.HyperCarTheme
 import io.github.hypercar.ui.theme.MintGreen
+import io.github.hypercar.ui.components.FloatingGlassTopBar
 import io.github.hypercar.ui.components.GlassLighting
 import io.github.hypercar.ui.components.LiquidGlassNavBar
 import io.github.hypercar.ui.components.LiquidGlassNavItem
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
+import io.github.hypercar.ui.components.LocalFloatingTopBarClearance
 import io.github.hypercar.ui.theme.TextPrimary
 import kotlinx.coroutines.delay
 import io.github.hypercar.ui.theme.TextSecondary
@@ -349,7 +351,23 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     }
     val backdropLayer = rememberGraphicsLayer()
     var backdropOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    val topBarClearance = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 58.dp
     val navBarClearance = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 76.dp
+    val topTitle = if (current == AppTab.Home) "HyperCar" else stringResource(current.title)
+    val topDotColor = when (currentLink) {
+        is LinkState.Connected -> MintGreen
+        is LinkState.Negotiating -> ElectricCyan
+        is LinkState.Failed -> CoralError
+        is LinkState.Stopping -> AmberWarning
+        is LinkState.Idle -> TextSecondary
+    }
+    val topStatusText = when (currentLink) {
+        is LinkState.Connected -> currentLink.carName
+        is LinkState.Negotiating -> stringResource(R.string.phone_negotiating)
+        is LinkState.Failed -> stringResource(R.string.phone_connection_failed)
+        is LinkState.Stopping -> stringResource(R.string.phone_disconnecting_status)
+        is LinkState.Idle -> stringResource(R.string.phone_standby)
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Box(
@@ -363,11 +381,13 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         ) {
             HyperCarBackground()
             GlassLighting {
-                CompositionLocalProvider(LocalFloatingNavBarClearance provides navBarClearance) {
+                CompositionLocalProvider(
+                    LocalFloatingTopBarClearance provides topBarClearance,
+                    LocalFloatingNavBarClearance provides navBarClearance,
+                ) {
                     Scaffold(
                         containerColor = Color.Transparent,
                         contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
-                        topBar = { StatusStrip(link = currentLink) },
                     ) { innerPadding ->
                         Box(
                             modifier = Modifier
@@ -435,6 +455,16 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                 }
             }
         }
+        FloatingGlassTopBar(
+            title = topTitle,
+            statusText = topStatusText,
+            statusColor = topDotColor,
+            statusIdle = currentLink is LinkState.Idle,
+            backdropLayer = backdropLayer,
+            backdropOriginInRoot = backdropOriginInRoot,
+            projectionBusy = projectionBusy,
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
         LiquidGlassNavBar(
             items = navItems,
             selectedIndex = tabIndex,
@@ -444,77 +474,6 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
             projectionBusy = projectionBusy,
             modifier = Modifier.align(Alignment.BottomCenter),
         )
-    }
-}
-
-/**
- * 顶部窄条：连接态色点 + HyperCar 字标 + 车名缩写。
- */
-@Composable
-private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
-    val palette = io.github.hypercar.ui.theme.LocalAppPalette.current
-    val dotColor = when (link) {
-        is LinkState.Connected -> MintGreen
-        is LinkState.Negotiating -> ElectricCyan
-        is LinkState.Failed -> CoralError
-        is LinkState.Stopping -> AmberWarning
-        is LinkState.Idle -> TextSecondary
-    }
-    val statusText = when (link) {
-        is LinkState.Connected -> link.carName
-        is LinkState.Negotiating -> stringResource(R.string.phone_negotiating)
-        is LinkState.Failed -> stringResource(R.string.phone_connection_failed)
-        is LinkState.Stopping -> stringResource(R.string.phone_disconnecting_status)
-        is LinkState.Idle -> stringResource(R.string.phone_standby)
-    }
-
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(Color.Transparent)
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = "HyperCar",
-            style = MaterialTheme.typography.titleMedium.copy(
-                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-            ),
-            color = TextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Row(
-            modifier = Modifier
-                .background(
-                    if (palette.dark) Color(0x8A172030) else Color(0xC8FFFFFF),
-                    CircleShape,
-                )
-                .border(
-                    1.dp,
-                    if (palette.dark) Color(0x40A9C4F5) else Color(0xDCFFFFFF),
-                    CircleShape,
-                )
-                .padding(horizontal = 11.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .background(dotColor, CircleShape),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (link is LinkState.Idle) TextSecondary else TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
     }
 }
 

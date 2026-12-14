@@ -10,7 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
+import io.github.hypercar.ui.components.GlassDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -59,9 +59,8 @@ internal fun UpdateDialogs() {
     }
     val info = offer ?: return
     val titles = remember(info) { info.updateTitles() }
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = { offer = null },
-        containerColor = SurfaceInset,
         title = { Text(stringResource(R.string.phone_new_version_available, info.version), color = TextPrimary) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -106,9 +105,8 @@ private fun InstallDialog(state: InstallState) {
         allowed = context.packageManager.canRequestPackageInstalls()
         if (allowed) install()
     }
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = UpdateInstaller::close,
-        containerColor = SurfaceInset,
         title = { Text("HyperCar ${state.info.version}", color = TextPrimary) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {

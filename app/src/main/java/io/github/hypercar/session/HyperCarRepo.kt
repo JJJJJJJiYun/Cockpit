@@ -823,8 +823,28 @@ object HyperCarRepo {
             scope.launch {
                 ShizukuTools.status.collect { state ->
                     refreshSystemState()
-                    if (state == io.github.hypercar.shizuku.ShizukuState.Ready && SettingsStore.autoConnect &&
-                        SettingsStore.carSource == "car_ui" && !hasCurrentSession) startAutomaticListening(app)
+                    if (state == io.github.hypercar.shizuku.ShizukuState.Ready) {
+                        val needsShellWarmup = SettingsStore.headUnitProfileId == HeadUnitProfiles.BMW_ID85.id ||
+                            SettingsStore.carSource == "car_ui" ||
+                            (SettingsStore.autoConnect && SettingsStore.carSource == "carwith")
+                        if (needsShellWarmup && !SpikeShell.isConnected()) {
+                            scope.launch {
+                                val t0 = SystemClock.elapsedRealtime()
+                                try {
+                                    val result = SpikeShell.connect(app)
+                                    val elapsed = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
+                                    log("SHIZUKU-WARMUP: shell=$result elapsedMs=$elapsed")
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (error: Exception) {
+                                    log("SHIZUKU-WARMUP: failed=${error.javaClass.simpleName}")
+                                }
+                            }
+                        }
+                        if (SettingsStore.autoConnect && SettingsStore.carSource == "car_ui" && !hasCurrentSession) {
+                            startAutomaticListening(app)
+                        }
+                    }
                 }
             }
             scope.launch {
@@ -1153,6 +1173,7 @@ object HyperCarRepo {
     internal val carLifeLinkTripAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsLinkTrip(sessionCarSource)
     internal val instrumentMapAllowed: Boolean get() = mapNavigationAllowed || instrumentMapAccess != null
+    private val clusterMapFeatureEnabled: Boolean get() = mapNavigationAllowed || carWithInstrumentMapAllowed
 
     internal fun notifyCarWithMapDisplayReady() {
         val ctx = appContext() ?: return
@@ -1161,11 +1182,25 @@ object HyperCarRepo {
         }
     }
 
+    internal fun isMainVideoFlowing(): Boolean {
+        val snap = _snapshots.value
+        return snap.connectionAttemptId == connectionAttemptId &&
+            snap.pipeline.active &&
+            snap.pipeline.hasCarPlusVideo()
+    }
+
+    internal fun updateClusterMapReady(ready: Boolean) {
+        val enabled = clusterMapFeatureEnabled
+        val current = _snapshots.value
+        if (current.clusterMapReady == ready && current.clusterMapEnabled == enabled) return
+        _snapshots.update { it.copy(clusterMapReady = ready, clusterMapEnabled = enabled) }
+    }
+
     internal fun logCarPlusMapDiscoveryDiagnostics() {
-        if (!SettingsStore.debugLogEnabled || !carWithLinkHudFallbackAllowed || !ShizukuTools.isReady) return
+        if (!SettingsStore.debugLogEnabled || !carWithLinkHudFallbackAllowed || !ShizukuTools.isReady || !isMainVideoFlowing()) return
         val attempt = connectionAttemptId
         scope.launch {
-            if (connectionAttemptId != attempt || !SettingsStore.debugLogEnabled || !carWithLinkHudFallbackAllowed) return@launch
+            if (connectionAttemptId != attempt || !SettingsStore.debugLogEnabled || !carWithLinkHudFallbackAllowed || !isMainVideoFlowing()) return@launch
             val vdCmd = "timeout 2 dumpsys -t 2 display | grep -E 'DisplayDeviceInfo\\{.*VIRTUAL' | head -n 8"
             val winCmd = """timeout 2 dumpsys -t 2 window displays | awk '/Display: mDisplayId=/{id=${'$'}0; gsub(/.*mDisplayId=/, "", id); gsub(/[^0-9].*/, "", id); keep=(id+0 > 0)} keep && /Display: mDisplayId=|mCurrentFocus=Window\{.*(com\.autonavi\.minimap|com\.oplus\.ocar)|mImeWindow=|type=ime/{print}' | head -n 20"""
             val amapCmd = """timeout 2 dumpsys -t 2 window windows | awk '/Window #[0-9]+ Window\{.*(com\.autonavi\.minimap|com\.oplus\.ocar)/{n=18} n>0{if(${'$'}0 ~ /Window #|mDisplayId=|mOwnerUid=|mHasSurface=|isOnScreen=|isVisible=|mObscured=/) print; n--}' | head -n 36"""
@@ -2966,7 +3001,10 @@ object HyperCarRepo {
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (network != expected || sessionNetworkMonitor !== this) return
-                val wifiInfo = if (bmwRecovery) caps.transportInfo as? android.net.wifi.WifiInfo else null
+                val wifiInfo = caps.transportInfo as? android.net.wifi.WifiInfo
+                if (boundNetwork == network && wifiLosses === losses) {
+                    updateBoundWifiFrequency(losses.attempt, network, wifiInfo?.frequency)
+                }
                 if (bmwRecovery && boundNetwork == network && wifiLosses === losses) {
                     ctrlAdvertiser?.takeIf { it.attemptId == losses.attempt }?.let { advertiser ->
                         advertiser.observeNetworkProof(network) observe@{
@@ -4762,6 +4800,9 @@ object HyperCarRepo {
                 pipeline = s.pipeline.copy(active = false),
                 video = VideoStats(),
                 audio = AudioStats(),
+                wifiFrequencyMhz = null,
+                clusterMapReady = false,
+                clusterMapEnabled = false,
                 shizukuReady = ShizukuTools.isReady,
                 logRecording = logRecording,
             )
@@ -6135,6 +6176,9 @@ object HyperCarRepo {
                         verifiedReceiver = receiver)
                 log("CAR-WIFI-RESUME: 已接入专用 Wi-Fi，ctrl_submitted=$submitted")
             } finally { autoConnectChanges.unlock() }
+            if (boundNetwork == network && current()) {
+                maybePrelaunchBmwOppoCarPlus(context, advertiser.attemptId, network)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -8238,7 +8282,14 @@ object HyperCarRepo {
                 }
                 log("SESSION 失败: $reason")
                 releaseSessionResources(endOldRfcomm, AutomaticConnectionPolicy.keepListeningAfterStop(SettingsStore.autoConnect, automaticPauseRemaining > 0))
-                _snapshots.update { it.clearVideoAssessment().copy(link = LinkState.Failed(reason)) }
+                _snapshots.update {
+                    it.clearVideoAssessment().copy(
+                        link = LinkState.Failed(reason),
+                        wifiFrequencyMhz = null,
+                        clusterMapReady = false,
+                        clusterMapEnabled = false,
+                    )
+                }
                 if (if (wifiLost) wifiRetry != null else allowReconnect)
                     scheduleAutoReconnect("失败: $reason", hadLink, receiver, wifiRetry)
                 if (SettingsStore.autoConnect) scheduleStandbyAfterCleanup()
@@ -8265,6 +8316,7 @@ object HyperCarRepo {
                     it.attempt == connectionAttemptId && link !is LinkState.Connected
                 },
                 shizukuReady = ShizukuTools.isReady,
+                clusterMapEnabled = clusterMapFeatureEnabled,
                 degradedPermissionGranted = degradedPermissionGranted(),
                 degradedLocationOn = degradedLocationOn(),
                 degradedFirstConnectDone = SettingsStore.degradedFirstConnectDone,
@@ -8840,13 +8892,22 @@ object HyperCarRepo {
 
     @Volatile private var lastLoggedWifiBandKey: String? = null
 
+    private fun updateBoundWifiFrequency(diagnosticId: Long, network: Network?, frequencyMhz: Int?) {
+        val freq = frequencyMhz?.takeIf { it > 0 } ?: return
+        if (connectionAttemptId == diagnosticId && boundNetwork == network && _snapshots.value.wifiFrequencyMhz != freq) {
+            _snapshots.update { it.copy(wifiFrequencyMhz = freq) }
+        }
+    }
+
     private fun logBmwWifiBandIfNeeded(context: Context, diagnosticId: Long, network: Network? = boundNetwork) {
-        if (headUnitProfile.id != "bmw_id85" || network == null) return
+        if (network == null) return
+        val caps = context.getSystemService(ConnectivityManager::class.java)?.getNetworkCapabilities(network)
+        val info = caps?.transportInfo as? android.net.wifi.WifiInfo
+        updateBoundWifiFrequency(diagnosticId, network, info?.frequency)
+        if (headUnitProfile.id != "bmw_id85") return
         val key = "$diagnosticId:${network.networkHandle}"
         if (lastLoggedWifiBandKey == key) return
         lastLoggedWifiBandKey = key
-        val caps = context.getSystemService(ConnectivityManager::class.java)?.getNetworkCapabilities(network)
-        val info = caps?.transportInfo as? android.net.wifi.WifiInfo
         if (info != null) {
             log("BMW-WIFI-BAND: bound attempt=$diagnosticId net=#$network freq=${info.frequency}MHz rssi=${info.rssi}dBm linkMbps=${info.linkSpeed}")
         } else {
@@ -8904,12 +8965,21 @@ object HyperCarRepo {
                 log("CARWITH-START: attempt=$diagnosticId version=$version $result")
                 kotlinx.coroutines.delay(6_000)
                 if (current()) {
-                    val pipeline = _snapshots.value.pipeline
-                    if (pipeline.hasCarPlusVideo() && pipeline.writtenFrames >= 10) {
-                        log("CARWITH-START: attempt=$diagnosticId startup diagnostics skipped (healthy video frames=${pipeline.writtenFrames})")
+                    val earlyPipeline = _snapshots.value.pipeline
+                    if (earlyPipeline.active && earlyPipeline.hasCarPlusVideo() && earlyPipeline.writtenFrames >= 10) {
+                        log("CARWITH-START: attempt=$diagnosticId startup diagnostics skipped (healthy video frames=${earlyPipeline.writtenFrames})")
                     } else {
-                        CarWithStartupDiagnostics.collect(launchTime, provider) { evidence ->
-                            if (current()) log("CARWITH-START: attempt=$diagnosticId $evidence")
+                        // Avoid running heavy ps/dumpsys/logcat right inside slow first-frame bring-up (6s..12s).
+                        kotlinx.coroutines.delay(6_000)
+                        if (current()) {
+                            val pipeline = _snapshots.value.pipeline
+                            if (pipeline.active && pipeline.hasCarPlusVideo() && pipeline.writtenFrames >= 10) {
+                                log("CARWITH-START: attempt=$diagnosticId startup diagnostics skipped after grace (healthy video frames=${pipeline.writtenFrames})")
+                            } else {
+                                CarWithStartupDiagnostics.collect(launchTime, provider) { evidence ->
+                                    if (current()) log("CARWITH-START: attempt=$diagnosticId $evidence")
+                                }
+                            }
                         }
                     }
                 }

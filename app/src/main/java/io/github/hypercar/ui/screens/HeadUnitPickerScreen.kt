@@ -42,6 +42,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
+import io.github.hypercar.ui.components.LocalFloatingTopBarClearance
 import io.github.hypercar.R
 import io.github.hypercar.headunit.HeadUnitPicker
 import io.github.hypercar.headunit.ElectricVehicleProfile
@@ -56,6 +57,7 @@ import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.ui.components.CarBrandBadge
+import io.github.hypercar.ui.components.GlassDialog
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.SectionLabel
 import io.github.hypercar.ui.theme.AmberWarning
@@ -122,7 +124,12 @@ internal fun HeadUnitPickerScreen(
 
     BackHandler { back() }
     Column(
-        modifier.fillMaxSize().imePadding().padding(horizontal = 16.dp, vertical = 8.dp),
+        modifier.fillMaxSize().imePadding().padding(
+            start = 16.dp,
+            end = 16.dp,
+            top = 8.dp + LocalFloatingTopBarClearance.current,
+            bottom = 8.dp,
+        ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -240,7 +247,7 @@ internal fun HeadUnitPickerScreen(
         val pendingLabel = pending.displayLabel(context)
         val problem = if (connected) stringResource(R.string.profile_disconnect_first)
             else pending.blockReason(context) ?: selectionError
-        AlertDialog(
+        GlassDialog(
             onDismissRequest = { if (!saving) pendingId = null },
             title = { Text(pendingLabel) },
             text = {

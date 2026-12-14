@@ -1,7 +1,14 @@
 package io.github.hypercar.ui.components
 
-import androidx.compose.ui.res.stringResource
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,9 +24,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -35,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hypercar.R
 import io.github.hypercar.core.AudioStats
+import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.core.VideoStats
@@ -74,6 +84,23 @@ fun StatGrid(
             VideoChip(snapshot.video, Modifier.weight(1f))
             AudioChip(snapshot.audio, snapshot.pipeline, Modifier.weight(1f))
         }
+        val showLiveTelemetry = snapshot.link is LinkState.Connected ||
+            snapshot.wifiFrequencyMhz != null ||
+            snapshot.clusterMapReady
+        if (showLiveTelemetry) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                WifiBandChip(snapshot.wifiFrequencyMhz, Modifier.weight(1f))
+                ClusterMapChip(
+                    enabled = snapshot.clusterMapEnabled,
+                    ready = snapshot.clusterMapReady,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
         Spacer(modifier = Modifier.height(10.dp))
         ShizukuChip(
             ready = snapshot.shizukuReady,
@@ -97,13 +124,32 @@ private fun StatChip(
     valueStyle: TextStyle = MonoMetric,
 ) {
     val palette = io.github.hypercar.ui.theme.LocalAppPalette.current
-    val chipTint = if (palette.dark) Color(0x661E2738) else Color(0x99F3F7FD)
-    val chipRim = if (palette.dark) Color(0x36FFFFFF) else Color(0xCCFFFFFF)
+    val chipTint = if (palette.dark) Color(0x70222C3E) else Color(0xCCF1F5FB)
+    val chipRim = if (palette.dark) Color(0x1EFFFFFF) else Color(0x140F172A)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && onClick != null) 0.97f else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 520f),
+        label = "stat-chip-press",
+    )
     Row(
         modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .heightIn(min = 54.dp)
-            .liquidSurface(16.dp, chipTint, chipRim)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .liquidSurface(16.dp, chipTint, chipRim, stroke = 0.75.dp, refract = false)
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        onClick = onClick,
+                    )
+                } else Modifier,
+            )
             .padding(horizontal = 11.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -197,6 +243,48 @@ private fun AudioChip(audio: AudioStats, pipeline: PipelineDiagnostics, modifier
         value = value,
         accent = accent,
         leadingIcon = Icons.Rounded.Navigation,
+        modifier = modifier,
+        valueStyle = MonoMetric.copy(fontFamily = FontFamily.Default, fontSize = 11.sp, letterSpacing = 0.sp),
+    )
+}
+
+@Composable
+private fun WifiBandChip(frequencyMhz: Int?, modifier: Modifier = Modifier) {
+    val is6g = frequencyMhz != null && frequencyMhz > 5925
+    val is5g = frequencyMhz != null && frequencyMhz in 5000..5925
+    val accent = when {
+        frequencyMhz == null -> TextSecondary
+        is6g || is5g -> MintGreen
+        else -> AmberWarning
+    }
+    val value = when {
+        frequencyMhz == null -> stringResource(R.string.phone_standby)
+        is6g -> stringResource(R.string.phone_wifi_band_6g, frequencyMhz)
+        is5g -> stringResource(R.string.phone_wifi_band_5g, frequencyMhz)
+        else -> stringResource(R.string.phone_wifi_band_24g, frequencyMhz)
+    }
+    StatChip(
+        label = stringResource(R.string.phone_wifi_band),
+        value = value,
+        accent = accent,
+        leadingIcon = Icons.Rounded.Wifi,
+        modifier = modifier,
+        valueStyle = MonoMetric.copy(fontFamily = FontFamily.Default, fontSize = 11.sp, letterSpacing = 0.sp),
+    )
+}
+
+@Composable
+private fun ClusterMapChip(enabled: Boolean, ready: Boolean, modifier: Modifier = Modifier) {
+    val value = when {
+        ready -> stringResource(R.string.phone_cluster_map_ready)
+        enabled -> stringResource(R.string.phone_cluster_map_waiting)
+        else -> stringResource(R.string.phone_off)
+    }
+    StatChip(
+        label = stringResource(R.string.phone_cluster_map),
+        value = value,
+        accent = if (ready) MintGreen else TextSecondary,
+        leadingIcon = Icons.Rounded.Map,
         modifier = modifier,
         valueStyle = MonoMetric.copy(fontFamily = FontFamily.Default, fontSize = 11.sp, letterSpacing = 0.sp),
     )

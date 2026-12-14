@@ -467,4 +467,150 @@ class WifiApRetryTest {
         assertEquals("new AP", state.finish(keepConnected = true) { fail("existing hotspot withdrawn") })
         assertTrue(state.owns("new AP"))
     }
+
+    @Test fun prefer5GhzIgnoresRemembered24GhzApWhenChannelNotDeclared() {
+        val ap24g = CarWifiApMemory.AccessPoint(history.bssid, 2462)
+        val ap5g = CarWifiApMemory.AccessPoint(history.bssid, 5785)
+        assertNull(WifiApRetry.matchingSuccessfulAp(ap24g, declaredFrequency = null, prefer5Ghz = true))
+        assertEquals(ap24g, WifiApRetry.matchingSuccessfulAp(ap24g, declaredFrequency = null, prefer5Ghz = false))
+        assertEquals(ap24g, WifiApRetry.matchingSuccessfulAp(ap24g, declaredFrequency = 2462, prefer5Ghz = true))
+        assertEquals(ap5g, WifiApRetry.matchingSuccessfulAp(ap5g, declaredFrequency = null, prefer5Ghz = true))
+    }
+
+    @Test fun staleRemembered5GhzApTriesFresh5GhzScanBeforeFullScanAndPreservesFullScanFallback() = runTest {
+        val now = { testScheduler.currentTime }
+        val fresh5g = WifiApHint("aa:bb:cc:dd:ee:05", 5220, 1.0)
+        val requests = mutableListOf<WifiApRetry.Target>()
+        val decision = WifiApRetry.FallbackDecision()
+        var first = true
+        val joined = WifiApRetry.join(
+            hint = null,
+            normalWaitMs = 20_000,
+            current = { true },
+            associated = { false },
+            now = now,
+            preferSuccessfulAp = true,
+            successfulAp = CarWifiApMemory.AccessPoint(history.bssid, 5785),
+            resolveFallback5Ghz = { fresh5g },
+        ) { target, budget ->
+            val accepted = if (first) {
+                first = false
+                true
+            } else {
+                decision.submit(consume = !budget.watchHintFailure) { true }
+            }
+            assertTrue("fallback submission blocked unexpectedly at ${target.source}", accepted)
+            requests += target
+            if (requests.size <= 2) {
+                delay(4_000)
+                null
+            } else {
+                "full_scan_ok"
+            }
+        }
+        assertEquals("full_scan_ok", joined)
+        assertEquals(listOf("successful_ap", "scan", "full_scan"), requests.map { it.source })
+        assertEquals(listOf(5785, 5220, null), requests.map { it.frequency })
+        assertEquals(listOf(history.bssid, fresh5g.bssid, null), requests.map { it.bssid })
+    }
+
+    @Test fun fresh5GhzFallbackStopsWhen5GhzSucceedsOrIgnores24GhzScan() = runTest {
+        val fresh5g = WifiApHint("aa:bb:cc:dd:ee:05", 5745, 0.5)
+        val seen5g = mutableListOf<String>()
+        val result5g = WifiApRetry.join(
+            hint = null,
+            normalWaitMs = 20_000,
+            current = { true },
+            associated = { false },
+            now = { testScheduler.currentTime },
+            preferSuccessfulAp = true,
+            successfulAp = CarWifiApMemory.AccessPoint(history.bssid, 5785),
+            resolveFallback5Ghz = { fresh5g },
+        ) { target, _ ->
+            seen5g += "${target.source}:${target.frequency ?: 0}"
+            if (target.source == "scan") "joined_5g" else null
+        }
+        assertEquals("joined_5g", result5g)
+        assertEquals(listOf("successful_ap:5785", "scan:5745"), seen5g)
+
+        val scan24g = WifiApHint("aa:bb:cc:dd:ee:24", 2462, 0.5)
+        val seen24g = mutableListOf<String>()
+        val resultFull = WifiApRetry.join(
+            hint = null,
+            normalWaitMs = 20_000,
+            current = { true },
+            associated = { false },
+            now = { testScheduler.currentTime },
+            preferSuccessfulAp = true,
+            successfulAp = CarWifiApMemory.AccessPoint(history.bssid, 5785),
+            resolveFallback5Ghz = { scan24g },
+        ) { target, _ ->
+            seen24g += "${target.source}:${target.frequency ?: 0}"
+            if (target.source == "full_scan") "joined_full" else null
+        }
+        assertEquals("joined_full", resultFull)
+        assertEquals(listOf("successful_ap:5785", "full_scan:0"), seen24g)
+    }
+
+    @Test fun twelveSecondCachedRejoinAlwaysReservesFullScanBudgetWhen5GhzScanIsSlow() = runTest {
+        val now = { testScheduler.currentTime }
+        val fresh5g = WifiApHint("aa:bb:cc:dd:ee:05", 5745, 0.5)
+
+        // Slow 2.4s scan leaves 5.6s (< 6s threshold) -> skips optional 5GHz attempt, full_scan keeps 5.6s.
+        val slowTargets = mutableListOf<Pair<String, Long>>()
+        val slowResult = WifiApRetry.join(
+            hint = null,
+            normalWaitMs = 12_000,
+            current = { true },
+            associated = { false },
+            now = now,
+            preferSuccessfulAp = true,
+            successfulAp = CarWifiApMemory.AccessPoint(history.bssid, 5785),
+            resolveFallback5Ghz = { delay(2_400); fresh5g },
+        ) { target, budget ->
+            slowTargets += target.source to budget.associationWaitMs
+            if (target.source == "successful_ap") {
+                delay(4_000)
+                null
+            } else {
+                "full_scan_saved"
+            }
+        }
+        assertEquals("full_scan_saved", slowResult)
+        assertEquals(listOf("successful_ap" to 12_000L, "full_scan" to 5_600L), slowTargets)
+
+        // Fast 500ms scan leaves 7.5s -> 5GHz attempt gets capped 3.5s check window so full_scan still keeps 4.0s.
+        val fastTargets = mutableListOf<Triple<String, Long, Long?>>()
+        val fastStart = now()
+        val fastResult = WifiApRetry.join(
+            hint = null,
+            normalWaitMs = 12_000,
+            current = { true },
+            associated = { false },
+            now = now,
+            preferSuccessfulAp = true,
+            successfulAp = CarWifiApMemory.AccessPoint(history.bssid, 5785),
+            resolveFallback5Ghz = { delay(500); fresh5g },
+        ) { target, budget ->
+            fastTargets += Triple(target.source, budget.associationWaitMs, budget.hintCheckMillis?.minus(fastStart))
+            when (target.source) {
+                "successful_ap" -> { delay(4_000); null }
+                "scan" -> {
+                    val waitUntil = checkNotNull(budget.hintCheckMillis)
+                    delay((waitUntil - now()).coerceAtLeast(0))
+                    null
+                }
+                else -> "full_scan_after_5g"
+            }
+        }
+        assertEquals("full_scan_after_5g", fastResult)
+        assertEquals(
+            listOf(
+                Triple("successful_ap", 12_000L, 4_000L),
+                Triple("scan", 7_500L, 8_000L),
+                Triple("full_scan", 4_000L, null),
+            ),
+            fastTargets,
+        )
+    }
 }

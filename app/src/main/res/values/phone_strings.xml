@@ -82,6 +82,13 @@
     <string name="phone_ducking_for_navigation">"Ducking for navigation"</string>
     <string name="phone_playing">"Playing"</string>
     <string name="phone_audio">"Audio"</string>
+    <string name="phone_wifi_band">"Wi-Fi Band"</string>
+    <string name="phone_wifi_band_6g">"6GHz · %1$dMHz"</string>
+    <string name="phone_wifi_band_5g">"5GHz · %1$dMHz"</string>
+    <string name="phone_wifi_band_24g">"2.4GHz · %1$dMHz"</string>
+    <string name="phone_cluster_map">"Cluster Map"</string>
+    <string name="phone_cluster_map_ready">"Active"</string>
+    <string name="phone_cluster_map_waiting">"Waiting"</string>
     <string name="phone_shizuku_enhanced_mode">"Enhanced mode on · silent Wi-Fi connection and hardware Bluetooth MAC"</string>
     <string name="phone_off_tap_to_set_up">"Off · tap to set up"</string>
     <string name="phone_control_channel_connected">"Control channel connected"</string>

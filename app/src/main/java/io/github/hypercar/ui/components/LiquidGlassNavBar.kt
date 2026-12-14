@@ -9,6 +9,7 @@ import android.graphics.Shader
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,7 +33,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -40,6 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -55,6 +60,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asComposeRenderEffect
@@ -94,6 +100,182 @@ import kotlin.math.roundToInt
  * 让内容既能自然滚动穿过底栏后方产生实时折射，又能在滚到底部时完整露出。
  */
 val LocalFloatingNavBarClearance = compositionLocalOf { 0.dp }
+
+/**
+ * 悬浮液态玻璃顶栏为各页面滚动容器预留的顶部安全高度，
+ * 让页面全屏铺开、内容滚动时自然从顶栏胶囊后方渐隐穿过。
+ */
+val LocalFloatingTopBarClearance = compositionLocalOf { 0.dp }
+
+/**
+ * 微信 / iOS 26 风格悬浮液态玻璃顶栏：
+ * 顶部柔和边缘渐隐 + 左右独立折射玻璃胶囊（品牌/页面标题 + 实时连接状态），
+ * 采样 [backdropLayer] 实时模糊下方滚过的卡片内容。
+ */
+@Composable
+fun FloatingGlassTopBar(
+    title: String,
+    statusText: String,
+    statusColor: Color,
+    statusIdle: Boolean,
+    backdropLayer: GraphicsLayer,
+    backdropOriginInRoot: Offset,
+    projectionBusy: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalAppPalette.current
+    val dark = palette.dark
+    val bg = palette.background
+    val topFade = remember(bg, dark) {
+        Brush.verticalGradient(
+            0.0f to bg.copy(alpha = if (dark) 0.90f else 0.92f),
+            0.58f to bg.copy(alpha = if (dark) 0.48f else 0.50f),
+            1.0f to Color.Transparent,
+        )
+    }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(topFade)
+            .statusBarsPadding()
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            BackdropGlassPill(
+                backdropLayer = backdropLayer,
+                backdropOriginInRoot = backdropOriginInRoot,
+                projectionBusy = projectionBusy,
+                horizontalPadding = 14.dp,
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                    ),
+                    color = palette.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            BackdropGlassPill(
+                backdropLayer = backdropLayer,
+                backdropOriginInRoot = backdropOriginInRoot,
+                projectionBusy = projectionBusy,
+                horizontalPadding = 12.dp,
+                modifier = Modifier.widthIn(max = 188.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .background(statusColor, CircleShape),
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (statusIdle) palette.secondaryText else palette.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackdropGlassPill(
+    backdropLayer: GraphicsLayer,
+    backdropOriginInRoot: Offset,
+    projectionBusy: Boolean,
+    horizontalPadding: androidx.compose.ui.unit.Dp,
+    modifier: Modifier = Modifier,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val palette = LocalAppPalette.current
+    val dark = palette.dark
+    val density = LocalDensity.current
+    val hardware = LocalView.current.isHardwareAccelerated
+    var pillOriginInRoot by remember { mutableStateOf(Offset.Unspecified) }
+
+    val blurEffect = remember(density, dark, hardware, projectionBusy) {
+        val radius = with(density) { (if (projectionBusy) 6.dp else if (dark) 12.dp else 10.dp).toPx() }
+        if (hardware && Build.VERSION.SDK_INT >= 31) {
+            glassOrNull {
+                AndroidRenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP).asComposeRenderEffect()
+            }
+        } else null
+    }
+    val rimBrush = remember(dark) {
+        if (dark) {
+            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.34f), Color.White.copy(alpha = 0.10f)))
+        } else {
+            Brush.verticalGradient(listOf(Color(0xFCFFFFFF), Color(0x99D6E2F5), Color(0xECFFFFFF)))
+        }
+    }
+    val tint = if (dark) Color(0x92172030) else Color(0xB8FFFFFF)
+    val shadowPaint = remember(dark) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = (if (dark) Color(0x52000000) else Color(0x18122444)).toArgb()
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .height(36.dp)
+            .onGloballyPositioned { coords -> pillOriginInRoot = coords.positionInRoot() }
+            .drawWithCache {
+                val insetX = 1.dp.toPx()
+                val blur = 12.dp.toPx()
+                val canDraw = size.width > insetX * 2f && size.height > 0f && blur > 0f
+                val r = (size.height / 2f).coerceAtLeast(0f)
+                val dy = if (dark) 4.dp.toPx() else 5.dp.toPx()
+                if (canDraw) {
+                    shadowPaint.maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.OUTER)
+                }
+                val rect = RectF(insetX, dy, size.width - insetX, size.height + dy * 0.4f)
+                onDrawBehind {
+                    if (!canDraw || rect.width() <= 0f || rect.height() <= 0f) return@onDrawBehind
+                    drawIntoCanvas { canvas ->
+                        canvas.nativeCanvas.drawRoundRect(rect, r, r, shadowPaint)
+                    }
+                }
+            }
+            .clip(CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (blurEffect != null) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .graphicsLayer { renderEffect = blurEffect }
+                    .drawBehind {
+                        if (!pillOriginInRoot.isSpecified) return@drawBehind
+                        val relX = pillOriginInRoot.x - backdropOriginInRoot.x
+                        val relY = pillOriginInRoot.y - backdropOriginInRoot.y
+                        translate(left = -relX, top = -relY) {
+                            drawLayer(backdropLayer)
+                        }
+                    },
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxHeight()
+                .background(tint, CircleShape)
+                .border(0.85.dp, rimBrush, CircleShape)
+                .padding(horizontal = horizontalPadding),
+            verticalAlignment = Alignment.CenterVertically,
+            content = content,
+        )
+    }
+}
 
 @Immutable
 data class LiquidGlassNavItem(
@@ -165,10 +347,18 @@ fun LiquidGlassNavBar(
         }
     }
     val outerHairline = if (dark) Color.White.copy(alpha = 0.10f) else Color(0x1F182946)
+    val bottomFade = remember(palette.background, dark) {
+        Brush.verticalGradient(
+            0.0f to Color.Transparent,
+            0.55f to palette.background.copy(alpha = if (dark) 0.45f else 0.46f),
+            1.0f to palette.background.copy(alpha = if (dark) 0.86f else 0.88f),
+        )
+    }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .background(bottomFade)
             .navigationBarsPadding()
             .padding(horizontal = 20.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
@@ -220,10 +410,26 @@ fun LiquidGlassNavBar(
                 animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
                 label = "liquid-lens-drag-progress",
             )
+            val tapMorph = remember { Animatable(0f) }
+            var previousSelected by remember { mutableIntStateOf(clampedSelected) }
+            LaunchedEffect(isDragging) {
+                if (isDragging && tapMorph.value != 0f) tapMorph.snapTo(0f)
+            }
+            LaunchedEffect(clampedSelected) {
+                if (clampedSelected != previousSelected) {
+                    previousSelected = clampedSelected
+                    if (!isDragging) {
+                        tapMorph.snapTo(0f)
+                        tapMorph.animateTo(1f, tween(durationMillis = 115))
+                        tapMorph.animateTo(0f, spring(dampingRatio = 0.52f, stiffness = 420f))
+                    }
+                }
+            }
 
             val dragProgress = lensStrength(lift)
-            val lensWidthDp = slotWidthDp * (1f + 0.08f * dragProgress)
-            val lensHeightDp = minOf(maxHeight, 46.dp * (1f + 0.18f * dragProgress))
+            val tapPulse = if (isDragging) 0f else tapMorph.value.coerceIn(-0.04f, 1f)
+            val lensWidthDp = slotWidthDp * (1f + 0.08f * dragProgress + 0.14f * tapPulse)
+            val lensHeightDp = minOf(maxHeight, 46.dp * (1f + 0.18f * dragProgress - 0.06f * tapPulse))
             val lensWidthPx = with(density) { lensWidthDp.toPx() }
             val lensHeightPx = with(density) { lensHeightDp.toPx() }
             val lensEffect = remember(shaders, lensWidthPx, lensHeightPx, dark, dragProgress) {

@@ -318,7 +318,10 @@ impl Input {
             let Pending{remain,samples,..}=&mut *pending;
             let reply_is_waiting = kind == Kind::Speech && route == Route::Independent &&
                 (pending_duplex || self.shared_voice_wait.load(Ordering::Acquire) || samples.len() > 48000);
-            let cap = if reply_is_waiting { 480000 } else { 48000 };
+            let bmw_nav_waiting = self.box_prompt_teardown && kind == Kind::Navigation && route == Route::Independent;
+            // Give BMW per-prompt SETUP + duckAudio a 2.0s stereo buffer (192000 samples @ 48kHz)
+            // so Wi-Fi jitter never evicts the opening syllable of a navigation prompt.
+            let cap = if reply_is_waiting { 480000 } else if bmw_nav_waiting { 192000 } else { 48000 };
             remain.push(data,rate,channels,48000,samples);
             let overflow=samples.len().saturating_sub(cap);
             if overflow>0 {
