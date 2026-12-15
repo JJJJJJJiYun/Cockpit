@@ -408,7 +408,7 @@ impl Codec {
 pub fn supports(info: &Value, kind: Kind) -> bool { Codec::select(info, kind).is_some() }
 #[derive(Clone, Copy)]
 pub(crate) enum StreamWriteChecks<'a> {
-    Navigation { setup: CheckedWrite<'a>, duck: CheckedWrite<'a> },
+    Navigation { setup: CheckedWrite<'a>, duck: CheckedWrite<'a>, cleanup_gain: Option<CheckedWrite<'a>> },
     SpeechTail(CheckedWrite<'a>),
 }
 
@@ -597,10 +597,10 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
     info:&Value,kind:Kind,codec:Codec,checks:Option<StreamWriteChecks<'_>>,restore:VolumeRestore<'_>,
     allow_opus_fallback:bool,cancel:impl Future<Output=()> + Send)->Result<(AudioOut,i64,Option<PendingDuck>),OpenError> {
     let before_write = OpenError::before_write;
-    let (setup_check, duck_check) = match checks {
-        Some(StreamWriteChecks::Navigation { setup, duck }) => (Some(setup), Some(duck)),
-        Some(StreamWriteChecks::SpeechTail(setup)) => (Some(setup), None),
-        None => (None, None),
+    let (setup_check, duck_check, cleanup_gain_check) = match checks {
+        Some(StreamWriteChecks::Navigation { setup, duck, cleanup_gain }) => (Some(setup), Some(duck), cleanup_gain),
+        Some(StreamWriteChecks::SpeechTail(setup)) => (Some(setup), None, None),
+        None => (None, None, None),
     };
     let speech_tail = matches!(checks, Some(StreamWriteChecks::SpeechTail(_)));
     // Verify the actual local component before ducking or allocating a receiver stream.
@@ -715,7 +715,10 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
         if !pre_duck_started {
             cleanup_state.confirm_gain_restored();
         }
-        let cleanup = close(control, kind, &mut cleanup_state, restore.with_retained_navigation(true)).await;
+        let cleanup = close_before_next_prompt(
+            control, kind, &mut cleanup_state, restore.with_retained_navigation(true),
+            std::future::pending(), cleanup_gain_check,
+        ).await;
         if cleanup.is_ok() {
             if let Some(&revision) = new_overlay_revision.get() {
                 restore.clear_revision(control.trace_id(), Some(revision));
@@ -792,7 +795,9 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
                     cleanup_state, retry_opus: false });
             }
             if setup_unwritten { cleanup_state.restored_after_teardown = true; }
-            let cleanup=close(control,kind,&mut cleanup_state,restore).await;
+            let cleanup = close_before_next_prompt(
+                control, kind, &mut cleanup_state, restore, std::future::pending(), cleanup_gain_check,
+            ).await;
             Err(OpenError{message:format!("{} SETUP failed: {error}; cleanup={cleanup:?}",kind.label()),withdrawn,cleanup_confirmed:cleanup.is_ok(),cleanup_state,retry_opus:false})
         }
     }

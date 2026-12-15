@@ -254,8 +254,12 @@ pub(crate) struct MainAudioMix<'a> {
 /** Phone-side mixed navigation balance (live-adjustable without reconnect). */
 pub const DEFAULT_MIXED_NAV_MEDIA_PCT: u32 = 100;
 pub const DEFAULT_MIXED_NAV_VOICE_PCT: u32 = 45;
-static MIXED_NAV_MEDIA_PCT: AtomicU32 = AtomicU32::new(DEFAULT_MIXED_NAV_MEDIA_PCT);
-static MIXED_NAV_VOICE_PCT: AtomicU32 = AtomicU32::new(DEFAULT_MIXED_NAV_VOICE_PCT);
+const fn pack_mixed_nav_balance(media_pct: u32, nav_pct: u32) -> u32 {
+    ((media_pct & 0xffff) << 16) | (nav_pct & 0xffff)
+}
+static MIXED_NAV_BALANCE_PACKED: AtomicU32 = AtomicU32::new(
+    pack_mixed_nav_balance(DEFAULT_MIXED_NAV_MEDIA_PCT, DEFAULT_MIXED_NAV_VOICE_PCT),
+);
 
 pub(crate) fn clamp_mixed_navigation_balance(media_pct: u32, nav_pct: u32) -> (u32, u32) {
     (media_pct.clamp(30, 100), nav_pct.clamp(15, 100))
@@ -263,15 +267,12 @@ pub(crate) fn clamp_mixed_navigation_balance(media_pct: u32, nav_pct: u32) -> (u
 
 pub(crate) fn set_mixed_navigation_balance(media_pct: u32, nav_pct: u32) {
     let (media, nav) = clamp_mixed_navigation_balance(media_pct, nav_pct);
-    MIXED_NAV_MEDIA_PCT.store(media, Ordering::Relaxed);
-    MIXED_NAV_VOICE_PCT.store(nav, Ordering::Relaxed);
+    MIXED_NAV_BALANCE_PACKED.store(pack_mixed_nav_balance(media, nav), Ordering::Relaxed);
 }
 
 pub(crate) fn mixed_navigation_gains() -> (f32, f32) {
-    let (media, nav) = clamp_mixed_navigation_balance(
-        MIXED_NAV_MEDIA_PCT.load(Ordering::Relaxed),
-        MIXED_NAV_VOICE_PCT.load(Ordering::Relaxed),
-    );
+    let packed = MIXED_NAV_BALANCE_PACKED.load(Ordering::Relaxed);
+    let (media, nav) = clamp_mixed_navigation_balance(packed >> 16, packed & 0xffff);
     (media as f32 / 100.0, nav as f32 / 100.0)
 }
 

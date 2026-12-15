@@ -43,6 +43,21 @@ internal object WifiApRetry {
         }
     }
 
+    internal fun firstTarget(
+        hint: WifiApHint?,
+        protocolFrequency: Int? = null,
+        preferSuccessfulAp: Boolean = false,
+        successfulAp: CarWifiApMemory.AccessPoint? = null,
+        declaredFrequency: Int? = protocolFrequency,
+        advertisedBssid: String? = null,
+    ): Target {
+        val advertised = CarWifiApMemory.normalize(advertisedBssid)
+        if (advertised != null) return Target(null, advertisedBssid = advertised)
+        val confirmed = if (preferSuccessfulAp) matchingSuccessfulAp(successfulAp, declaredFrequency) else null
+        val scanned = hint?.takeIf { declaredFrequency == null || it.frequency == declaredFrequency }
+        return Target(scanned.takeIf { confirmed == null }, protocolFrequency, confirmed)
+    }
+
     suspend fun <T> join(hint: WifiApHint?, normalWaitMs: Long, current: () -> Boolean,
         associated: () -> Boolean, protocolFrequency: Int? = null, retryAllowed: () -> Boolean = { true },
         now: () -> Long = { System.nanoTime() / 1_000_000 },
@@ -55,17 +70,14 @@ internal object WifiApRetry {
         attempt: suspend (Target, Budget) -> T?): T? {
         val started = now()
         val deadline = started + normalWaitMs
-        val advertised = CarWifiApMemory.normalize(advertisedBssid)
-        if (advertised != null) {
+        val first = firstTarget(hint, protocolFrequency, preferSuccessfulAp, successfulAp, declaredFrequency, advertisedBssid)
+        if (first.advertisedBssid != null) {
             if (!mayStartRequest()) return null
             // Search for the exact AP without imposing a potentially ambiguous channel number.
-            return attempt(Target(null, advertisedBssid = advertised), Budget(normalWaitMs, deadline))
+            return attempt(first, Budget(normalWaitMs, deadline))
         }
         // Only pin the AP on the first request if its scan agrees with the supplied channel.
         // An exact BSSID can otherwise go straight through Android's cached approval path.
-        val confirmed = if (preferSuccessfulAp) matchingSuccessfulAp(successfulAp, declaredFrequency) else null
-        val scanned = hint?.takeIf { declaredFrequency == null || it.frequency == declaredFrequency }
-        val first = Target(scanned.takeIf { confirmed == null }, protocolFrequency, confirmed)
         val fallback = when {
             preferSuccessfulAp -> Target(null).takeIf { first.bssid != null || first.frequency != null }
             protocolFrequency != null -> Target(hint?.takeUnless { it.frequency == protocolFrequency })

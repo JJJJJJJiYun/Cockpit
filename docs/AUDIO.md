@@ -136,7 +136,9 @@ CarWith 的 `CARWITH-CHANNEL` 每 5 秒记录 MEDIA、TTS 及 VR 接收字节、
 
 独立导航按本轮 `/info` 能力启用。匹配导航用途的 `type=101` 记录须在 `audioOutputFormats` 中声明 bit30（Opus 48 kHz 单声道）或 bit32（AAC-ELD 48 kHz 单声道）。优先使用 AAC-ELD，使用随 APK 分发的 OxideAV 软件编码器，在降音和 SETUP 前检查实际 AudioSpecificConfig。车机同时声明 Opus 且明确拒绝 AAC-ELD SETUP 时，先确认 type 101 清理，再用新的流 ID 尝试一次 Opus。若 AAC-ELD 编码器在发出 SETUP 前预检失败，也可直接尝试车机声明的 Opus。AAC-ELD 每 10 ms 发送一个 480 采样的原始访问单元，播报最后一个短帧补零，并发出末尾重叠帧后拆流。没有可用的独立编码格式时，将待播导航 PCM 按本轮资源授权退回媒体混音。独立助手/Siri 使用匹配助手用途的 `type=100` 记录。优先使用 `audioOutputFormats` 声明的 24 kHz 单声道 Opus（bit29），仅声明 24 kHz 单声道 PCM16（bit6）时按该格式发送，每包 480 个采样。只有收到对应 PCM 才申请资源并建立独立流。语音经过主音频借用、暂停或关闭、语音流释放、结束资源确认和按原编码及采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
 
-首句 PCM 到达后先发送 type 101 SETUP。确认回包和音频端口有效后，按本轮主音频归属处理增益。通用路径在手机持有主音频时降低主媒体 PCM 增益；BMW M2 特供路径在手机持有主音频（`owner_phone=true`）且走独立 `type=101` 时保持主媒体 100% 原音量（`skip_local_duck=true`），不发送车机 `duckAudio`/`unduckAudio`，每句播报完结自动 `TEARDOWN type=101` 释放车机 Overlay。车机持有主音频（如车载 FM 收音机，`owner_phone=false`）时发送 `duckAudio` → `unduckAudio` → `TEARDOWN` → 100ms 补发。在同一条 type 101 上切换音源也重新判断归属。
+首句 PCM 到达后先发送 type 101 SETUP。确认回包和音频端口有效后，按本轮主音频归属处理增益。通用路径在手机持有主音频时降低主媒体 PCM 增益；BMW M2 特供版支持 A/B 双路径：
+- **路径 A（独立导航开，默认）**：沿用宝马盒子（`xiap2`）指令时序，在 `SETUP type=101` 前先发车机 `duckAudio`（手机持有 CarPlay 媒体时发 `0.0 dB` 保持本地主媒体 100% 原音量、`skip_local_duck=true`；车机持有原车 FM 时发 `-12.0 dB`），单句播报完结自动 `unduckAudio` → `TEARDOWN type=101` → 100 ms 通话保护补发 `unduckAudio`。播报中途切换 FM/CarPlay 主音频归属时，重新按当前归属应用目标增益；AAC-ELD 失败回退 Opus 清理同样复用通话保护。
+- **路径 B（独立导航关）**：手机侧实时混入 `type=102`，音乐与导航增益百分比打包至单个原子变量支持免重连热调，且语音助手降音（`voice_duck_hold`）优先级高于导航混音比例。
 
 通用建流路径在降音命令完整写出后最多等待 100 ms 再发送导航 RTP，此后短暂跟踪原 CSeq。BMW 盒子兼容路径等待降音应答。首句和复用流后续播报遇到明确拒绝时，都在清理后将剩余 PCM 退回混音。已写出但应答超时时沿用当前播报。新会话、流或播报阶段使旧回包失效。
 

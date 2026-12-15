@@ -210,9 +210,17 @@ class WifiJoiner(
             return JoinResult.Joined(it)
         }
         val normalizedRemembered = CarWifiApMemory.normalize(rememberedBssid)
-        val initialCandidateBssid = announcedAp ?: directed?.bssid ?: hint?.bssid
+        val protocolFrequency = declaredFrequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }
+        val firstTarget = WifiApRetry.firstTarget(
+            hint = hint,
+            protocolFrequency = protocolFrequency,
+            preferSuccessfulAp = preferSuccessfulAp,
+            successfulAp = directed,
+            declaredFrequency = if (preferSuccessfulAp) declaredFrequency else protocolFrequency,
+            advertisedBssid = announcedAp,
+        )
         val parallelRememberedShell = preferSuccessfulAp && normalizedRemembered != null &&
-            initialCandidateBssid != null && initialCandidateBssid == normalizedRemembered
+            firstTarget.bssid == normalizedRemembered
         var shellWarmupJob: kotlinx.coroutines.Job? = null
         if (ShizukuTools.isReady && maySubmitRequest() && credentialsCurrent()) {
             if (parallelRememberedShell && !io.github.hypercar.spike.SpikeShell.isConnected()) {
@@ -247,7 +255,6 @@ class WifiJoiner(
             "remembered_ap_matched=${hint != null && hint.bssid == CarWifiApMemory.normalize(rememberedBssid)}; no AP address logged")
         requestIdentity = CarWifiRequestIdentity(ssid, psk, securityType, announcedAp)
         val admission = WifiApRetry.Admission({ maySubmitRequest() && credentialsCurrent() }, guardEverySubmission, submitRequest)
-        val protocolFrequency = declaredFrequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }
         var firstAttempt = true
         var usedHint = false
         val retryTraces = mutableListOf<WifiJoinDiagnostics>()

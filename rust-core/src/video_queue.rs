@@ -24,6 +24,7 @@ pub(crate) struct Receiver {
     wake: mpsc::Receiver<()>,
     observer: Observer,
     last_dequeue_age_ms: Option<u64>,
+    pub(crate) last_queued_at: Option<Instant>,
 }
 
 #[derive(Clone, Default)]
@@ -59,12 +60,12 @@ pub(crate) struct Report {
 pub(crate) fn channel() -> (Sender, Receiver) {
     let (tx, rx) = mpsc::channel(1);
     let observer = Observer::default();
-    (Sender { wake: tx, observer: observer.clone() }, Receiver { wake: rx, observer, last_dequeue_age_ms: None })
+    (Sender { wake: tx, observer: observer.clone() }, Receiver { wake: rx, observer, last_dequeue_age_ms: None, last_queued_at: None })
 }
 
 fn frame_bytes(event: &SourceEvent) -> Option<usize> {
     match event {
-        SourceEvent::VideoFrame { data, .. } | SourceEvent::VideoFrameTagged { data, .. } => Some(data.len()),
+        SourceEvent::VideoFrameTagged { data, .. } => Some(data.len()),
         _ => None,
     }
 }
@@ -80,7 +81,6 @@ fn is_generation_boundary(event: &SourceEvent) -> bool {
 
 fn is_complete_live_keyframe(event: &SourceEvent) -> bool {
     match event {
-        SourceEvent::VideoFrame { data, .. } => has_h264_config_and_idr(data),
         SourceEvent::VideoFrameTagged { data, codec, origin, .. } => {
             *origin == crate::video_format::FrameOrigin::Live && match codec {
                 crate::video_format::VideoCodec::H264 => has_h264_config_and_idr(data),
@@ -152,6 +152,12 @@ impl Sender {
 }
 
 impl Receiver {
+    // A queued reset, format change or real frame takes priority over a preview.
+    pub(crate) fn idle_for_preview(&self) -> bool {
+        let state = self.observer.0.lock();
+        state.events.is_empty() && state.dropped_frames == 0 && !self.wake.is_closed()
+    }
+
     pub fn last_dequeue_age_ms(&self) -> Option<u64> {
         self.last_dequeue_age_ms
     }
@@ -169,6 +175,7 @@ impl Receiver {
 
     pub async fn recv(&mut self, connection: Option<u64>) -> Option<SourceEvent> {
         self.last_dequeue_age_ms = None;
+        self.last_queued_at = None;
         loop {
             {
                 let mut state = self.observer.0.lock();
@@ -180,6 +187,7 @@ impl Receiver {
                         let queued = state.queued_at.pop_front().expect("each video event has a timestamp");
                         let age = (now - queued).as_millis() as u64;
                         self.last_dequeue_age_ms = Some(age);
+                        self.last_queued_at = Some(queued);
                         state.queued_bytes -= bytes;
                         if state.dequeue_connection != connection {
                             state.reset_dequeues();
@@ -404,7 +412,7 @@ mod tests {
             for bare in [true, false] {
                 let (tx, mut rx) = channel();
                 let frame = |pts_us, origin, kinds: &[u8]| SourceEvent::VideoFrameTagged {
-                    pts_us, origin, codec, projection_trace: 0,
+                    pts_us, origin, codec, projection_trace: 0, source_at: None,
                     data: kinds.iter().flat_map(|&k| [0, 0, 0, 1, k, 1, 8]).collect(),
                 };
                 tx.send(SourceEvent::ReplayVideoSource).unwrap();
@@ -441,49 +449,49 @@ mod tests {
         let (tx, mut rx) = channel();
         tx.send(SourceEvent::ResetVideoSource(7)).unwrap();
         for n in 0..MAX_FRAMES {
-            tx.send(SourceEvent::VideoFrame { pts_us: n as u64, data: vec![0; 8] }).unwrap();
+            tx.send(SourceEvent::h264(n as u64, vec![0; 8])).unwrap();
         }
         tx.send(SourceEvent::ReplayVideoSource).unwrap();
-        tx.send(SourceEvent::VideoFrame { pts_us: 100, data: vec![1; 9] }).unwrap();
+        tx.send(SourceEvent::h264(100, vec![1; 9])).unwrap();
         let report = rx.observer().report(Some(1)).unwrap();
         assert_eq!((report.queued_frames, report.queued_bytes), (1, 9));
         assert!(rx.take_discontinuity().is_none());
         assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::ResetVideoSource(7))));
         assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::ReplayVideoSource)));
-        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us: 100, .. })));
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrameTagged { pts_us: 100, .. })));
     }
 
     #[tokio::test(start_paused = true)]
     async fn stale_backlog_drops_video_preserves_controls_and_accepts_fresh_frames() {
         let (tx, mut rx) = channel();
-        tx.send(SourceEvent::VideoFrame { pts_us: 1, data: vec![1; 8] }).unwrap();
+        tx.send(SourceEvent::h264(1, vec![1; 8])).unwrap();
         tx.send(SourceEvent::EncoderResolution { width: 1280, height: 720, carwith: false, source_epoch: None }).unwrap();
         advance(Duration::from_millis(350)).await;
-        tx.send(SourceEvent::VideoFrame { pts_us: 2, data: vec![2; 9] }).unwrap();
+        tx.send(SourceEvent::h264(2, vec![2; 9])).unwrap();
         assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoBacklogDropped { frames: 1, bytes: 8, .. })));
         assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::EncoderResolution { width: 1280, height: 720, .. })));
-        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us: 2, .. })));
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrameTagged { pts_us: 2, .. })));
     }
 
     #[tokio::test]
     async fn producer_caps_video_bytes_and_count_even_during_a_pending_write() {
         let (tx, mut rx) = channel();
         for n in 0..96 {
-            tx.send(SourceEvent::VideoFrame { pts_us: n, data: vec![0; 8] }).unwrap();
+            tx.send(SourceEvent::h264(n, vec![0; 8])).unwrap();
         }
         assert!(rx.observer().report(Some(1)).unwrap().queued_frames <= 32);
         assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoBacklogDropped { frames: 64, .. })));
-        tx.send(SourceEvent::VideoFrame { pts_us: 2, data: vec![0; 16 * 1024 * 1024] }).unwrap();
-        tx.send(SourceEvent::VideoFrame { pts_us: 3, data: vec![1] }).unwrap();
+        tx.send(SourceEvent::h264(2, vec![0; 16 * 1024 * 1024])).unwrap();
+        tx.send(SourceEvent::h264(3, vec![1])).unwrap();
         assert!(rx.observer().0.lock().queued_bytes <= 16 * 1024 * 1024);
     }
 
     #[tokio::test(start_paused = true)]
     async fn source_frame_residence_survives_report_and_excludes_control_events() {
         let (tx, mut rx) = channel();
-        tx.send(SourceEvent::VideoFrame { pts_us: 0, data: vec![1] }).unwrap();
+        tx.send(SourceEvent::h264(0, vec![1])).unwrap();
         advance(Duration::from_millis(70)).await;
-        tx.send(SourceEvent::VideoFrame { pts_us: 0, data: vec![2] }).unwrap();
+        tx.send(SourceEvent::h264(0, vec![2])).unwrap();
         tx.send(SourceEvent::ResetVideoSource(1)).unwrap();
         advance(Duration::from_millis(10)).await;
         rx.recv(Some(7)).await.unwrap();
@@ -500,17 +508,17 @@ mod tests {
     async fn stalled_pump_reports_payload_bytes_and_oldest_monotonic_age() {
         let (tx, mut rx) = channel();
         let observer = rx.observer();
-        tx.send(SourceEvent::VideoFrame { pts_us: 0, data: vec![1; 7] }).unwrap();
+        tx.send(SourceEvent::h264(0, vec![1; 7])).unwrap();
         tx.send(SourceEvent::ResetVideoSource(1)).unwrap();
         advance(Duration::from_millis(140)).await;
         tx.clone().send(SourceEvent::VideoFrameTagged {
-            pts_us: 9000, codec: VideoCodec::H264, origin: FrameOrigin::Cached, data: vec![2; 3], projection_trace: 0,
+            pts_us: 9000, codec: VideoCodec::H264, origin: FrameOrigin::Cached, data: vec![2; 3], projection_trace: 0, source_at: None,
         }).unwrap();
         advance(Duration::from_millis(60)).await;
 
         let sample = observer.report(Some(42)).expect("queued frames visible while pump stalls");
         assert_eq!((sample.queued_frames, sample.queued_bytes, sample.oldest_ms), (2, 10, Some(200)));
-        assert!(matches!(rx.recv(Some(42)).await, Some(SourceEvent::VideoFrame { .. })));
+        assert!(matches!(rx.recv(Some(42)).await, Some(SourceEvent::VideoFrameTagged { .. })));
         assert!(matches!(rx.recv(Some(42)).await, Some(SourceEvent::ResetVideoSource(1))));
         advance(Duration::from_secs(2)).await;
         let sample = observer.report(Some(42)).unwrap();
@@ -531,7 +539,7 @@ mod tests {
     async fn current_connection_does_not_report_a_previous_senders_dequeues() {
         let (tx, mut rx) = channel();
         let observer = rx.observer();
-        tx.send(SourceEvent::VideoFrame { pts_us: 0, data: vec![1] }).unwrap();
+        tx.send(SourceEvent::h264(0, vec![1])).unwrap();
         advance(Duration::from_millis(200)).await;
         rx.recv(Some(1)).await.unwrap();
         assert!(observer.report(None).is_none());
@@ -539,10 +547,10 @@ mod tests {
         assert_eq!(idle.connection_id, 2);
         assert_eq!((idle.queued_frames, idle.queued_bytes, idle.oldest_ms), (0, 0, None));
         assert_eq!((idle.dequeued_frames, idle.max_dequeued_ms, idle.last_dequeued_ms), (0, None, None));
-        tx.send(SourceEvent::VideoFrame { pts_us: 0, data: vec![2] }).unwrap();
+        tx.send(SourceEvent::h264(0, vec![2])).unwrap();
         advance(Duration::from_millis(15)).await;
         rx.recv(Some(2)).await.unwrap();
-        tx.send(SourceEvent::VideoFrame { pts_us: 0, data: vec![] }).unwrap();
+        tx.send(SourceEvent::h264(0, vec![])).unwrap();
         rx.recv(Some(2)).await.unwrap();
         assert!(observer.report(Some(2)).is_none());
         advance(Duration::from_secs(10)).await;
@@ -562,39 +570,39 @@ mod tests {
     async fn overflow_preserves_latest_complete_h264_keyframe_and_following_frames() {
         let (tx, mut rx) = channel();
         for n in 0..25 {
-            tx.send(SourceEvent::VideoFrame { pts_us: n, data: h264_p_frame() }).unwrap();
+            tx.send(SourceEvent::h264(n, h264_p_frame())).unwrap();
         }
-        tx.send(SourceEvent::VideoFrame { pts_us: 25, data: h264_idr_with_config() }).unwrap();
+        tx.send(SourceEvent::h264(25, h264_idr_with_config())).unwrap();
         for n in 26..32 {
-            tx.send(SourceEvent::VideoFrame { pts_us: n, data: h264_p_frame() }).unwrap();
+            tx.send(SourceEvent::h264(n, h264_p_frame())).unwrap();
         }
         // Frame 32 triggers MAX_FRAMES=32 overflow; frames 0..25 drop while IDR@25..32 stay intact.
-        tx.send(SourceEvent::VideoFrame { pts_us: 32, data: h264_p_frame() }).unwrap();
+        tx.send(SourceEvent::h264(32, h264_p_frame())).unwrap();
         assert!(matches!(
             rx.recv(Some(1)).await,
             Some(SourceEvent::VideoBacklogDropped { frames: 25, retained_live_keyframe: true, .. })
         ));
-        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us: 25, .. })));
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrameTagged { pts_us: 25, .. })));
         for expected in 26..=32 {
-            assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us, .. }) if pts_us == expected));
+            assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrameTagged { pts_us, .. }) if pts_us == expected));
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn overflow_does_not_preserve_keyframe_across_generation_boundary() {
         let (tx, mut rx) = channel();
-        tx.send(SourceEvent::VideoFrame { pts_us: 1, data: h264_idr_with_config() }).unwrap();
+        tx.send(SourceEvent::h264(1, h264_idr_with_config())).unwrap();
         tx.send(SourceEvent::EncoderResolution { width: 2736, height: 800, carwith: true, source_epoch: Some(1) }).unwrap();
         for n in 2..=32 {
-            tx.send(SourceEvent::VideoFrame { pts_us: n, data: h264_p_frame() }).unwrap();
+            tx.send(SourceEvent::h264(n, h264_p_frame())).unwrap();
         }
         // Keyframe pts=1 was before EncoderResolution, so overflow must discard all 32 frames and keep the control event.
-        tx.send(SourceEvent::VideoFrame { pts_us: 33, data: h264_p_frame() }).unwrap();
+        tx.send(SourceEvent::h264(33, h264_p_frame())).unwrap();
         assert!(matches!(
             rx.recv(Some(1)).await,
             Some(SourceEvent::VideoBacklogDropped { frames: 32, retained_live_keyframe: false, .. })
         ));
         assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::EncoderResolution { width: 2736, height: 800, .. })));
-        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrame { pts_us: 33, .. })));
+        assert!(matches!(rx.recv(Some(1)).await, Some(SourceEvent::VideoFrameTagged { pts_us: 33, .. })));
     }
 }

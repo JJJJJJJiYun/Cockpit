@@ -252,7 +252,12 @@ class SpikeCaster(
                 codec = null
                 enc = MediaCodec.createByCodecName(name)
                 codec = enc
-                enc.configure(surfaceFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val fallbackFormat = surfaceFormat().apply {
+                    if (independentOutput != null) {
+                        runCatching { setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED) }
+                    }
+                }
+                enc.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             }
             val surface = enc.createInputSurface()
             inputSurface = surface

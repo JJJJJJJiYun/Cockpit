@@ -1188,7 +1188,7 @@ impl NavigationGain {
     fn follow_prompts(session: Arc<Session>, grant: NavigationAudioGrant,
         playback: watch::Sender<NavigationPlayback>, initial_duck: Option<Arc<AtomicBool>>,
         gain_scope: watch::Sender<Option<NavigationGainScope>>, stream_id: i64,
-        receiver_ducked: bool, box_prompt_teardown: bool) -> Self {
+        receiver_ducked: bool, box_prompt_teardown: bool, initial_duck_db: f64) -> Self {
         let (mut alive, lifetime) = oneshot::channel();
         let pcm_ready = Arc::new(AtomicBool::new(false));
         let can_send_pcm = pcm_ready.clone();
@@ -1197,6 +1197,7 @@ impl NavigationGain {
         let worker = crate::callback_context::spawn(async move {
             let mut phases = playback.subscribe();
             let mut ducked = receiver_ducked;
+            let mut applied_duck_db = receiver_ducked.then_some(initial_duck_db);
             let mut restore_owed = receiver_ducked;
             let mut failed_restore = None;
             let mut ownership = session.control.buffered_ownership.subscribe();
@@ -1237,7 +1238,8 @@ impl NavigationGain {
                     });
                     continue;
                 }
-                let gain_is_current = if duck { ducked } else { !restore_owed };
+                let target_duck_db = if box_prompt_teardown && phone_owned { 0.0 } else { -12.0 };
+                let gain_is_current = if duck { ducked && applied_duck_db == Some(target_duck_db) } else { !restore_owed };
                 if phase.gain_failed || !call_idle || gain_is_current {
                     let mut next_owner = ownership.clone();
                     tokio::select! {
@@ -1270,7 +1272,7 @@ impl NavigationGain {
                         },
                     ).flatten());
                     let restore = crate::aux_setup::VolumeRestore::for_session(&session.params, Kind::Navigation, None)
-                        .with_box_duck_before_setup(box_prompt_teardown, if phone_owned { 0.0 } else { -12.0 });
+                        .with_box_duck_before_setup(box_prompt_teardown, target_duck_db);
                     let control = &session.control;
                     let mut prompt = phases.clone();
                     let mut owner = ownership.clone();
@@ -1297,6 +1299,7 @@ impl NavigationGain {
                     };
                     if started {
                         ducked = duck;
+                        applied_duck_db = duck.then_some(target_duck_db);
                         restore_owed |= duck;
                         if duck { recorded_receiver_duck.store(true, Ordering::Release); }
                         if duck && control.session_is_live() { can_send_pcm.store(true, Ordering::Release); }
@@ -1304,6 +1307,7 @@ impl NavigationGain {
                     match result {
                         Ok(()) if !duck => {
                             ducked = false;
+                            applied_duck_db = None;
                             restore_owed = false;
                             restore.clear(control.trace_id());
                             playback.send_if_modified(|current| {
@@ -1312,7 +1316,10 @@ impl NavigationGain {
                                 true
                             });
                         }
-                        Ok(()) => ducked = true,
+                        Ok(()) => {
+                            ducked = true;
+                            applied_duck_db = Some(target_duck_db);
+                        }
                         Err(crate::rtsp::RequestError::Withdrawn) if !started && *playback.borrow() == phase => {
                             // An active call or a queued resource change can
                             // deny the write. Check again only while this prompt is current.
@@ -2357,7 +2364,19 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
         if lane.epoch != epoch || input.route(kind, &lane) != Route::Independent { return None; }
         session.control.while_session_live(write)
     };
-    let checks = navigation.map(|_| StreamWriteChecks::Navigation { setup: &setup_check, duck: &duck_check })
+    let cleanup_gain_check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+        let grant = navigation?;
+        grant.stop.with_call_idle(|| {
+            let modes = session.resource.modes.lock();
+            if modes.phone_entity() != 0 { return None; }
+            session.control.while_session_live(write)
+        })
+    };
+    let checks = navigation.map(|_| StreamWriteChecks::Navigation {
+        setup: &setup_check,
+        duck: &duck_check,
+        cleanup_gain: retained_navigation.then_some(&cleanup_gain_check as crate::rtsp::CheckedWrite<'_>),
+    })
         .or_else(|| tail.map(|_| StreamWriteChecks::SpeechTail(&tail_check)));
     let cancel = async {
         if let Some(grant) = navigation {
@@ -2404,7 +2423,8 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
             let retained_gain = navigation.filter(|_| retained_navigation)
                 .map(|grant| NavigationGain::follow_prompts(session.clone(), grant.clone(), input.navigation_playback.clone(),
                     initial_duck, input.navigation_gain_scope.clone(), stream_id,
-                    !cleanup.phone_handles_gain, box_prompt_teardown));
+                    !cleanup.phone_handles_gain, box_prompt_teardown,
+                    if box_prompt_teardown { box_duck_volume_db } else { -12.0 }));
             Ok(Active { output, lease, restore_media, stream_id, navigation_gain, retained_gain, pending_duck })
         }
         Err(error)=>{
