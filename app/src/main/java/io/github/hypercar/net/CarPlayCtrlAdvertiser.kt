@@ -87,6 +87,16 @@ class CarPlayCtrlAdvertiser internal constructor(
         )
 
         internal fun isConnectRequest(line: String): Boolean = CtrlHttpHead.isConnectRequestLine(line)
+
+        internal fun clearPreferredPort(context: Context) {
+            runCatching {
+                context.applicationContext
+                    .getSharedPreferences("carplay_ctrl_listener", Context.MODE_PRIVATE)
+                    .edit()
+                    .remove("last_port")
+                    .apply()
+            }
+        }
     }
 
     private val appContext = context.applicationContext

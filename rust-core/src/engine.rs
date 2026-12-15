@@ -289,10 +289,11 @@ const SPF: usize = 352; // AirPlay 每包样本帧（512 在真车无声）
 
 fn session_auxiliary_input(cfg: &EngineConfig) -> crate::aux_audio::Input {
     // BMW MGU-77 iDrive 8.5 keeps audio focus/volume locked to the navigation overlay while type=101
-    // stays open. Keep `retain_navigation = true` (zero-PCM filter, quiet tail, silence timeout,
-    // route-end drain, and full call guards), while enabling `box_prompt_teardown` so BMW uses
-    // receiver duck/unduck, tears down type=101 once each prompt releases, and reasserts unduckAudio
-    // 100ms after TEARDOWN.
+    // stays open, and permanently silences CarPlay type=102 media if duckAudio is sent while the phone
+    // owns main audio. Keep `retain_navigation = true` (zero-PCM filter, quiet tail, silence timeout,
+    // route-end drain, and full call guards) and `box_prompt_teardown = true` so each prompt tears down
+    // type=101 upon completion, while CarPlay media stays at 100% volume with zero duckAudio/unduckAudio
+    // (receiver duck/unduck + 100ms reassert runs only when the car owns main audio, e.g. FM radio).
     let bmw_box_navigation = cfg.head_unit_profile == "bmw_id85" && cfg.independent_navigation_audio;
     crate::aux_audio::Input::for_session(
         cfg.carlife_source && !cfg.system_carlife_source,
@@ -919,16 +920,17 @@ fn refresh_main_pcm_ownership(
 }
 
 /// 实时 CarLink/CarWith 媒体抖动缓冲与欠载防爆音状态机。
-/// 起播或欠载后先蓄水 45ms（最长等待 90ms 不拖慢短提示音），运行中遇局部欠载时在尾段最多 128 帧
-/// 施加平滑淡出后重新蓄水，避免硬填 (0, 0) 静音造成的阶跃咔哒杂音。
+/// 起播或欠载后先蓄水 100ms（最长等待 150ms 不拖慢短提示音），吸收 ColorOS 切 App 时的
+/// Car+ 瞬时音频断档；运行中遇局部欠载时在尾段最多 128 帧施加平滑淡出后重新蓄水，
+/// 避免硬填 (0, 0) 静音造成的阶跃咔哒杂音。
 struct CarLinkJitterCushion {
     priming: bool,
     prime_started: Option<std::time::Instant>,
 }
 
 impl CarLinkJitterCushion {
-    const TARGET_MS: u64 = 45;
-    const MAX_PRIME_MS: u64 = 90;
+    const TARGET_MS: u64 = 100;
+    const MAX_PRIME_MS: u64 = 150;
     const UNDERRUN_FADE_FRAMES: usize = 128;
 
     fn new() -> Self { Self { priming: true, prime_started: None } }
@@ -1586,19 +1588,25 @@ async fn audio_pump(
                 let current_due = crate::audio_pacing::current_pcm_due(scheduled.into_std(), missed, mix_rate);
                 let nbt_handover_gap = ownership.and_then(|state| out.as_ref()?.nbt_regained_at(state))
                     .is_some_and(|regained| scheduled.into_std() < regained);
+                let recovery_window = if out.as_ref().is_some_and(|a| a.stream_type() == 102) {
+                    crate::audio_pacing::AAC_RECOVERY_DEADLINE
+                } else {
+                    crate::audio_pacing::RECOVERY_DEADLINE
+                };
                 let (recovered, skipped, discard, first_due) = if missed > 0 && nbt_handover_gap {
                     // The fresh queue belongs to the new grant. Skip the old slots
                     // without consuming the current block as catch-up for the borrow.
                     (0, missed, ready_media.saturating_sub(SPF), current_due)
                 } else if missed > 0 &&
                     out.as_ref().is_some_and(|audio| audio.supports_main_recovery() && audio.owns_audio()) {
-                    let recent = if late >= crate::audio_pacing::RECOVERY_DEADLINE {
-                        media_queue_trace.recent_frames(ready_media, now.into_std())
+                    let recent = if late >= recovery_window {
+                        media_queue_trace.recent_frames_within(ready_media, now.into_std(), recovery_window)
                     } else { 0 };
-                    let plan = crate::audio_pacing::plan_recovery(scheduled.into_std(), now.into_std(), mix_rate, ready_media, recent);
+                    let plan = crate::audio_pacing::plan_recovery_with_deadline(
+                        scheduled.into_std(), now.into_std(), mix_rate, ready_media, recent, recovery_window);
                     (plan.recovered, plan.skipped, plan.discard, plan.first_due)
                 } else { (0, missed, missed.min(ready_media as u64) as usize, current_due) };
-                let recovery_deadline = (recovered != 0).then(|| first_due + crate::audio_pacing::RECOVERY_DEADLINE);
+                let recovery_deadline = (recovered != 0).then(|| first_due + recovery_window);
                 pacing.costs.wake.observe(crate::audio_pacing::StageSpan::from_end(
                     wake_ns, late.as_nanos(), crate::audio_pacing::thread_id()));
                 pacing.recovered += recovered as u64;
@@ -4166,29 +4174,29 @@ mod main_audio_command_tests {
     }
 
     #[test]
-    fn carlink_jitter_cushion_primes_45ms_caps_at_90ms_and_fades_underrun_tail() {
+    fn carlink_jitter_cushion_primes_100ms_caps_at_150ms_and_fades_underrun_tail() {
         let mut cushion = CarLinkJitterCushion::new();
         let t0 = std::time::Instant::now();
-        // Hold partial buffer (< 45ms = 2160 frames @ 48kHz) while priming.
-        assert_eq!(cushion.evaluate(1024, SPF, 48_000, t0), (0, false, false, true));
-        // Once >= 2160 frames arrive, release immediately with splice signal.
-        assert_eq!(cushion.evaluate(2160, SPF, 48_000, t0 + Duration::from_millis(25)), (2160, true, false, false));
+        // Hold partial buffer (< 100ms = 4800 frames @ 48kHz) while priming.
+        assert_eq!(cushion.evaluate(2160, SPF, 48_000, t0), (0, false, false, true));
+        // Once >= 4800 frames arrive, release immediately with splice signal.
+        assert_eq!(cushion.evaluate(4800, SPF, 48_000, t0 + Duration::from_millis(60)), (4800, true, false, false));
         // Steady playback passes full blocks without fade.
-        assert_eq!(cushion.evaluate(1024, SPF, 48_000, t0 + Duration::from_millis(32)), (1024, false, false, false));
+        assert_eq!(cushion.evaluate(1024, SPF, 48_000, t0 + Duration::from_millis(68)), (1024, false, false, false));
         // Partial underrun (< SPF) emits tail fade-out and re-arms priming.
-        assert_eq!(cushion.evaluate(200, SPF, 48_000, t0 + Duration::from_millis(40)), (200, false, true, false));
+        assert_eq!(cushion.evaluate(200, SPF, 48_000, t0 + Duration::from_millis(75)), (200, false, true, false));
         assert!(CarLinkJitterCushion::underrun_fade_gain(0, 200) == 1.0);
         assert!(CarLinkJitterCushion::underrun_fade_gain(199, 200) < 0.02);
-        // Short chime (< 45ms) still releases after 90ms max prime wait.
-        let t1 = t0 + Duration::from_millis(50);
+        // Short chime (< 100ms) still releases after 150ms max prime wait.
+        let t1 = t0 + Duration::from_millis(85);
         assert_eq!(cushion.evaluate(512, SPF, 48_000, t1), (0, false, false, true));
-        assert_eq!(cushion.evaluate(512, SPF, 48_000, t1 + Duration::from_millis(90)), (512, true, false, false));
+        assert_eq!(cushion.evaluate(512, SPF, 48_000, t1 + Duration::from_millis(150)), (512, true, false, false));
 
-        // 90ms timeout release with <1 audio block (<352 frames): fade head + fade tail + re-arm priming.
+        // 150ms timeout release with <1 audio block (<352 frames): fade head + fade tail + re-arm priming.
         let mut short_cushion = CarLinkJitterCushion::new();
         assert_eq!(short_cushion.evaluate(160, SPF, 48_000, t0), (0, false, false, true));
-        assert_eq!(short_cushion.evaluate(160, SPF, 48_000, t0 + Duration::from_millis(90)), (160, true, true, false));
-        assert_eq!(short_cushion.evaluate(160, SPF, 48_000, t0 + Duration::from_millis(98)), (0, false, false, true));
+        assert_eq!(short_cushion.evaluate(160, SPF, 48_000, t0 + Duration::from_millis(150)), (160, true, true, false));
+        assert_eq!(short_cushion.evaluate(160, SPF, 48_000, t0 + Duration::from_millis(158)), (0, false, false, true));
 
         // Verify deferred-mix PCM path (used by realtime AAC worker) actually attenuates media tail
         // while leaving mixed auxiliary navigation samples completely untouched.

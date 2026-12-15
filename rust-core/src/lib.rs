@@ -1204,7 +1204,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopGra
     _env: JNIEnv, _class: JClass,
 ) -> jboolean { let _lifecycle = ENGINE_LIFECYCLE.lock(); if stop_engine(true) { JNI_TRUE } else { JNI_FALSE } }
 
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeConsumeLastTeardownFailed(
+    _env: JNIEnv, _class: JClass,
+) -> jboolean { if airplay::consume_last_session_teardown_failed() { JNI_TRUE } else { JNI_FALSE } }
+
 fn stop_engine(graceful: bool) -> bool {
+    let _ = airplay::consume_last_session_teardown_failed();
     if graceful && ENGINE.lock().is_none() {
         emit_log("SESSION-CLOSE: skip TEARDOWN reason=no_engine");
         return true;

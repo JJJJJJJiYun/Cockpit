@@ -25,7 +25,12 @@ const PROBE_HANDOFF_GRACE: Duration = Duration::from_millis(50);
 const BMW_FIRST_IDR_RECOVERY_WAIT: Duration = Duration::from_secs(15);
 const GENERIC_FIRST_IDR_WINDOW: Duration = Duration::from_secs(3);
 const GUIDANCE_POLL: Duration = Duration::from_millis(125);
-const MAP_REBIND_WINDOW: Duration = Duration::from_secs(2);
+// ColorOS Car+ map virtual displays briefly tear down and recreate during initial launch;
+// give 8s (up from 2s) before retiring an already accepted type111 allocation.
+const MAP_REBIND_WINDOW: Duration = Duration::from_secs(8);
+// After writing the pre-showUI probe config+IDR, wait up to 6s (up from 2s) for BMW MGU-77
+// to emit showUI before tearing down type111.
+const PROBE_SHOW_UI_WAIT: Duration = Duration::from_secs(6);
 // Existing allocations only: bounded permission retries, a 12s UserService bind
 // and a fresh window observation. Ordinary display changes keep the short window.
 const MAP_SERVICE_RECOVERY: Duration = Duration::from_secs(20);
@@ -201,11 +206,12 @@ impl Display {
         let suggest_url = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
             .and_then(|urls| urls.iter().filter_map(Value::as_str).find(|url| map_url_options(url).is_some()))
             .map(str::to_owned);
+        let fps_cap = if same_uuid(&uuid, BMW_IC_UUID) { 4 } else { 2 };
         Ok(Self {
             uuid, width, height, safe: area.safe, background: area.background,
             view_areas: areas.into_iter().map(Result::ok).collect(),
             initial_appearance: crate::receiver_ui::declared_appearance(d),
-            encoder_fps: airplay::display_max_fps(d).unwrap_or(2).min(2) as i32,
+            encoder_fps: airplay::display_max_fps(d).unwrap_or(2).min(fps_cap) as i32,
             initial_map, suggest_urls: suggest_url.into_iter().collect(), bmw_instrument: false,
         })
     }
@@ -2376,10 +2382,10 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
         }
         let sent = retirement.wrote_idr;
         if sent {
-            match tokio::time::timeout(Duration::from_secs(2), selection.wait_for(selection_changed)).await {
+            match tokio::time::timeout(PROBE_SHOW_UI_WAIT, selection.wait_for(selection_changed)).await {
                 Ok(Ok(request)) => request.clone(),
                 Ok(Err(_)) => return Ok("session closed after IDR"),
-                Err(_) => return Ok("no receiver selection within 2s after IDR"),
+                Err(_) => return Ok("no receiver selection within 6s after IDR"),
             }
         } else {
             let request = rx.borrow().clone();

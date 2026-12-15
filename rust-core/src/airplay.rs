@@ -1438,9 +1438,16 @@ const CONTROL_CLOSE_BUDGET_MS: u64 = 200;
 pub(crate) const GRACEFUL_RTSP_CLOSE_BUDGET_MS: u64 = BUFFERED_CLOSE_WAIT_MS
     + STREAM_CLOSE_BUDGET_MS + SESSION_CLOSE_BUDGET_MS + CONTROL_CLOSE_BUDGET_MS;
 
+static LAST_SESSION_TEARDOWN_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn consume_last_session_teardown_failed() -> bool {
+    LAST_SESSION_TEARDOWN_FAILED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
 /// Retire active resources while control is writable. Reserve a separate deadline for the
 /// session request even when a receiver ignores all stream releases.
 pub(crate) async fn finish_session(control: &RtspChannel, streams: &[Value], graceful: bool) {
+    LAST_SESSION_TEARDOWN_FAILED.store(false, std::sync::atomic::Ordering::Release);
     if graceful && !control.is_closed() {
         let buffered = control.buffered_cleanup_pending.load(std::sync::atomic::Ordering::Acquire)
             || streams.iter().any(|s| s.get("type").and_then(Value::as_int) == Some(103));
@@ -1483,7 +1490,9 @@ pub(crate) async fn finish_session(control: &RtspChannel, streams: &[Value], gra
             send_close_request(control, &format!("stream type={kind:?}"), &body, timeout).await;
         }
         if !control.is_closed() {
-            send_close_request(control, "session", &[], Duration::from_millis(SESSION_CLOSE_BUDGET_MS)).await;
+            if !send_close_request(control, "session", &[], Duration::from_millis(SESSION_CLOSE_BUDGET_MS)).await {
+                LAST_SESSION_TEARDOWN_FAILED.store(true, std::sync::atomic::Ordering::Release);
+            }
         } else {
             emit_log("SESSION-CLOSE: peer closed before session TEARDOWN");
         }
@@ -1495,14 +1504,20 @@ pub(crate) async fn finish_session(control: &RtspChannel, streams: &[Value], gra
     let _ = tokio::time::timeout(Duration::from_millis(CONTROL_CLOSE_BUDGET_MS), control.shutdown()).await;
 }
 
-async fn send_close_request(control: &RtspChannel, scope: &str, body: &[u8], timeout: Duration) {
+async fn send_close_request(control: &RtspChannel, scope: &str, body: &[u8], timeout: Duration) -> bool {
     let content_type = if body.is_empty() { "" } else { "application/x-apple-binary-plist" };
     let started = tokio::time::Instant::now();
     match control.request("TEARDOWN", "/", body, content_type, &[], timeout).await {
-        Ok(reply) => emit_log(&format!("SESSION-CLOSE: {scope} TEARDOWN status={} CSeq={:?} elapsed_ms={}",
-            reply.status(), reply.cseq(), started.elapsed().as_millis())),
-        Err(error) => emit_log(&format!("SESSION-CLOSE: {scope} TEARDOWN failed elapsed_ms={}: {error}",
-            started.elapsed().as_millis())),
+        Ok(reply) => {
+            emit_log(&format!("SESSION-CLOSE: {scope} TEARDOWN status={} CSeq={:?} elapsed_ms={}",
+                reply.status(), reply.cseq(), started.elapsed().as_millis()));
+            true
+        }
+        Err(error) => {
+            emit_log(&format!("SESSION-CLOSE: {scope} TEARDOWN failed elapsed_ms={}: {error}",
+                started.elapsed().as_millis()));
+            false
+        }
     }
 }
 
@@ -1516,6 +1531,16 @@ mod shutdown_tests {
         let (peer, _) = server.accept().await.unwrap();
         let (r, w) = client.into_split();
         (RtspChannel::spawn(r, w, None).0, peer)
+    }
+
+    #[tokio::test]
+    async fn finish_session_marks_teardown_failed_when_peer_hangs() {
+        let (control, _silent_peer) = pair().await;
+        finish_session(&control, &[], true).await;
+        assert!(consume_last_session_teardown_failed(),
+            "hung RTSP peer timing out on session TEARDOWN must set failure flag");
+        assert!(!consume_last_session_teardown_failed(),
+            "failure flag must be consumed once");
     }
     #[tokio::test]
     async fn id9_diagnostics_match_wire_transactions_on_one_session() {

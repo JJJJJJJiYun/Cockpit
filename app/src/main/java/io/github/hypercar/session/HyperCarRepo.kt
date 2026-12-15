@@ -5064,7 +5064,14 @@ object HyperCarRepo {
         val request = wifiJoiner
         val provisional = boundNetwork?.let(hotspotHandoff::provisionalRequest)
         closeContext?.let { log("SESSION-CLOSE: wifi_cleanup begin $it") }
-        val retainNetwork = request?.release(keepConnected = headUnitProfile.id != HeadUnitProfiles.LINCOLN_ID &&
+        val teardownFailed = closeContext != null &&
+            runCatching { RustCoreBridge.nativeConsumeLastTeardownFailed() }.getOrDefault(false)
+        if (teardownFailed) {
+            log("WIFI-LEASE: session TEARDOWN 未确认（车机 RTSP 疑似卡死），释放旧热点租约并清除缓存端口，下次强制重新入网")
+            appContext()?.let(CarPlayCtrlAdvertiser::clearPreferredPort)
+        }
+        val retainNetwork = request?.release(keepConnected = !teardownFailed &&
+            headUnitProfile.id != HeadUnitProfiles.LINCOLN_ID &&
             request !== provisional && cachedHotspotMatchesTarget())
         if (request != null && retainNetwork != null) {
             request.unbindProcess()

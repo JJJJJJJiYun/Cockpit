@@ -209,6 +209,8 @@ object RustCoreBridge {
     external fun nativeStop()
     /** 主动退出：有界等待 TEARDOWN 和旧引擎资源释放，不用于网络丢失或蓝牙交接。 */
     external fun nativeStopGracefully(): Boolean
+    /** 消费最近一次优雅退出时 session TEARDOWN 是否超时/失败（用于释放疑似卡死的车机 Wi-Fi 租约）。 */
+    external fun nativeConsumeLastTeardownFailed(): Boolean
     external fun nativeMarkWifiIap2Ready(id: Long, generation: Long, ready: Boolean): Boolean
     external fun nativeWifiIap2TransportRejection(id: Long, generation: Long, seenTunnelCutoff: Long): Long
     external fun nativeWifiIap2BarrierReached(id: Long, generation: Long): Boolean

@@ -138,11 +138,11 @@ impl MediaQueueTrace {
         pre_setup
     }
 
-    pub fn recent_frames(&mut self, queued: usize, now: Instant) -> usize {
+    pub fn recent_frames_within(&mut self, queued: usize, now: Instant, window: Duration) -> usize {
         self.remove_front(self.frames.saturating_sub(queued), None);
         // A short FIFO after a long stall can contain both stale backlog and freshly queued PCM.
         self.batches.iter().rev()
-            .take_while(|batch| now.saturating_duration_since(batch.arrival) < RECOVERY_DEADLINE)
+            .take_while(|batch| now.saturating_duration_since(batch.arrival) < window)
             .map(|batch| batch.remaining).sum()
     }
 
@@ -643,6 +643,10 @@ pub(crate) fn current_pcm_due(scheduled: Instant, missed_frames: u64, rate: u32)
 }
 
 pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_millis(60);
+// Realtime AAC (type=102) carries a 280ms live_until budget to cover BMW MGU-77's ~214ms buffer
+// and ColorOS app-switch wake/MediaCodec jitter; keep catch-up recovery aligned inside that budget
+// so AacTiming::deadline() = min(live_until, recover_until) does not shrink it back down to 60ms.
+pub(crate) const AAC_RECOVERY_DEADLINE: Duration = Duration::from_millis(240);
 // Time spent waiting for the mixer to accept a realtime media event.
 pub(crate) const REALTIME_MEDIA_INGRESS_MAX_AGE: Duration = Duration::from_millis(100);
 pub(crate) const MAX_RECOVERY_BLOCKS: usize = 8;
@@ -686,13 +690,18 @@ pub(crate) struct RecoveryPlan {
 /// its recently received suffix; do not relabel an old, incomplete backlog as live media.
 pub(crate) fn plan_recovery(scheduled: Instant, now: Instant, rate: u32, queued: usize,
                             recent: usize) -> RecoveryPlan {
+    plan_recovery_with_deadline(scheduled, now, rate, queued, recent, RECOVERY_DEADLINE)
+}
+
+pub(crate) fn plan_recovery_with_deadline(scheduled: Instant, now: Instant, rate: u32, queued: usize,
+                                          recent: usize, deadline: Duration) -> RecoveryPlan {
     let spf = crate::audio_out::SAMPLES_PER_PACKET;
     let slot = period(rate);
     let late = now.saturating_duration_since(scheduled);
     let missed = (late.as_nanos() / slot.as_nanos()).min(u64::MAX as u128 / spf as u128) as u64;
     let current_due = current_pcm_due(scheduled, missed * spf as u64, rate);
     let current_age = now.saturating_duration_since(current_due);
-    let eligible = (RECOVERY_DEADLINE.saturating_sub(current_age).as_nanos().saturating_sub(1)
+    let eligible = (deadline.saturating_sub(current_age).as_nanos().saturating_sub(1)
         / slot.as_nanos()).min(missed as u128).min(MAX_RECOVERY_BLOCKS as u128) as usize;
 
     let complete = (queued / spf) as u64 > missed;
@@ -1198,5 +1207,19 @@ mod tests {
         assert_eq!(missed_source_frames(now,now+Duration::from_millis(5),48000),0);
         assert_eq!(missed_source_frames(now,now+Duration::from_millis(100),48000),4576);
         assert_eq!(missed_source_frames(now,now+period(44100)*3,44100),1056);
+    }
+
+    #[test]
+    fn aac_recovery_deadline_covers_app_switch_stall_without_expiring_at_60ms() {
+        let rate = 48_000;
+        let spf = crate::audio_out::SAMPLES_PER_PACKET;
+        let now = Instant::now();
+        // 68ms ColorOS app-switch stall: 9 missed slots (~66ms).
+        let scheduled = now - Duration::from_millis(68);
+        let queued = 12 * spf;
+        let plan = plan_recovery_with_deadline(scheduled, now, rate, queued, queued, AAC_RECOVERY_DEADLINE);
+        assert_eq!(plan.recovered, MAX_RECOVERY_BLOCKS * spf);
+        assert!(plan.first_due + AAC_RECOVERY_DEADLINE > now + Duration::from_millis(150),
+            "AAC catch-up deadline must preserve headroom for MediaCodec encoding after 68ms stall");
     }
 }

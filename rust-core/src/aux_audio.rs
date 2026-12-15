@@ -1177,6 +1177,7 @@ struct NavigationGain {
     lifetime: oneshot::Receiver<()>,
     worker: tokio::task::JoinHandle<bool>,
     pcm_ready: Option<Arc<AtomicBool>>,
+    ever_receiver_ducked: Option<Arc<AtomicBool>>,
 }
 
 fn needs_receiver_duck(modes: &crate::modes::Modes) -> bool {
@@ -1187,10 +1188,12 @@ impl NavigationGain {
     fn follow_prompts(session: Arc<Session>, grant: NavigationAudioGrant,
         playback: watch::Sender<NavigationPlayback>, initial_duck: Option<Arc<AtomicBool>>,
         gain_scope: watch::Sender<Option<NavigationGainScope>>, stream_id: i64,
-        receiver_ducked: bool, always_receiver_duck: bool) -> Self {
+        receiver_ducked: bool, skip_local_duck: bool) -> Self {
         let (mut alive, lifetime) = oneshot::channel();
         let pcm_ready = Arc::new(AtomicBool::new(false));
         let can_send_pcm = pcm_ready.clone();
+        let ever_receiver_ducked = Arc::new(AtomicBool::new(receiver_ducked));
+        let recorded_receiver_duck = ever_receiver_ducked.clone();
         let worker = crate::callback_context::spawn(async move {
             let mut phases = playback.subscribe();
             let mut ducked = receiver_ducked;
@@ -1209,7 +1212,10 @@ impl NavigationGain {
                 let call_idle = phone_idle && grant.stop.with_call_idle(|| Some(())).is_some();
                 let deadline = phase.release_at.filter(|_| phase.drained);
                 let prompt_active = deadline.is_none_or(|at| tokio::time::Instant::now() < at);
-                let local_duck = !always_receiver_duck && prompt_active && phone_owned && call_idle && !phase.gain_failed;
+                // When BMW M2 plays CarPlay media (owner_phone=true) alongside independent type=101
+                // navigation, keep main media at 100% volume (skip_local_duck=true) and never send
+                // receiver duckAudio (which locks out BMW MGU-77 type=102 playback).
+                let local_duck = !skip_local_duck && prompt_active && phone_owned && call_idle && !phase.gain_failed;
                 let scope = (prompt_active && call_idle && !phase.gain_failed).then_some(NavigationGainScope {
                     rtsp: session.control.trace_id(), stream: stream_id, epoch: phase.epoch,
                     prompt: phase.revision, phone_owned, local_duck,
@@ -1219,7 +1225,7 @@ impl NavigationGain {
                     *current = scope;
                     true
                 });
-                let duck = prompt_active && (always_receiver_duck || !phone_owned);
+                let duck = prompt_active && !phone_owned;
                 // After unduck, an idle retained stream must wait for the next
                 // gain decision before draining the first packet of a new phrase.
                 can_send_pcm.store(prompt_active && call_idle && !phase.gain_failed && (!duck || ducked), Ordering::Release);
@@ -1250,7 +1256,7 @@ impl NavigationGain {
                 } else {
                     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| grant.stop.with_call_idle(|| grant.while_valid_if(
                         |modes| modes.phone_entity() == 0 && modes.call_audio_epochs() == call_epochs
-                            && (always_receiver_duck || modes.audio_owned() == phone_owned),
+                            && modes.audio_owned() == phone_owned,
                         || {
                             let current = playback.borrow();
                             (*current == phase).then(|| grant.while_current_prompt(|| {
@@ -1291,6 +1297,7 @@ impl NavigationGain {
                     if started {
                         ducked = duck;
                         restore_owed |= duck;
+                        if duck { recorded_receiver_duck.store(true, Ordering::Release); }
                         if duck && control.session_is_live() { can_send_pcm.store(true, Ordering::Release); }
                     }
                     match result {
@@ -1339,7 +1346,7 @@ impl NavigationGain {
             });
             restore_owed
         });
-        Self { lifetime, worker, pcm_ready: Some(pcm_ready) }
+        Self { lifetime, worker, pcm_ready: Some(pcm_ready), ever_receiver_ducked: Some(ever_receiver_ducked) }
     }
 
     fn track(session: Arc<Session>, grant: NavigationAudioGrant, mut receiver_ducked: bool, initial_duck: Option<Arc<AtomicBool>>) -> Self {
@@ -1404,7 +1411,7 @@ impl NavigationGain {
             }
             receiver_ducked
         });
-        Self { lifetime, worker, pcm_ready: None }
+        Self { lifetime, worker, pcm_ready: None, ever_receiver_ducked: None }
     }
 }
 enum StartError {Refused(String),Failed(String),NavigationFailed(NavigationAudioGrant, String),NavigationDeferred}
@@ -2306,7 +2313,9 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
     let box_prompt_teardown = box_navigation && retained_navigation && input.box_prompt_teardown;
     cleanup.retained_navigation = retained_navigation;
     cleanup.box_prompt_teardown = box_prompt_teardown;
-    let desired_receiver_duck = |modes: &crate::modes::Modes| box_prompt_teardown || needs_receiver_duck(modes);
+    // Never send receiver duckAudio when the phone owns CarPlay main audio (owner_phone=true);
+    // only duck the receiver when the head unit owns main audio (e.g. car FM radio).
+    let desired_receiver_duck = needs_receiver_duck;
     let receiver_duck = (navigation.is_some() && (retained_navigation ||
         session.params.head_unit_profile == "bmw_id85" && !box_navigation))
         .then(|| desired_receiver_duck(&session.resource.modes.lock()));
@@ -2419,6 +2428,9 @@ async fn finish(kind:Kind,active:Active,session:&Session,commands:&mpsc::Unbound
         cleanup.phone_handles_gain = false;
         if !gain.worker.await.unwrap_or(true) {
             cleanup.close_state.confirm_gain_restored();
+        }
+        if gain.ever_receiver_ducked.as_ref().is_some_and(|flag| !flag.load(Ordering::Acquire)) {
+            cleanup.close_state.no_duck = true;
         }
     }
     cleanup.lease=Some(active.lease);cleanup.close=true;cleanup.restore=active.restore_media;
