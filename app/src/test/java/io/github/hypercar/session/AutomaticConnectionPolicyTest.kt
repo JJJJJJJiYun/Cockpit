@@ -41,4 +41,32 @@ class AutomaticConnectionPolicyTest {
         assertTrue(AutomaticConnectionPolicy.keepListeningAfterStop(true))
         assertFalse(AutomaticConnectionPolicy.keepListeningAfterStop(false))
     }
+
+    @Test fun standbyNotificationActionRequiresIdleAutoConnectAndMatchingShownState() {
+        assertEquals(AutomaticConnectionPolicy.Standby.LISTENING, AutomaticConnectionPolicy.standby(false, false))
+        assertEquals(AutomaticConnectionPolicy.Standby.MANUAL_PAUSE, AutomaticConnectionPolicy.standby(true, false))
+        assertEquals(AutomaticConnectionPolicy.Standby.MANUAL_PAUSE, AutomaticConnectionPolicy.standby(true, true))
+        assertEquals(AutomaticConnectionPolicy.Standby.COOLDOWN, AutomaticConnectionPolicy.standby(false, true))
+
+        assertTrue(AutomaticConnectionPolicy.acceptsStandbyAction(
+            enabled = true, sessionActive = false,
+            shown = AutomaticConnectionPolicy.Standby.LISTENING,
+            current = AutomaticConnectionPolicy.Standby.LISTENING,
+        ))
+        assertFalse(AutomaticConnectionPolicy.acceptsStandbyAction(
+            enabled = true, sessionActive = true,
+            shown = AutomaticConnectionPolicy.Standby.LISTENING,
+            current = AutomaticConnectionPolicy.Standby.LISTENING,
+        ))
+        assertFalse(AutomaticConnectionPolicy.acceptsStandbyAction(
+            enabled = false, sessionActive = false,
+            shown = AutomaticConnectionPolicy.Standby.MANUAL_PAUSE,
+            current = AutomaticConnectionPolicy.Standby.MANUAL_PAUSE,
+        ))
+        assertFalse(AutomaticConnectionPolicy.acceptsStandbyAction(
+            enabled = true, sessionActive = false,
+            shown = AutomaticConnectionPolicy.Standby.LISTENING,
+            current = AutomaticConnectionPolicy.Standby.MANUAL_PAUSE,
+        ))
+    }
 }

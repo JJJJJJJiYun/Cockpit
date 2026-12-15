@@ -85,9 +85,20 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
                 return fromScan(text, ssid, deviceIdentifier(), rememberedBssid(), prefer5Ghz) // identity may arrive during the scan
             }
             return try {
-                lookup() ?: run {
+                val first = lookup()
+                if (first != null && (!prefer5Ghz || first.frequency in 5000..5925)) {
+                    first
+                } else {
                     startScan() // once only; never toggle Wi-Fi or drop a different AP
-                    VerifiedWifiWait.await(SCAN_WAIT_MS, now, { true }) { lookup() }
+                    val scanned = VerifiedWifiWait.await(SCAN_WAIT_MS, now, { true }) {
+                        val candidate = lookup()
+                        if (prefer5Ghz && first != null) {
+                            candidate?.takeIf { it.frequency in 5000..5925 }
+                        } else {
+                            candidate
+                        }
+                    }
+                    scanned ?: if (prefer5Ghz && first != null) lookup() ?: first else null
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

@@ -230,4 +230,31 @@ class InstrumentMapWindowTest {
         cache.clear { released += it.seq }
         assertEquals(listOf(1, 2, 3, 4, 5), released)
     }
+
+    @Test fun windowVerifyCacheHonorsTtlIdentityAndClear() {
+        val cache = ShellInstrumentMap.WindowVerifyCache<ShellInstrumentMap.WindowVerifyKey, String>(ttlMs = 1_200L)
+        val k1 = ShellInstrumentMap.WindowVerifyKey(10023, "oplus_mirage_car:22", "tokA", "com.oplus.ocar", true, 10291, 0)
+        val k2 = k1.copy(windowToken = "tokB")
+        val k3 = k1.copy(displayId = 10022)
+
+        assertNull(cache.get(k1, 1_000L))
+        cache.put(k1, "win1", 1_000L)
+        assertEquals("win1", cache.get(k1, 1_000L))
+        assertEquals("win1", cache.get(k1, 2_199L))
+        // Different windowToken or displayId must miss and invalidate.
+        assertNull(cache.get(k2, 1_500L))
+        assertNull(cache.get(k1, 1_500L))
+
+        cache.put(k1, "win2", 3_000L)
+        // At exact TTL boundary (3000 + 1200) must expire.
+        assertNull(cache.get(k1, 4_200L))
+
+        cache.put(k1, "win3", 5_000L)
+        // Different displayId invalidates.
+        assertNull(cache.get(k3, 5_100L))
+
+        cache.put(k1, "win4", 6_000L)
+        cache.clear()
+        assertNull(cache.get(k1, 6_050L))
+    }
 }

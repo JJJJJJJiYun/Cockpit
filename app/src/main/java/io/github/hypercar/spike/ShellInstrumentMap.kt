@@ -61,7 +61,52 @@ internal object ShellInstrumentMap {
         val windowToken: String?,
         val ownerPackage: String?,
         val wmBinder: Any?,
+        val carPlusHostToken: String? = null,
     )
+
+    internal data class WindowVerifyKey(
+        val displayId: Int,
+        val uniqueId: String?,
+        val windowToken: String?,
+        val ownerPackage: String?,
+        val carPlusOwner: Boolean,
+        val uid: Int,
+        val user: Int,
+        val carPlusHostToken: String? = null,
+    )
+
+    internal class WindowVerifyCache<K, W>(private val ttlMs: Long = WINDOW_VERIFY_TTL_MS) {
+        private val lock = Any()
+        private var cachedKey: K? = null
+        private var cachedWindow: W? = null
+        private var verifiedAtMs: Long = 0L
+
+        fun get(key: K, nowMs: Long): W? = synchronized(lock) {
+            val window = cachedWindow ?: return null
+            if (cachedKey == key && nowMs - verifiedAtMs in 0L until ttlMs) {
+                window
+            } else {
+                cachedKey = null
+                cachedWindow = null
+                verifiedAtMs = 0L
+                null
+            }
+        }
+
+        fun put(key: K, window: W, nowMs: Long) = synchronized(lock) {
+            cachedKey = key
+            cachedWindow = window
+            verifiedAtMs = nowMs
+        }
+
+        fun clear() = synchronized(lock) {
+            cachedKey = null
+            cachedWindow = null
+            verifiedAtMs = 0L
+        }
+    }
+
+    internal const val WINDOW_VERIFY_TTL_MS = 1_200L
 
     internal class ReusableMirrorCache<K, M> {
         private val lock = Any()
@@ -117,9 +162,11 @@ internal object ShellInstrumentMap {
     }
 
     private val mirrorCache = ReusableMirrorCache<MirrorKey, SurfaceControl>()
+    private val windowVerifyCache = WindowVerifyCache<WindowVerifyKey, io.github.hypercar.carui.InstrumentMapWindow>()
 
     internal fun releaseCachedMirror() {
         mirrorCache.clear { it.release() }
+        windowVerifyCache.clear()
     }
 
     internal fun noteFailure(stage: String, displayId: Int, detail: String? = null) {
@@ -160,6 +207,16 @@ internal object ShellInstrumentMap {
             return null
         }
         val user = userIdMethod.invoke(null, uid) as Int
+        val verifyKey = WindowVerifyKey(
+            displayId = id,
+            uniqueId = source?.uniqueId,
+            windowToken = source?.windowToken,
+            ownerPackage = source?.ownerPackage,
+            carPlusOwner = source?.carPlusOwner == true,
+            uid = uid,
+            user = user,
+            carPlusHostToken = source?.carPlusHostToken,
+        )
         var lostWindow = false
         var verifyMs = 0L
         var captureMs = 0L
@@ -167,14 +224,24 @@ internal object ShellInstrumentMap {
         val result = readInstrumentMap(uid, user,
             window = {
                 val t0 = SystemClock.elapsedRealtime()
-                val win = mapWindow(context, id, source) { lostWindow = true }?.takeIf {
-                    bound().also { current -> if (trackedWindow && !current) lostWindow = true }
-                }
-                verifyMs += (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
-                win ?: run {
-                    noteFailure("window_rejected", id)
+                if (!bound()) {
+                    if (trackedWindow) lostWindow = true
+                    windowVerifyCache.clear()
                     releaseCachedMirror()
                     null
+                } else {
+                    val cached = windowVerifyCache.get(verifyKey, t0)
+                    val win = cached ?: mapWindow(context, id, source) { lostWindow = true }?.takeIf {
+                        bound().also { current -> if (trackedWindow && !current) lostWindow = true }
+                    }?.also { verified ->
+                        windowVerifyCache.put(verifyKey, verified, SystemClock.elapsedRealtime())
+                    }
+                    verifyMs += (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
+                    win ?: run {
+                        noteFailure("window_rejected", id)
+                        releaseCachedMirror()
+                        null
+                    }
                 }
             },
             captureUid = { ownerUid ->
@@ -203,6 +270,7 @@ internal object ShellInstrumentMap {
                 lastTimingsMs = longArrayOf(verifyMs, captureMs, publishMs)
                 intArrayOf(image.width, image.height)
             }, release = Bitmap::recycle)
+        if (result == null || lostWindow) windowVerifyCache.clear()
         if (lostWindow) releaseCachedMirror()
         return if (lostWindow) intArrayOf() else result
     }
@@ -336,6 +404,7 @@ internal object ShellInstrumentMap {
             windowToken = source?.windowToken,
             ownerPackage = source?.ownerPackage,
             wmBinder = wmBinder,
+            carPlusHostToken = source?.carPlusHostToken,
         )
         var mirrorFailed = false
         val shot = mirrorCache.capture(

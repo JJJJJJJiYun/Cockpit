@@ -141,4 +141,43 @@ class WifiApHintTest {
         assertTrue(summary.contains("2462MHz/-40dBm"))
         assertFalse(summary.contains("12:34:56"))
     }
+
+    @Test fun prefer5GhzTriggersFreshScanWhenCacheOnlyHas24GhzAndFallsBackIf5GhzAbsent() = runTest {
+        val ap24 = "  12:34:56:78:9a:24       2462        -43             4.700    DIRECT-BMW 16194                  [WPA2-PSK][ESS]"
+        val ap5g = "  12:34:56:78:9a:58       5785        -42             0.200    DIRECT-BMW 16194                  [WPA2-PSK][ESS]"
+
+        // Case 1: Cached scan only has 2.4GHz; fresh scan discovers 5GHz at 400ms -> returns 5GHz immediately.
+        var scans = 0
+        val upgraded = WifiApHint.resolve(
+            ssid = "DIRECT-BMW 16194",
+            deviceIdentifier = { null },
+            scan = { if (testScheduler.currentTime >= 400L) "$ap24\n$ap5g" else ap24 },
+            startScan = { scans++ },
+            now = { testScheduler.currentTime },
+            rememberedBssid = { "12:34:56:78:9a:24" },
+            prefer5Ghz = true,
+        )
+        assertNotNull(upgraded)
+        assertEquals(5785, upgraded!!.frequency)
+        assertEquals("12:34:56:78:9a:58", upgraded.bssid)
+        assertEquals(1, scans)
+        assertEquals(400L, testScheduler.currentTime)
+
+        // Case 2: 2.4GHz-only head unit (5GHz never appears) -> falls back cleanly to 2.4GHz after SCAN_WAIT_MS.
+        var fallbackScans = 0
+        val startAt = testScheduler.currentTime
+        val fallback = WifiApHint.resolve(
+            ssid = "DIRECT-BMW 16194",
+            deviceIdentifier = { null },
+            scan = { ap24 },
+            startScan = { fallbackScans++ },
+            now = { testScheduler.currentTime },
+            rememberedBssid = { "12:34:56:78:9a:24" },
+            prefer5Ghz = true,
+        )
+        assertNotNull(fallback)
+        assertEquals(2462, fallback!!.frequency)
+        assertEquals(1, fallbackScans)
+        assertEquals(WifiApHint.SCAN_WAIT_MS, testScheduler.currentTime - startAt)
+    }
 }

@@ -473,14 +473,40 @@ pub(crate) fn output_response(reply: &RtspMessage, stream_type: i64, role: &str,
     Ok((data,control))
 }
 fn gain_command(enabled: bool) -> Vec<u8> {
-    // xiap2 0x41bc0/0x42188: values are command parameters, not RTSP headers.
-    bplist::encode(&Value::dict(vec![("type",Value::str(if enabled{"duckAudio"}else{"unduckAudio"})),
-        ("params",Value::dict(vec![("durationMs",Value::real(DUCK_RAMP_MS as f64)),("volume",Value::real(if enabled{-12.0}else{0.2}))]))]))
+    // Apple CarPlay RTSP /command: duckAudio carries durationMs + dB volume (-144..0);
+    // unduckAudio carries durationMs only (sending volume=0.2 on unduckAudio is non-standard
+    // and may confuse BMW MGU-77's gain restorer).
+    let mut params = vec![("durationMs", Value::real(DUCK_RAMP_MS as f64))];
+    if enabled {
+        params.push(("volume", Value::real(-12.0)));
+    }
+    bplist::encode(&Value::dict(vec![
+        ("type", Value::str(if enabled { "duckAudio" } else { "unduckAudio" })),
+        ("params", Value::dict(params)),
+    ]))
+}
+fn plist_summary(body: &[u8]) -> String {
+    if body.is_empty() {
+        return "empty".into();
+    }
+    match bplist::parse(body) {
+        Ok(value) => {
+            let text = format!("{value:?}");
+            if text.len() > 240 {
+                let end = text.char_indices().map(|(i, _)| i).take_while(|&i| i <= 240).last().unwrap_or(0);
+                format!("{}...", &text[..end])
+            } else {
+                text
+            }
+        }
+        Err(err) => format!("non_bplist({}B, {err:?})", body.len()),
+    }
 }
 fn gain_ack(control: &RtspChannel, reply: &RtspMessage, enabled: bool, phase: &str) -> Result<(), RequestError> {
     let result = ack(reply).map_err(RequestError::Rejected);
-    crate::emit_log(&format!("NAV-VOLUME: RTSP#{} cseq={:?} phase={phase} duck={enabled} acknowledged={} monoNs={}",
-        control.trace_id(), reply.cseq(), result.is_ok(), crate::timing::monotonic_nanos()));
+    let tx_params = if enabled { "durationMs=100,volume=-12.0" } else { "durationMs=100" };
+    crate::emit_log(&format!("NAV-VOLUME: RTSP#{} cseq={:?} phase={phase} duck={enabled} tx=[{tx_params}] rtsp={} rx=[{}] acknowledged={} monoNs={}",
+        control.trace_id(), reply.cseq(), reply.status(), plist_summary(&reply.body), result.is_ok(), crate::timing::monotonic_nanos()));
     result
 }
 async fn duck(control:&RtspChannel,enabled:bool,check:Option<CheckedWrite<'_>>,phase:&str)->Result<(),RequestError> {
@@ -629,7 +655,11 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
     if kind == Kind::Navigation {
         let cseq = reply.as_ref().ok().and_then(RtspMessage::cseq);
         let status = reply.as_ref().ok().map(RtspMessage::status);
-        crate::emit_log(&format!("NAV-SETUP: RTSP#{} navStream={id} cseq={cseq:?} rtsp_status={status:?} setup_started={setup_started} audioFormat={:#x} audioLatencyMs={latency_ms} monoNs={} receiver_audio=unknown",
+        let rx_summary = match &reply {
+            Ok(msg) => plist_summary(&msg.body),
+            Err(err) => format!("err={err}"),
+        };
+        crate::emit_log(&format!("NAV-SETUP: RTSP#{} navStream={id} cseq={cseq:?} rtsp_status={status:?} setup_started={setup_started} audioFormat={:#x} audioLatencyMs={latency_ms} rx=[{rx_summary}] monoNs={} receiver_audio=unknown",
             control.trace_id(), codec.mask(kind), crate::timing::monotonic_nanos()));
     }
     let mut withdrawn = matches!(reply, Err(RequestError::Withdrawn));
@@ -804,6 +834,10 @@ pub(crate) async fn close_before_next_prompt(control: &Arc<RtspChannel>, kind: K
         };
         let reply = control.request("TEARDOWN", "/", &body, "application/x-apple-binary-plist", &[], timeout)
             .await.map_err(|error| error.to_string())?;
+        if kind == Kind::Navigation {
+            crate::emit_log(&format!("NAV-TEARDOWN-RX: RTSP#{} cseq={:?} rtsp_status={} rx=[{}] monoNs={}",
+                control.trace_id(), reply.cseq(), reply.status(), plist_summary(&reply.body), crate::timing::monotonic_nanos()));
+        }
         if let Some(id) = speech_id {
             crate::mic_probe::speech_teardown_ack(&reply, kind.stream_type(), id)?;
             control.udp_media.set(kind.stream_type(), false);
@@ -1331,5 +1365,27 @@ mod tests {
             let m=next(&mut peer,&mut buf).await;assert!(m.first_line.starts_with("TEARDOWN / "));reply(&mut peer,&m,cleanup_failure.then(||Value::dict(vec![("status",Value::int(1))]))).await;
             if let Some(t)=close_task {t.await.unwrap().unwrap();} else {assert_eq!(task.take().unwrap().await.unwrap().err().unwrap().cleanup_confirmed,!cleanup_failure);}
         }
+    }
+
+    #[test]
+    fn unduck_audio_omits_volume_while_duck_audio_keeps_db_attenuation() {
+        let duck = bplist::parse(&gain_command(true)).unwrap();
+        assert_eq!(duck.get("type").and_then(Value::as_str), Some("duckAudio"));
+        let duck_params = duck.get("params").unwrap();
+        assert_eq!(duck_params.get("durationMs"), Some(&Value::Real(DUCK_RAMP_MS as f64)));
+        assert_eq!(duck_params.get("volume"), Some(&Value::Real(-12.0)));
+
+        let unduck = bplist::parse(&gain_command(false)).unwrap();
+        assert_eq!(unduck.get("type").and_then(Value::as_str), Some("unduckAudio"));
+        let unduck_params = unduck.get("params").unwrap();
+        assert_eq!(unduck_params.get("durationMs"), Some(&Value::Real(DUCK_RAMP_MS as f64)));
+        assert!(unduck_params.get("volume").is_none(), "unduckAudio must omit volume per CarPlay RTSP spec");
+    }
+
+    #[test]
+    fn plist_summary_truncates_multibyte_utf8_without_panicking() {
+        let body = bplist::encode(&Value::dict(vec![("name", Value::str(&"宝马导航播报测试".repeat(30)))]));
+        let summary = plist_summary(&body);
+        assert!(summary.ends_with("...") && summary.len() <= 243);
     }
 }

@@ -9,6 +9,7 @@ const CHANNELS: usize = crate::audio_out::CHANNELS;
 const AU_SAMPLES: usize = crate::aac::FRAMES * CHANNELS;
 const RECOVERY_GOOD_UNITS: u8 = 3;
 const RECOVERY_EXPIRED_UNITS: u8 = 3;
+const CATCH_UP_MAX_SUBMITTED: usize = 6;
 const RECOVERY_RESTART_INTERVAL: Duration = Duration::from_secs(1);
 const NO_INPUT_DROP: u64 = u64::MAX;
 
@@ -459,8 +460,9 @@ impl AacWorker {
                     && job.timing.playback_generation.is_none()
                     && job.pcm.iter().all(|&sample| sample == 0)
                     && pcm.submitted.iter().all(|t| t.auxiliary == AuxiliaryPcm::None && t.playback_generation.is_none());
-                let catch_up = stale_codec && recovery.is_none() && submitted <= 3 && (
-                    (can_catch_up && pcm.submitted.iter().all(|t| t.playback_generation == job.timing.playback_generation))
+                let catch_up = stale_codec && recovery.is_none() && (
+                    (submitted <= CATCH_UP_MAX_SUBMITTED && can_catch_up
+                        && pcm.submitted.iter().all(|t| t.playback_generation == job.timing.playback_generation))
                     || startup_silence_catch_up
                 );
                 let cooldown_elapsed = last_restart_at
@@ -494,9 +496,18 @@ impl AacWorker {
                     pcm.prepare_after_trim(samples, mix, scope, timing, &mut ready, block_period, trimmed_recovery);
                 }
                 let restart = can_restart && !ready.is_empty();
+                let was_catch_up_armed = can_catch_up;
                 if (catch_up || restart) && !ready.is_empty() { can_catch_up = false; }
                 if startup_silence_catch_up && !ready.is_empty() { startup_silence_catch_up_used = true; }
                 if restart {
+                    let stale_overdue_ms = pcm.submitted.front()
+                        .and_then(|t| t.live_until)
+                        .map_or(0, |deadline| now.saturating_duration_since(deadline).as_millis());
+                    let prev_expired = recovery.as_ref().map_or(0, |s| s.expired_units);
+                    crate::emit_log(&format!(
+                        "AAC-RESTART: submitted={submitted} ready_samples={} overdue_ms={stale_overdue_ms} can_catch_up={was_catch_up_armed} recovery_expired={prev_expired}",
+                        ready.len(),
+                    ));
                     // Keep the new complete unit and any remaining fresh partial PCM.
                     pcm.submitted.drain(..submitted);
                     input_drops.store(job.generation, Ordering::Release);
@@ -1368,5 +1379,59 @@ mod tests {
         assert_eq!(first_out.generation, 0);
         assert_eq!(second_out.generation, 0);
         assert_eq!(restarts.load(Ordering::Acquire), 0, "pure startup silence should drain once without restarting encoder");
+    }
+
+    #[test]
+    fn app_switch_backlog_up_to_six_units_catches_up_without_restarting_aac_encoder() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let restarts = Arc::new(AtomicU64::new(0));
+        let calls = Arc::new(AtomicU64::new(0));
+        let restarts_clone = restarts.clone();
+        let calls_clone = calls.clone();
+        let worker = AacWorker::spawn_resettable(owner.subscribe(), 48_000, move |_gen, restart, _pcm| {
+            let n = calls_clone.fetch_add(1, Ordering::AcqRel);
+            if restart { restarts_clone.fetch_add(1, Ordering::AcqRel); }
+            // Call 0 returns timely output to arm `can_catch_up`; calls 1..=5 buffer 5 AUs; call 6 drains all 6.
+            match n {
+                0 => Ok(vec![vec![1]]),
+                1..=5 => Ok(vec![]),
+                _ => Ok(vec![vec![2], vec![3], vec![4], vec![5], vec![6], vec![7]]),
+            }
+        }).unwrap();
+        let timeout = Duration::from_secs(1);
+        let base = AacTiming {
+            ts: 0,
+            recover_until: None,
+            live_until: Some(Instant::now() + Duration::from_millis(500)),
+            schedule: None,
+            rtp_generation: Some(0),
+            playback_generation: Some(1),
+            auxiliary: AuxiliaryPcm::None,
+            media_fade: None,
+        };
+        assert!(worker.submit(0, &[7; AU_SAMPLES], base).unwrap());
+        let first_out = worker.output.recv_timeout(timeout).unwrap();
+        assert_eq!(first_out.payload.unwrap(), Some(vec![1]));
+
+        let short_ttl = Instant::now() + Duration::from_millis(20);
+        for i in 1..=5u32 {
+            let t = AacTiming { ts: i * crate::aac::FRAMES as u32, live_until: Some(short_ttl), ..base };
+            assert!(worker.submit(0, &[7; AU_SAMPLES], t).unwrap());
+            let empty = worker.output.recv_timeout(timeout).unwrap();
+            assert_eq!(empty.payload.unwrap(), None);
+        }
+        std::thread::sleep(Duration::from_millis(35));
+        let fresh = AacTiming {
+            ts: 6 * crate::aac::FRAMES as u32,
+            live_until: Some(Instant::now() + Duration::from_millis(300)),
+            ..base
+        };
+        assert!(worker.submit(0, &[7; AU_SAMPLES], fresh).unwrap());
+        for expected in 2u8..=7 {
+            let out = worker.output.recv_timeout(timeout).unwrap();
+            assert_eq!(out.payload.unwrap(), Some(vec![expected]));
+        }
+        assert_eq!(restarts.load(Ordering::Acquire), 0, "5-AU app-switch spike should catch up without restarting MediaCodec");
     }
 }

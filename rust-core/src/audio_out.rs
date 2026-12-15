@@ -1522,7 +1522,10 @@ impl AudioOut {
             ts: self.aac_input_ts,
             recover_until: if self.pt == 102 { recover_until } else { None },
             // Queue age is separate from the existing catch-up block deadline.
-            live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + Duration::from_millis(100)),
+            // 280ms matches BMW MGU-77's ~214ms negotiated buffer + ColorOS app-switch scheduling
+            // headroom (实测 100–201ms wakeLateMs), preventing spurious MediaCodec AAC restarts
+            // and RTSP FLUSH audio cutouts when switching apps.
+            live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + Duration::from_millis(280)),
             schedule: current_due.filter(|_| self.pt == 102 &&
                 (self.scheduled_main_clock || self.nbt_synced_generation.is_some())).map(|due| {
                 let blocks = if recover_until.is_some() {

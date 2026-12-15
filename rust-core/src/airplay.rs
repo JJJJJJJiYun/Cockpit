@@ -6440,12 +6440,13 @@ pub(crate) async fn run_feedback_with_timeout_retries(
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let rtsp = channel.trace_id();
-        let (target, max_timeout_retries) = {
+        let (target, instrument, max_timeout_retries) = {
             let now_ms = crate::timing::monotonic_nanos() / 1_000_000;
             let guard = pipeline.lock();
             let peer_timing_alive = FeedbackTimeoutPolicy::timing_fresh(guard.timing.last_request_ms, now_ms);
             (
                 crate::video_feedback::FeedbackTarget::current(&guard, rtsp),
+                guard.instrument_video.clone(),
                 timeout_policy.retries_for(guard.screen_owned, peer_timing_alive),
             )
         };
@@ -6471,9 +6472,12 @@ pub(crate) async fn run_feedback_with_timeout_retries(
                 if let Some(id) = wifi_iap_id { crate::wifi_iap2::feedback(id, true); }
                 audio_trace.set_observation_snapshots(audio_before_queue, audio_snapshot());
                 if let Some(line) = audio_trace.observe(rtsp, reply.cseq(), &reply.body) { channel.log_idc23(line); }
-                if let (Some(target), Some(cseq)) = (target, reply.cseq()) {
+                if let Some(cseq) = reply.cseq() {
                     let now_ms = crate::timing::monotonic_nanos() / 1_000_000;
-                    if let Some(line) = video_trace.observe(pipeline, &target, rtsp, cseq, &reply.body, now_ms) {
+                    if let Some(line) = target.and_then(|t| video_trace.observe(pipeline, &t, rtsp, cseq, &reply.body, now_ms)) {
+                        crate::media_log::offer(line);
+                    }
+                    if let Some(line) = video_trace.instrument(pipeline, &instrument, rtsp, cseq, &reply.body, now_ms) {
                         crate::media_log::offer(line);
                     }
                 }

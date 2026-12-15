@@ -265,7 +265,8 @@ class ClusterMapEncoder private constructor(
         val native = source.snapshot(plan)
         val fallback = if (native == null && source.isCurrent()) plan.fallback(source.width, source.height) else null
         val map = native ?: fallback?.let(source::snapshot) ?: return null
-        if (mapSample(source)?.revision == before.revision) {
+        val after = mapSample(source)
+        if (after != null && after.sceneRevision == before.sceneRevision) {
             // Only the legacy capture contains the full display. Never crop the native sample twice.
             val crop = fallback?.visibleCrop(map.width, map.height)?.let {
                 Rect(it.x, it.y, it.right, it.bottom)
@@ -282,7 +283,7 @@ class ClusterMapEncoder private constructor(
                     "bannerTop=${layout.bannerTop.toInt()} bannerHeight=${layout.bannerHeight.toInt()} " +
                     "elapsed=${SystemClock.elapsedRealtime() - beganAt}ms")
             }
-            return Frame(source, before.cue, map, crop, before.revision)
+            return Frame(source, after.cue, map, crop, after.revision)
         }
         map.recycle()
         return null

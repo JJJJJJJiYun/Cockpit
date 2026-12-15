@@ -291,23 +291,24 @@ class CarWithMapDisplaySelectionTest {
     }
 
     @Test fun colorOs17MirageOwnerlessCarDisplayIsDiscoveredAndVerifiedAcrossSiblingMirageDisplays() {
-        val main = CarWithMapIdentity(10016, "oplus_mirage_car:16", "Mirage_car_display", 1000, "android", 5, 2736, 800)
-        val sub = CarWithMapIdentity(10017, "oplus_mirage_car:17", "Mirage_car_display", 1000, "android", 5, 2256, 655)
-        val nonCarMirage = main.copy(id = 10018, uniqueId = "oplus_mirage:18")
+        val main = CarWithMapIdentity(10016, "oplus_mirage_car:16", "Mirage_car_display", 1000, "", 5, 2736, 800)
+        val sub = CarWithMapIdentity(10017, "oplus_mirage_car:17", "Mirage_car_display", 1000, "", 5, 2256, 655)
         val nonSystemMirage = main.copy(id = 10019, ownerUid = 10456)
         val inventory = mutableListOf<String>()
 
         // Non-Car+ mode must never accept ownerless Mirage displays.
         assertNull(carWithMapIdentity(main.id, DisplayInfo(null, main), carPlus = false))
-        // Non-car Mirage or non-system UID ownerless displays must stay rejected even in Car+ mode.
-        assertNull(carWithMapIdentity(nonCarMirage.id, DisplayInfo(null, nonCarMirage), carPlus = true))
+        // Non-system UID or non-virtual ownerless displays must stay rejected even in Car+ mode.
         assertNull(carWithMapIdentity(nonSystemMirage.id, DisplayInfo(null, nonSystemMirage), carPlus = true))
         assertNull(carWithMapIdentity(main.id, DisplayInfo(null, main.copy(type = 1)), carPlus = true))
 
-        // ColorOS 17 Mirage Car+ displays with ownerPackageName=null map to trusted "android" (uid 1000).
+        // ColorOS 17 Mirage Car+ displays with ownerPackageName=null keep ownerPackage="" (uid 1000)
+        // and require both windowToken and carPlusHostToken to cross Binder.
         assertEquals(main, carWithMapIdentity(main.id, DisplayInfo(null, main), carPlus = true, diagnostic = inventory))
         assertEquals(sub, carWithMapIdentity(sub.id, DisplayInfo(null, sub), carPlus = true, diagnostic = inventory))
         assertEquals(listOf("10016/none/system/t5/2736x800", "10017/none/system/t5/2256x655"), inventory)
+        assertNull(CarWithMapIdentity.parse(main.wire()))
+        assertNull(CarWithMapIdentity.parse(main.copy(windowToken = "abc10016").wire()))
 
         val ocarOnMain = """
             Window #1 Window{1234 u0 com.oplus.ocar/.Launcher}:
@@ -318,31 +319,48 @@ class CarWithMapDisplaySelectionTest {
               isVisible=true
         """.trimIndent()
         val amapOnMain = visibleMapWindow(10016).replace("a123", "abc10016")
+            .replace("mHasSurface=", "mOwnerUid=10314 package=com.autonavi.minimap appop=NONE\n  mHasSurface=")
         val amapOnSub = visibleMapWindow(10017).replace("a123", "abc10017")
+            .replace("mHasSurface=", "mOwnerUid=10314 package=com.autonavi.minimap appop=NONE\n  mHasSurface=")
         val displaysMainFocused = (display(10016, true) + "\n" + display(10017, false)).lines()
         val displaysSubFocused = (display(10016, false) + "\n" + display(10017, true)).lines()
 
         // Case A: AMap and com.oplus.ocar both on main Mirage display (10016).
         assertEquals(
-            main.copy(windowToken = "abc10016"),
-            carPlusMapWindow(listOf(main, sub), displaysMainFocused, (ocarOnMain + "\n" + amapOnMain).lines(), 10456)?.first,
+            main.copy(windowToken = "abc10016", carPlusHostToken = "1234"),
+            carPlusMapWindow(listOf(main, sub), displaysMainFocused, (ocarOnMain + "\n" + amapOnMain).lines(), 10456, { 10314 })?.first,
         )
         // Case B: com.oplus.ocar on main Mirage display (10016) and AMap on sibling Mirage sub-display (10017).
         assertEquals(
-            sub.copy(windowToken = "abc10017"),
-            carPlusMapWindow(listOf(main, sub), displaysSubFocused, (ocarOnMain + "\n" + amapOnSub).lines(), 10456)?.first,
+            sub.copy(windowToken = "abc10017", carPlusHostToken = "1234"),
+            carPlusMapWindow(listOf(main, sub), displaysSubFocused, (ocarOnMain + "\n" + amapOnSub).lines(), 10456, { 10314 })?.first,
         )
         // Security: com.oplus.ocar on phone display (0) must NOT authorize Mirage capture.
+        var rejectReason = ""
         assertNull(
             carPlusMapWindow(
                 listOf(main, sub),
                 displaysSubFocused,
                 (ocarOnMain.replace("mDisplayId=10016", "mDisplayId=0") + "\n" + amapOnSub).lines(),
                 10456,
-            ),
+                { 10314 },
+            ) { rejectReason = it },
         )
-        // Wire observation round-trip for Oppo provider succeeds, other providers rejected.
-        val boundSub = sub.copy(windowToken = "abc10017")
+        assertEquals("no_same_display_carplus_window", rejectReason)
+        // Security: spoofed AMap window with wrong UID must be rejected on anonymous system displays.
+        assertNull(
+            carPlusMapWindow(
+                listOf(main, sub),
+                displaysSubFocused,
+                (ocarOnMain + "\n" + amapOnSub.replace("mOwnerUid=10314", "mOwnerUid=19999")).lines(),
+                10456,
+                { 10314 },
+            ) { rejectReason = it },
+        )
+        assertEquals("unverified_amap_owner", rejectReason)
+        // Wire observation round-trip for Oppo provider succeeds with 10-field anonymous identity; other providers rejected.
+        val boundSub = sub.copy(windowToken = "abc10017", carPlusHostToken = "1234")
+        assertEquals(sub, boundSub.displayOnly())
         assertEquals(boundSub, CarWithMapObservation.parse(boundSub.wire() + "focused", CarWithSourceProvider.Oppo.packageName).source)
         assertNull(CarWithMapObservation.parse(boundSub.wire() + "focused", CarWithSourceProvider.Xiaomi.packageName).source)
     }

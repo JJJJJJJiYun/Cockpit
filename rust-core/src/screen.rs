@@ -130,6 +130,9 @@ pub enum ScreenCipher {
 /// 屏幕流发送器：持有 TCP 写半部（由调用方 `split_owned` 后传入）与加密形态。
 pub struct ScreenSender {
     instrument_map: bool,
+    instrument_target: Option<Arc<crate::video_feedback::InstrumentTarget>>,
+    last_instrument_idr: Option<tokio::time::Instant>,
+    instrument_idr_gap_ms: Option<u128>,
     instrument_probe: Option<(u64, i64)>,
     w: OwnedWriteHalf,
     cipher: ScreenCipher,
@@ -212,6 +215,9 @@ impl ScreenSender {
             cipher,
             frame_counter: 0,
             instrument_map: false,
+            instrument_target: None,
+            last_instrument_idr: None,
+            instrument_idr_gap_ms: None,
             instrument_probe: None,
             width: even_width as f32,
             height: even_height as f32,
@@ -262,6 +268,11 @@ impl ScreenSender {
     pub(crate) fn mark_instrument_map(&mut self) {
         self.instrument_map = true;
         self.congestion_shed_outq_bytes = None;
+    }
+
+    pub(crate) fn attach_instrument_diagnostics(&mut self, pipeline: &parking_lot::Mutex<crate::pipeline::Pipeline>,
+        connection: i64, display: &str) {
+        self.instrument_target = Some(crate::video_feedback::InstrumentTarget::attach(&mut pipeline.lock(), connection as u64, display));
     }
 
     #[cfg(test)]
@@ -503,7 +514,15 @@ impl ScreenSender {
         format!("source_units={} skipped_owner={} skipped_sync={} skipped_congestion={} tcp_written_frames={} tcp_written_bytes={} payload_bytes={} written_idrs={} config={} waiting_idr={} video_allowed={:?} source_age_ms={} write_age_ms={} {} receiver_display=unknown",
             self.source_frames, self.ownership_skips, self.sync_skips, self.congestion_skips, self.frames, self.wire_bytes,
             self.bytes, self.written_idrs, self.config_sent, self.waiting_idr, self.last_owner,
-            age(self.last_source), age(self.last_write), self.keepalive_summary())
+            age(self.last_source), age(self.last_write), self.instrument_target.as_ref().map_or_else(
+                || self.keepalive_summary(), |target| {
+                    // Sample the owned type 111 socket only at progress/release, never via the main monitor.
+                    let tcp = crate::tcp_diagnostics::TcpSnapshot::capture(self.w.as_ref().as_raw_fd(), target.stream_id);
+                    let elapsed = self.opened.elapsed();
+                    format!("{} sender_age_ms={} avg_write_fps={:.2} idr_gap_ms={} idr_age_ms={}",
+                        tcp.summary(), elapsed.as_millis(), self.frames as f64 / elapsed.as_secs_f64().max(0.001),
+                        self.instrument_idr_gap_ms.map_or(-1, |n| n as i128), age(self.last_instrument_idr))
+                }))
     }
 
     fn keepalive_summary(&self) -> String {
@@ -866,6 +885,10 @@ impl ScreenSender {
         self.last_write = Some(tokio::time::Instant::now());
         if is_idr {
             self.written_idrs += 1;
+            if self.instrument_map {
+                let now = self.last_write.unwrap();
+                self.instrument_idr_gap_ms = self.last_instrument_idr.replace(now).map(|last| (now - last).as_millis());
+            }
             if self.written_idrs == 1 || resuming {
                 self.video_log(format_args!("IDR TCP written pts={pts_us}us frame={} wire={}B origin={}; receiver decode/display unconfirmed", self.frames, wire.len(), origin.as_str()));
             }
