@@ -79,6 +79,10 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
             onScanObserved: ((String) -> Unit)? = null,
         ): WifiApHint? {
             var lastText: String? = null
+            var rescanned = false
+            var rescanMs = 0L
+            var selected: WifiApHint? = null
+            var fallback2g = false
             suspend fun lookup(): WifiApHint? {
                 val text = scan()
                 lastText = text
@@ -87,8 +91,10 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
             return try {
                 val first = lookup()
                 if (first != null && (!prefer5Ghz || first.frequency in 5000..5925)) {
-                    first
+                    first.also { selected = it }
                 } else {
+                    rescanned = true
+                    val rescanStart = now()
                     startScan() // once only; never toggle Wi-Fi or drop a different AP
                     val scanned = VerifiedWifiWait.await(SCAN_WAIT_MS, now, { true }) {
                         val candidate = lookup()
@@ -98,12 +104,22 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
                             candidate
                         }
                     }
-                    scanned ?: if (prefer5Ghz && first != null) lookup() ?: first else null
+                    rescanMs = (now() - rescanStart).coerceAtLeast(0L)
+                    val resolved = scanned ?: if (prefer5Ghz && first != null) {
+                        fallback2g = true
+                        lookup() ?: first
+                    } else null
+                    resolved.also { selected = it }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) { null } finally {
-                lastText?.let { onScanObserved?.invoke(summarizeMatches(it, ssid)) }
+                lastText?.let {
+                    onScanObserved?.invoke(
+                        "${summarizeMatches(it, ssid)} rescan=$rescanned rescanMs=$rescanMs " +
+                            "selectedFreq=${selected?.frequency ?: 0} fallback2g=$fallback2g",
+                    )
+                }
             }
         }
 

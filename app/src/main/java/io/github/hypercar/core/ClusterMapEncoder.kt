@@ -182,6 +182,9 @@ class ClusterMapEncoder private constructor(
     private data class CaptureLog(val card: Long, val view: DisplayRect, val safe: DisplayRect,
                                   val width: Int, val height: Int, val nativeCrop: Boolean, val cropLeft: Int)
     private var lastCaptureLog: CaptureLog? = null
+    private var lastDropLogAt = 0L
+    private var lastDropReason: String? = null
+    private var suppressedDrops = 0L
     private var lastGrid = 0
     private var gridChangedAt = 0L
     private var lastProgressAt = 0L
@@ -254,6 +257,19 @@ class ClusterMapEncoder private constructor(
         lastGrid = grid
     }
 
+    private fun noteSnapshotDrop(reason: String, detail: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (reason != lastDropReason || now - lastDropLogAt >= 2_000L) {
+            val suppressed = suppressedDrops
+            suppressedDrops = 0L
+            lastDropReason = reason
+            lastDropLogAt = now
+            HyperCarRepo.log("CLUSTER: map snapshot dropped reason=$reason $detail suppressed=$suppressed")
+        } else {
+            suppressedDrops++
+        }
+    }
+
     private fun snapshot(): Frame? {
         val source = card
         val before = mapSample(source) ?: return null
@@ -264,7 +280,13 @@ class ClusterMapEncoder private constructor(
         val plan = layout.capture(source.width, source.height, fullscreenGuidance) ?: return null
         val native = source.snapshot(plan)
         val fallback = if (native == null && source.isCurrent()) plan.fallback(source.width, source.height) else null
-        val map = native ?: fallback?.let(source::snapshot) ?: return null
+        val map = native ?: fallback?.let(source::snapshot) ?: run {
+            noteSnapshotDrop(
+                "capture_null",
+                "card=${source.generation} fallbackTried=${fallback != null} elapsed=${SystemClock.elapsedRealtime() - beganAt}ms",
+            )
+            return null
+        }
         val after = mapSample(source)
         if (after != null && after.sceneRevision == before.sceneRevision) {
             // Only the legacy capture contains the full display. Never crop the native sample twice.
@@ -285,6 +307,12 @@ class ClusterMapEncoder private constructor(
             }
             return Frame(source, after.cue, map, crop, after.revision)
         }
+        val dropReason = if (after == null) "source_gone" else "scene_changed"
+        noteSnapshotDrop(
+            dropReason,
+            "card=${source.generation} beforeScene=${before.sceneRevision} afterScene=${after?.sceneRevision} " +
+                "elapsed=${SystemClock.elapsedRealtime() - beganAt}ms",
+        )
         map.recycle()
         return null
     }
