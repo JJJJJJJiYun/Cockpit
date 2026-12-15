@@ -155,7 +155,7 @@ class ClusterMapEncoder private constructor(
         }
 
         internal fun open(w: Int, h: Int, x: Int, y: Int, sw: Int, sh: Int, fps: Int, round: Long, cardGeneration: Long): ClusterMapEncoder? {
-            if (round != ClusterMapVideoState.MAP_ROUND || fps !in 1..2 || !available(w, h) ||
+            if (round != ClusterMapVideoState.MAP_ROUND || fps !in 1..4 || !available(w, h) ||
                 sw < 64 || sh < 48 || x < 0 || y < 0 || x + sw > w || y + sh > h) return null
             val source = currentMap()?.takeIf { it.generation == cardGeneration } ?: return null
             val card = if (source is CarWithMap) source.forEncoder() ?: return null else source

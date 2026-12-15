@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -589,7 +590,8 @@ private fun ManualBtMacDialog(
                 .background(io.github.hypercar.ui.theme.ScrimDeepSpace)
                 .pointerInput(Unit) { detectTapGestures { onDismiss() } }
                 .padding(20.dp)
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .imePadding(),
             contentAlignment = Alignment.Center,
         ) {
             GlassPanel(
@@ -636,6 +638,7 @@ private fun ManualBtMacDialog(
                         filled = false,
                         contentColor = AmberWarning,
                         borderColor = AmberWarning.copy(alpha = 0.5f),
+                        horizontalPadding = 14.dp,
                     )
                     Spacer(modifier = Modifier.weight(1f))
                     CapsuleButton(
@@ -645,6 +648,7 @@ private fun ManualBtMacDialog(
                         filled = false,
                         contentColor = TextSecondary,
                         borderColor = StrokeGlass,
+                        horizontalPadding = 14.dp,
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     CapsuleButton(
@@ -653,6 +657,7 @@ private fun ManualBtMacDialog(
                         modifier = Modifier.height(44.dp),
                         enabled = valid,
                         filled = true,
+                        horizontalPadding = 14.dp,
                     )
                 }
             }
@@ -1124,6 +1129,7 @@ internal fun ResetPairingDialog(
                         onClick = onConfirm,
                         modifier = Modifier.height(44.dp),
                         filled = true,
+                        containerColor = AmberWarning,
                         contentColor = io.github.hypercar.ui.theme.InkBlack,
                         borderColor = AmberWarning,
                     )
@@ -1296,7 +1302,8 @@ private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadin
     GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
             SwitchRow(
                 title = stringResource(R.string.phone_auto_connect_setting),
-                subtitle = if (startup.automaticReady) stringResource(R.string.phone_auto_connect_ready)
+                subtitle = if (autoConnect && SettingsStore.standbyPaused) stringResource(R.string.notification_standby_paused)
+                    else if (startup.automaticReady) stringResource(R.string.phone_auto_connect_ready)
                     else stringResource(R.string.phone_complete_first,
                         startup.automaticIssues.joinToString(stringResource(R.string.phone_issue_separator)) { it.localizedStatus(context) }),
                 checked = autoConnect,
@@ -1522,7 +1529,7 @@ fun CarSourceSection(
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
             if (!oppoSelected) {
                 Text(
-                    text = if (oppoReady) stringResource(R.string.phone_oppo_carplus_active_hint)
+                    text = if (oppoReady) stringResource(R.string.phone_oppo_carplus_enable_hint)
                         else stringResource(R.string.phone_carwith_unavailable),
                     color = if (oppoReady) TextSecondary else AmberWarning,
                     style = MaterialTheme.typography.bodySmall,

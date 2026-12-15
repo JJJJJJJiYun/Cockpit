@@ -179,5 +179,31 @@ class WifiApHintTest {
         assertEquals(2462, fallback!!.frequency)
         assertEquals(1, fallbackScans)
         assertEquals(WifiApHint.SCAN_WAIT_MS, testScheduler.currentTime - startAt)
+
+        // Case 3: Cold entry with empty initial scan cache (first == null); 2.4GHz appears first at +200ms,
+        // 5GHz appears at +600ms -> prefer5Ghz must wait for 5GHz instead of grabbing 2.4GHz early.
+        var coldScans = 0
+        val coldStart = testScheduler.currentTime
+        val coldPicked = WifiApHint.resolve(
+            ssid = "DIRECT-BMW 16194",
+            deviceIdentifier = { null },
+            scan = {
+                val dt = testScheduler.currentTime - coldStart
+                when {
+                    dt >= 600L -> "$ap24\n$ap5g"
+                    dt >= 200L -> ap24
+                    else -> ""
+                }
+            },
+            startScan = { coldScans++ },
+            now = { testScheduler.currentTime },
+            rememberedBssid = { null },
+            prefer5Ghz = true,
+        )
+        assertNotNull(coldPicked)
+        assertEquals(5785, coldPicked!!.frequency)
+        assertEquals("12:34:56:78:9a:58", coldPicked.bssid)
+        assertEquals(1, coldScans)
+        assertEquals(600L, testScheduler.currentTime - coldStart)
     }
 }

@@ -50,6 +50,7 @@ internal object CarWithNavigation {
             Triple(action, cue, n.optLong("replaySampledAt").takeIf { n.has("replaySampledAt") })
         }.getOrNull() else null
         var transition: CarWithNavigationState.Transition? = null
+        var routeStarted = false
         val loggedCue = HudSourceWrites.publish {
             if (!HyperCarRepo.carWithHudNavigationAllowed) {
                 state.reset(sourceToken)
@@ -58,8 +59,12 @@ internal object CarWithNavigation {
             }
             val cue = update?.second
             val now = SystemClock.elapsedRealtime()
-            val updated = state.update(sourceToken, cue, now, startsRoute = update?.first == 1,
+            val startsRoute = update?.first == 1
+            val updated = state.update(sourceToken, cue, now, startsRoute = startsRoute,
                 replaySampledAt = update?.third) { transition = it }
+            if (updated && cue?.state == 1 && (startsRoute || transition == CarWithNavigationState.Transition.RESUMED)) {
+                routeStarted = true
+            }
             if (updated && (cue?.state == 0 || cue?.state == 2 ||
                     transition == CarWithNavigationState.Transition.CANCELLED ||
                     transition == CarWithNavigationState.Transition.ARRIVED)) {
@@ -70,6 +75,9 @@ internal object CarWithNavigation {
             cue
         }
         transition?.let { HyperCarRepo.log("HUD: CarWith route=${it.name.lowercase()}") }
+        if (routeStarted) {
+            HyperCarRepo.notifyCarWithMapDisplayReady()
+        }
         loggedCue?.let { cue ->
             HyperCarRepo.log("HUD: CarWith结构化导航 state=${cue.state} maneuver=${cue.maneuver} distance=${cue.distanceMeters}m（不记录道路文本）")
         }
@@ -212,16 +220,17 @@ internal class CarWithLinkFallbackArbiter(
                 val sameRoad = linkCue != null && !isLinkSuppressed(linkCue.routeGeneration) &&
                     linkCue.state == 1 && linkCue.hasTripMetadata() &&
                     directCue.nextRoad.isNotBlank() && directCue.nextRoad == linkCue.nextRoad &&
-                    (linkCue.maneuver == null || linkCue.maneuver == directCue.maneuver)
+                    (linkCue.maneuver == null || linkCue.maneuver == directCue.maneuver) &&
+                    (directCue.distanceMeters == null || linkCue.remainingDistanceMeters!! >= directCue.distanceMeters)
                 if (sameRoad) {
+                    // Per docs/NAVIGATION.md, unverified road-name fallback may supply trip totals only;
+                    // lanes and traffic-light signals require a verified junction match in CarWithHudTrip.
                     val merged = directCue.copy(
                         routeGeneration = gen,
                         estimatedArrivalEpochSeconds = linkCue!!.estimatedArrivalEpochSeconds,
                         remainingDistanceMeters = linkCue.remainingDistanceMeters,
                         remainingTimeSeconds = linkCue.remainingTimeSeconds,
                         currentRoad = directCue.currentRoad.ifBlank { linkCue.currentRoad },
-                        lanes = directCue.lanes.ifEmpty { linkCue.lanes },
-                        hudSignal = directCue.hudSignal ?: linkCue.hudSignal,
                     )
                     if (linkCue.routeGeneration != null) boundLinkGeneration = linkCue.routeGeneration
                     return merged

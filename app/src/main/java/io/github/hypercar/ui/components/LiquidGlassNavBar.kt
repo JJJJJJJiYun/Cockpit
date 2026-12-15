@@ -51,6 +51,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -150,6 +151,7 @@ fun FloatingGlassTopBar(
                 backdropOriginInRoot = backdropOriginInRoot,
                 projectionBusy = projectionBusy,
                 horizontalPadding = 14.dp,
+                modifier = Modifier.weight(1f, fill = false),
             ) {
                 Text(
                     text = title,
@@ -311,7 +313,8 @@ fun LiquidGlassNavBar(
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val touchSlop = LocalViewConfiguration.current.touchSlop
 
-    var barOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    val currentOnSelect by rememberUpdatedState(onSelect)
+    var barOriginInRoot by remember { mutableStateOf(Offset.Unspecified) }
     var isDragging by remember { mutableStateOf(false) }
     var dragCenterX by remember { mutableFloatStateOf(0f) }
     var hoveredIndex by remember(clampedSelected) { mutableIntStateOf(clampedSelected) }
@@ -488,7 +491,7 @@ fun LiquidGlassNavBar(
                         .fillMaxSize()
                         .graphicsLayer { renderEffect = backdropEffect }
                         .drawBehind {
-                            if (backdropEffect == null) return@drawBehind
+                            if (backdropEffect == null || !barOriginInRoot.isSpecified || !backdropOriginInRoot.isSpecified) return@drawBehind
                             val relX = barOriginInRoot.x - backdropOriginInRoot.x
                             val relY = barOriginInRoot.y - backdropOriginInRoot.y
                             translate(left = -relX, top = -relY) {
@@ -567,7 +570,7 @@ fun LiquidGlassNavBar(
                                                 hoveredIndex = next
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             }
-                                            if (!change.pressed && next != clampedSelected) onSelect(next)
+                                            if (!change.pressed && next != clampedSelected) currentOnSelect(next)
                                         }
                                         if (!change.pressed) break
                                     }

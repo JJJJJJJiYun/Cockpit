@@ -1222,12 +1222,17 @@ fn stop_engine(graceful: bool) -> bool {
             engine::MEDIA_SHUTDOWN_BUDGET_MS + airplay::GRACEFUL_RTSP_CLOSE_BUDGET_MS + 500
         } else { 2_000 };
         let done = handle.shutdown.wait_done(std::time::Duration::from_millis(budget_ms));
+        let mut forced_abort = false;
         if !done {
+            forced_abort = true;
             emit_log("SESSION-CLOSE: 旧引擎停止超时，强制取消");
             handle.abort.abort();
+            if graceful {
+                airplay::mark_last_session_teardown_failed();
+            }
         }
         let done = done || handle.shutdown.wait_done(std::time::Duration::from_millis(300));
-        emit_log(&format!("SESSION-CLOSE: 引擎清理 completed={done} retained={} graceful={graceful}", !done));
+        emit_log(&format!("SESSION-CLOSE: 引擎清理 completed={done} retained={} forced_abort={forced_abort} graceful={graceful}", !done));
         done
     })
 }

@@ -198,7 +198,9 @@ internal object CarWithInstrumentMap {
         }
         if (isCurrent(binding) && HyperCarRepo.verifyInstrumentMapAccess() === ticket.access && isCurrent(binding)) {
             if (HyperCarRepo.carWithLinkHudFallbackAllowed) {
-                val stages = SpikeShell.lastInstrumentMapTimings(ticket.service)
+                val stages = if (io.github.hypercar.settings.SettingsStore.debugLogEnabled) {
+                    SpikeShell.lastInstrumentMapTimings(ticket.service)
+                } else null
                 recordOppoCaptureDiag(ticket.source.id, ticket.source.width, ticket.source.height,
                     plan.areaWidth, plan.areaHeight, ok = true, stale = false, elapsedMs, stages = stages)
             }

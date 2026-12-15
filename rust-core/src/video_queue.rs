@@ -334,11 +334,12 @@ impl State {
     }
 
     fn take_discontinuity(&mut self) -> Option<SourceEvent> {
+        if self.dropped_frames == 0 { return None; }
         let retained_live_keyframe = self.events.iter()
             .take_while(|event| !is_generation_boundary(event))
             .find(|event| frame_bytes(event).is_some())
             .is_some_and(is_complete_live_keyframe);
-        (self.dropped_frames > 0).then(|| SourceEvent::VideoBacklogDropped {
+        Some(SourceEvent::VideoBacklogDropped {
             frames: std::mem::take(&mut self.dropped_frames),
             bytes: std::mem::take(&mut self.dropped_bytes),
             oldest_ms: std::mem::take(&mut self.dropped_oldest_ms),

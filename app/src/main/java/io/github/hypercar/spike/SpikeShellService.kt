@@ -123,6 +123,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         Thread({
             if (callAudio.isInitialized()) callAudio.value.stopForServiceExit()
             runCatching { stopAudioCapture() }
+            runCatching { ShellInstrumentMap.releaseCachedMirror() }
             runCatching { releaseDisplay() }
             runCatching { bluetoothDiscovery.stopActive() }
         }, "hypercar-shell-cleanup").apply { isDaemon = true; start() }

@@ -343,6 +343,7 @@ internal class CarPlusNightModeBridge(
 
     fun apply(attempt: Long, night: Boolean, enabled: () -> Boolean) {
         val shouldDebounce = synchronized(debounceLock) {
+            if (attempt < appliedAttempt) return
             pendingDebounce?.cancel()
             pendingDebounce = null
             if (debounceMs > 0L && attempt == appliedAttempt) {

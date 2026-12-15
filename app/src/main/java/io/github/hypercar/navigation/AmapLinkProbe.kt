@@ -203,16 +203,29 @@ internal object AmapLinkProbe {
                     } finally { response.recycle() } } }
                 }
             }
+            private var deferredRefresh: Runnable? = null
             fun refreshGuidanceIfNeeded() {
                 if (diagnosticOnly || !alive() || !registered) return
                 val service = remote ?: return
                 val issuedToken = authToken.takeIf { it.isNotEmpty() } ?: return
-                if (AmapLinkNavigation.snapshot() != null) return
+                if (AmapLinkNavigation.snapshot()?.state == 1) return
                 val now = android.os.SystemClock.elapsedRealtime()
-                if (now - lastRefreshAt < 3_000L) return
+                val elapsed = now - lastRefreshAt
+                if (elapsed < 3_000L) {
+                    if (deferredRefresh == null) {
+                        val task = Runnable {
+                            deferredRefresh = null
+                            refreshGuidanceIfNeeded()
+                        }
+                        deferredRefresh = task
+                        main.postDelayed(task, (3_000L - elapsed).coerceAtLeast(100L))
+                    }
+                    return
+                }
+                deferredRefresh?.let { main.removeCallbacks(it); deferredRefresh = null }
                 lastRefreshAt = now
                 queue {
-                    if (alive() && registered && AmapLinkNavigation.snapshot() == null) {
+                    if (alive() && registered && AmapLinkNavigation.snapshot()?.state != 1) {
                         queryGuidance(service, issuedToken, "map_ready")
                     }
                 }
@@ -222,6 +235,7 @@ internal object AmapLinkProbe {
                 AmapLinkNavigation.clear(navigationToken)
                 state.invalidate(token)
                 main.removeCallbacks(watchdog)
+                deferredRefresh?.let { main.removeCallbacks(it); deferredRefresh = null }
                 pendingFds.forEach { runCatching { it.close() } }; pendingFds.clear()
                 val service = remote; val wasRegistered = registered
                 registered = false; remote = null

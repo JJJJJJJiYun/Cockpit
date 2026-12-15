@@ -309,6 +309,7 @@ private fun ShizukuChip(
         accent = if (ready) MintGreen else TextSecondary,
         leadingIcon = Icons.Rounded.Security,
         onClick = if (ready) null else onClick,
+        modifier = modifier,
     )
 }
 

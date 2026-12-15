@@ -96,18 +96,20 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
                     rescanned = true
                     val rescanStart = now()
                     startScan() // once only; never toggle Wi-Fi or drop a different AP
+                    var bestFallback: WifiApHint? = first
                     val scanned = VerifiedWifiWait.await(SCAN_WAIT_MS, now, { true }) {
                         val candidate = lookup()
-                        if (prefer5Ghz && first != null) {
+                        if (prefer5Ghz) {
+                            if (candidate != null) bestFallback = candidate
                             candidate?.takeIf { it.frequency in 5000..5925 }
                         } else {
                             candidate
                         }
                     }
                     rescanMs = (now() - rescanStart).coerceAtLeast(0L)
-                    val resolved = scanned ?: if (prefer5Ghz && first != null) {
+                    val resolved = scanned ?: if (prefer5Ghz && bestFallback != null) {
                         fallback2g = true
-                        lookup() ?: first
+                        lookup() ?: bestFallback
                     } else null
                     resolved.also { selected = it }
                 }

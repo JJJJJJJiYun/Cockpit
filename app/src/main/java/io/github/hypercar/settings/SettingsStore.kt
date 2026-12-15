@@ -52,10 +52,30 @@ object SettingsStore {
                             edit.remove("proactive_wifi_reconnect").remove("proactive_wifi_session")
                             changed = true
                         }
-                        // Pure BMW M2 private edition hides Yadea UI; auto-migrate legacy yadea target back to CarPlay
+                        // Pure BMW M2 private edition hides Yadea / head-unit picker / remote profiles UI;
+                        // auto-migrate legacy selections back to CarPlay + BMW ID8.5 and clear stale remote cache
                         // so upgraded installs can never be locked out of connecting.
                         if (it.getString("projection_target", null) == "yadea") {
                             edit.putString("projection_target", "carplay")
+                            changed = true
+                        }
+                        if (it.getString(KEY_HEAD_UNIT, null)?.let { saved -> saved != "bmw_id85" } == true) {
+                            edit.putString(KEY_HEAD_UNIT, "bmw_id85")
+                            changed = true
+                        }
+                        if (it.contains(KEY_REMOTE_PROFILES) || it.contains(KEY_REMOTE_PROFILES_AT) || it.contains(KEY_REMOTE_PROFILES_URL)) {
+                            edit.remove(KEY_REMOTE_PROFILES).remove(KEY_REMOTE_PROFILES_AT).remove(KEY_REMOTE_PROFILES_URL)
+                            changed = true
+                        }
+                        if (it.getString("car_source", null) != "carwith" &&
+                            runCatching {
+                                io.github.hypercar.session.StartupRequirements.canLaunchCarWith(
+                                    context,
+                                    io.github.hypercar.session.CarWithSourceProvider.Oppo,
+                                )
+                            }.getOrDefault(false)
+                        ) {
+                            edit.putString("car_source", "carwith")
                             changed = true
                         }
                         if (changed) edit.apply()
@@ -456,8 +476,12 @@ object SettingsStore {
             return VideoEncodingPlan.fit(viewport.first, viewport.second, videoFps).withReceiverMaxFps(receiverMaxFps)
         }
 
+    fun defaultVideoFps(profileId: String = headUnitProfileId): Int =
+        if (profileId == io.github.hypercar.headunit.HeadUnitProfiles.BMW_ID85.id) 60
+        else VideoEncodingPlan.DEFAULT_FPS
+
     var videoFps: Int
-        get() = p().getInt(KEY_FPS, VideoEncodingPlan.DEFAULT_FPS)
+        get() = p().getInt(KEY_FPS, defaultVideoFps())
         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
 
     internal var projectionTarget: ProjectionTarget
@@ -509,7 +533,7 @@ object SettingsStore {
         set(v) { p().edit().putString("audio_codec", v.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto").apply() }
 
     var independentNavigationAudio: Boolean
-        get() = p().getBoolean("independent_navigation_audio", false)
+        get() = p().getBoolean("independent_navigation_audio", true)
         set(value) = p().edit().putBoolean("independent_navigation_audio", value).apply()
 
     /** 车机 /info 声明 keepAliveSendStatsAsBody 时置 true（屏幕 keepAlive 带统计体）。 */
@@ -681,10 +705,11 @@ object SettingsStore {
             ?.let { (it[0].toIntOrNull() ?: 0) to (it[1].toIntOrNull() ?: 0) }
             ?.takeIf { it.first > 0 && it.second > 0 }
             ?: (fallbackW to fallbackH)
+        val effectiveFps = p().getInt(KEY_FPS, defaultVideoFps(selectedProfileId)).coerceIn(20, 60)
         val plan = VideoEncodingPlan.fit(
             (receiverViewport?.first ?: effectiveWidth),
             (receiverViewport?.second ?: effectiveHeight),
-            videoFps,
+            effectiveFps,
         )
         return buildString {
             append("{")

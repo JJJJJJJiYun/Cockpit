@@ -172,21 +172,28 @@ class CarWithNavigationTest {
         // Cross-road Link metadata must NOT be merged into an unrelated CarWith cue.
         assertNull(directCue.remainingDistanceMeters)
 
-        // Same-road Car+ direct cue missing ETA/remaining distance merges fresh Link trip metadata so BMW HUD does not revoke.
+        // Same-road Car+ direct cue missing ETA/remaining distance merges fresh Link trip totals only
+        // (never unverified lanes or traffic-light signals, per docs/NAVIGATION.md).
         val sameRoadLink = link.copy(nextRoad = "人民路", maneuver = null, distanceMeters = 118L)
         val mergedCue = arbiter.resolveSnapshot(direct, allowLinkFallback = true, linkCueProvider = { sameRoadLink }, linkOwnedGenerationProvider = { 22L })!!
         assertEquals("CarWith", mergedCue.sourceName)
         assertEquals(1500L, mergedCue.remainingDistanceMeters)
         assertEquals(1_700_000_000L, mergedCue.estimatedArrivalEpochSeconds)
-        assertEquals(1, mergedCue.lanes.size)
+        assertTrue(mergedCue.lanes.isEmpty())
+        assertNull(mergedCue.hudSignal)
+
+        // Reject inconsistent Link trip whose remaining distance is smaller than direct junction distance.
+        val impossibleLink = sameRoadLink.copy(remainingDistanceMeters = 80L)
+        val unmergedCue = arbiter.resolveSnapshot(direct, allowLinkFallback = true, linkCueProvider = { impossibleLink }, linkOwnedGenerationProvider = { 22L })!!
+        assertNull(unmergedCue.remainingDistanceMeters)
     }
 
     @Test fun carPlusHudTripMatchesRoundedLongDistanceAndPreservesContinuityPast30Seconds() {
         val trip = CarWithHudTrip()
         val source = CarWithCueMapper.map(2, 7, 3400, "京沪高速")!!.copy(routeGeneration = 10L)
         val link = NavigationCue(
-            instruction = "直行 京沪高速",
-            maneuver = null,
+            instruction = "左转 京沪高速",
+            maneuver = source.maneuver,
             distanceMeters = 3442L,
             nextRoad = "京沪高速",
             remainingDistanceMeters = 12_000L,
@@ -195,11 +202,26 @@ class CarWithNavigationTest {
             lanes = listOf(NavigationLane(0, true, 0)),
             routeGeneration = 20L,
         )
-        // Rounded 3400m vs exact 3442m matches on Car+ even when Link maneuver is null.
+        // Rounded 3400m vs exact 3442m matches on Car+ when Link maneuver matches.
         val enriched = trip.enrich(source, sourceAt = 10_000L, routeStartedAt = 9_000L, link = link, linkAt = 10_100L,
             now = 10_200L, linkBinding = 1L, allowRouteContinuity = true, canMatchJunction = true, carPlus = true)
         assertEquals(12_000L, enriched.remainingDistanceMeters)
         assertEquals(1_700_000_600L, enriched.estimatedArrivalEpochSeconds)
+
+        // Unknown Link maneuver MUST keep strict 5m tolerance (docs/NAVIGATION.md:39) and reject remaining < source distance.
+        val strictTrip = CarWithHudTrip()
+        val source1km = CarWithCueMapper.map(2, 7, 1000, "人民路")!!.copy(routeGeneration = 11L)
+        val unknownWideGap = link.copy(maneuver = null, nextRoad = "人民路", distanceMeters = 960L, remainingDistanceMeters = 5_000L)
+        val rejectedWide = strictTrip.enrich(source1km, sourceAt = 10_000L, routeStartedAt = 9_000L, link = unknownWideGap, linkAt = 10_100L,
+            now = 10_200L, linkBinding = 1L, allowRouteContinuity = true, canMatchJunction = true, carPlus = true)
+        assertNull(rejectedWide.remainingDistanceMeters)
+        assertTrue(rejectedWide.lanes.isEmpty())
+
+        val impossibleRemaining = link.copy(maneuver = source1km.maneuver, nextRoad = "人民路", distanceMeters = 960L, remainingDistanceMeters = 980L)
+        val rejectedRemaining = strictTrip.enrich(source1km, sourceAt = 10_000L, routeStartedAt = 9_000L, link = impossibleRemaining, linkAt = 10_100L,
+            now = 10_200L, linkBinding = 1L, allowRouteContinuity = true, canMatchJunction = true, carPlus = true)
+        assertNull(rejectedRemaining.remainingDistanceMeters)
+        assertTrue(rejectedRemaining.lanes.isEmpty())
 
         // 75s later on the same confirmed route (past old 30s limit), fresh monotonic Link still sustains ETA.
         val laterSource = source.copy(distanceMeters = 2800L, nextRoad = "出口匝道")

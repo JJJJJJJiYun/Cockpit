@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit
 class UpdateCenterTest {
     private val tag = "v0.1.0.690"
     private val name = "HyperCar-0.1.0.690-release.apk"
-    private val url = "https://github.com/fw867/hypercar/releases/download/$tag/$name"
+    private val url = "https://github.com/JJJJJJJiYun/hypercar/releases/download/$tag/$name"
     private val hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     private val asset = JSONObject().put("name", name).put("browser_download_url", url)
         .put("size", 3).put("digest", "sha256:$hash")
@@ -114,10 +114,10 @@ class UpdateCenterTest {
     @Test fun acceptsOnlyTheOfficialReleaseAssetAndRetainsPageFallback() {
         assertEquals(url, info.apkUrl)
         assertEquals(hash, info.sha256)
-        asset.put("browser_download_url", url.replace("fw867", "other"))
+        asset.put("browser_download_url", url.replace("JJJJJJJiYun", "other"))
         val fallback = checkNotNull(UpdateCenter.parseRelease(release))
         assertNull(fallback.apkUrl)
-        assertEquals("https://github.com/fw867/hypercar/releases/tag/$tag", fallback.pageUrl)
+        assertEquals("https://github.com/JJJJJJJiYun/hypercar/releases/tag/$tag", fallback.pageUrl)
         assertNull(UpdateCenter.parseRelease(release.put("tag_name", "../other")))
     }
 

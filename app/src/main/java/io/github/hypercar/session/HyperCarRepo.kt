@@ -433,6 +433,22 @@ object HyperCarRepo {
                     }
 
                     override fun onLog(line: String) {
+                        if (line.startsWith("CARWITH-CADENCE: ")) {
+                            // Keep system service queries off the native video and health tasks.
+                            scope.launch {
+                                fun currentEngine() = sessionLive.get() && connectionAttemptId == attempt &&
+                                    sessionSockets === sockets && engineCallbacks.isCurrent(callbackOwner)
+                                if (!currentEngine()) return@launch
+                                val provider = carWithEntries.provider(attempt)?.label
+                                val thermal = runCatching {
+                                    appContext()?.getSystemService(android.os.PowerManager::class.java)?.currentThermalStatus
+                                }.getOrNull()
+                                if (currentEngine()) {
+                                    mediaLog.offer("$line attempt=$attempt engine=$callbackOwner provider=$provider thermalStatus=${thermal ?: "na"}")
+                                }
+                            }
+                            return
+                        }
                         hfpTrace?.nativeLine(line)
                         if (iap2Profile?.id == HeadUnitProfiles.GM_CADILLAC_ID) {
                             if (line.startsWith("HFP-NATIVE: disable_bluetooth_written ")) {
@@ -4653,6 +4669,29 @@ object HyperCarRepo {
                         endpoints.finishRecovery()
                         break@activation
                     }
+                    if (rejected == "控制保活失败") {
+                        // Activation-phase RTSP keepalive timeout means the head unit's RTSP stack is already hung;
+                        // run full disconnect + Wi-Fi lease/ctrl-port reset instead of waiting on the dead link.
+                        val expectedEngine = autoConnectChanges.withLock {
+                            if (!sessionLive.get() || connectionAttemptId != diagnosticId || sessionSockets !== sockets) null
+                            else {
+                                proactiveActivation.compareAndSet(activation, null)
+                                failureActivation = null
+                                engineCallbacks.current()
+                            }
+                        }
+                        if (expectedEngine != null) {
+                            disconnect(
+                                userInitiated = false,
+                                expectedAttempt = diagnosticId,
+                                expectedEngine = expectedEngine,
+                                reason = rejected,
+                                endOldRfcomm = activation.wifiLoss?.rfcommClose,
+                                lossNetwork = sockets.network,
+                            )
+                        }
+                        return
+                    }
                     val wifiLoss = autoConnectChanges.withLock {
                         kotlinx.coroutines.currentCoroutineContext().ensureActive()
                         if (!sessionLive.get() || connectionAttemptId != diagnosticId || sessionSockets !== sockets) return
@@ -4884,7 +4923,8 @@ object HyperCarRepo {
         val receiver = retryReceiver()
         if (targetChangeCleanup == null) prepareEndpointHandoff(endOldRfcomm)
         releaseSessionResources(endOldRfcomm, keepListening, graceful, stopOrigin,
-            closeTargetRfcommOnly = targetChangeCleanup != null)
+            closeTargetRfcommOnly = targetChangeCleanup != null,
+            forceResetWifiLease = reason == "控制保活失败")
         log("SESSION: 已断开（$reason）")
         _snapshots.update { s ->
             s.clearVideoAssessment().copy(
@@ -4986,7 +5026,8 @@ object HyperCarRepo {
 
     /** 释放保活服务、iAP2、Rust 和 WiFi 绑定；拆除与失败路径共用。 */
     private fun releaseSessionResources(endOldRfcomm: RfcommClose?, keepListening: Boolean, graceful: Boolean = false,
-                                        stopOrigin: String = "failure", closeTargetRfcommOnly: Boolean = false) {
+                                        stopOrigin: String = "failure", closeTargetRfcommOnly: Boolean = false,
+                                        forceResetWifiLease: Boolean = false) {
         val closeContext = if (graceful) {
             "attempt=$connectionAttemptId origin=$stopOrigin engine=${engineCallbacks.current()} network=${boundNetwork?.networkHandle}"
         } else null
@@ -5031,12 +5072,14 @@ object HyperCarRepo {
         MusicBridge.onCarDisconnected()
         streaming = false
         // 在解绑网络、结束蓝牙旧会话之前完成有界业务退出；断网/EOF 路径只强制清理。
+        var gracefulCompleted = true
         if (closeContext != null) {
             val started = SystemClock.elapsedRealtime()
             log("SESSION-CLOSE: graceful begin $closeContext")
-            runCatching { RustCoreBridge.nativeStopGracefully() }
+            gracefulCompleted = runCatching { RustCoreBridge.nativeStopGracefully() }
                 .onSuccess { log("SESSION-CLOSE: graceful completed=$it $closeContext elapsed_ms=${SystemClock.elapsedRealtime() - started}") }
                 .onFailure { log("SESSION-CLOSE: graceful failed $closeContext error=${it.javaClass.simpleName}") }
+                .getOrDefault(false)
         } else {
             runCatching { RustCoreBridge.nativeStop() }
         }
@@ -5064,13 +5107,15 @@ object HyperCarRepo {
         val request = wifiJoiner
         val provisional = boundNetwork?.let(hotspotHandoff::provisionalRequest)
         closeContext?.let { log("SESSION-CLOSE: wifi_cleanup begin $it") }
-        val teardownFailed = closeContext != null &&
-            runCatching { RustCoreBridge.nativeConsumeLastTeardownFailed() }.getOrDefault(false)
-        if (teardownFailed) {
-            log("WIFI-LEASE: session TEARDOWN 未确认（车机 RTSP 疑似卡死），释放旧热点租约并清除缓存端口，下次强制重新入网")
+        val teardownFailed = closeContext != null && (!gracefulCompleted ||
+            runCatching { RustCoreBridge.nativeConsumeLastTeardownFailed() }.getOrDefault(false))
+        val resetWifiLease = teardownFailed || forceResetWifiLease
+        if (resetWifiLease) {
+            val cause = if (teardownFailed) "session TEARDOWN 未确认或停机超时" else "控制保活超时断连"
+            log("WIFI-LEASE: $cause（车机 RTSP 疑似卡死），释放旧热点租约并清除缓存端口，下次强制重新入网")
             appContext()?.let(CarPlayCtrlAdvertiser::clearPreferredPort)
         }
-        val retainNetwork = request?.release(keepConnected = !teardownFailed &&
+        val retainNetwork = request?.release(keepConnected = !resetWifiLease &&
             headUnitProfile.id != HeadUnitProfiles.LINCOLN_ID &&
             request !== provisional && cachedHotspotMatchesTarget())
         if (request != null && retainNetwork != null) {
@@ -7232,6 +7277,7 @@ object HyperCarRepo {
                     io.github.hypercar.carui.CarDisplayLayout.state.value = null
                     io.github.hypercar.carui.CarDisplayLayout.viewAreaChoices.value = null
                     push(link = LinkState.Negotiating(detail))
+                    appContext()?.let { launchBmwOppoCarPlusOnNegotiating(it, connectionAttemptId) }
                 }
                 "connected" -> {
                     val mac = synchronized(targetCarChanges) {
@@ -9207,9 +9253,12 @@ object HyperCarRepo {
 
     private fun maybePrelaunchBmwOppoCarPlus(context: Context, diagnosticId: Long, network: Network? = boundNetwork) {
         logBmwWifiBandIfNeeded(context, diagnosticId, network)
+    }
+
+    private fun launchBmwOppoCarPlusOnNegotiating(context: Context, diagnosticId: Long) {
         if (headUnitProfile.id != "bmw_id85" || !sessionCarLifeMode || sessionSystemCarLife) return
         if (carWithEntries.provider(diagnosticId) != CarWithSourceProvider.Oppo) return
-        startCarWithSource(context, diagnosticId, reason = "BMW M2 Wi-Fi 就绪，并行提前拉起 OPPO Car+")
+        startCarWithSource(context, diagnosticId, reason = "BMW M2 AirPlay 开始协商，并行提前拉起 OPPO Car+")
     }
 
     private fun startCarWithSource(

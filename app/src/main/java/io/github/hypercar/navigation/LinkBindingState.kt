@@ -8,7 +8,7 @@ internal class LinkBindingState {
     var attempts = 0
         private set
     val retryDelayMillis: Long
-        get() = if (fastReconnectReady && attempts == 0) FAST_RECONNECT_DELAY_MS
+        @Synchronized get() = if (fastReconnectReady && attempts == 0) FAST_RECONNECT_DELAY_MS
         else (2000L * attempts.coerceAtLeast(1)).coerceAtMost(15_000)
 
     @Synchronized fun begin(): Long? {

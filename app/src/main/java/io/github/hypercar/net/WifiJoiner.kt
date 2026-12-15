@@ -209,13 +209,17 @@ class WifiJoiner(
             }
             return JoinResult.Joined(it)
         }
-        val parallelRememberedShell = preferSuccessfulAp && CarWifiApMemory.normalize(rememberedBssid) != null
+        val normalizedRemembered = CarWifiApMemory.normalize(rememberedBssid)
+        val initialCandidateBssid = announcedAp ?: directed?.bssid ?: hint?.bssid
+        val parallelRememberedShell = preferSuccessfulAp && normalizedRemembered != null &&
+            initialCandidateBssid != null && initialCandidateBssid == normalizedRemembered
+        var shellWarmupJob: kotlinx.coroutines.Job? = null
         if (ShizukuTools.isReady && maySubmitRequest() && credentialsCurrent()) {
             if (parallelRememberedShell && !io.github.hypercar.spike.SpikeShell.isConnected()) {
                 // For a previously approved BMW hotspot, overlap cold Shizuku shell bind with
                 // requestNetwork instead of stalling Wi-Fi join (~1.4s saved on cold bind).
                 diagnose("selection=shell_parallel_warmup remembered_ap=true")
-                CoroutineScope(Dispatchers.IO).launch {
+                shellWarmupJob = CoroutineScope(currentCoroutineContext() + Dispatchers.IO).launch {
                     runCatching {
                         val shell = io.github.hypercar.spike.SpikeShell.connect(context) {
                             maySubmitRequest() && credentialsCurrent()
@@ -309,6 +313,7 @@ class WifiJoiner(
                 JoinResult.Failed
             }
         } finally {
+            if (currentNetwork == null) shellWarmupJob?.cancel()
             retryTraces.forEach { it.close() }
         }
     }
@@ -514,14 +519,16 @@ class WifiJoiner(
         try {
             val shizukuReady = ShizukuTools.isReady
             var shellArmed = false
+            var shellSelectionAttempted = false
             fun tryArmShellSelection(initial: Boolean) {
-                if (shellArmed || !allowShellSelection || !shizukuReady) return
+                if (shellArmed || shellSelectionAttempted || !allowShellSelection || !shizukuReady) return
                 val shellConnected = io.github.hypercar.spike.SpikeShell.isConnected()
                 if (!shellConnected) {
                     if (initial) trace.log("selection=system shizuku_ready=$shizukuReady shell_connected=false " +
                         "ssid_only_fallback=false approval_ui=unobservable")
                     return
                 }
+                shellSelectionAttempted = true
                 val token = trace.id
                 selectionToken.set(token)
                 val selected = io.github.hypercar.spike.SpikeShell.startWifiSelection(

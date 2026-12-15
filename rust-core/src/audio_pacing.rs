@@ -693,6 +693,11 @@ pub(crate) fn plan_recovery(scheduled: Instant, now: Instant, rate: u32, queued:
     plan_recovery_with_deadline(scheduled, now, rate, queued, recent, RECOVERY_DEADLINE)
 }
 
+pub(crate) fn needs_recent_recovery_scan(late: Duration, missed_frames: u64, recovery_window: Duration) -> bool {
+    let missed_slots = missed_frames / crate::audio_out::SAMPLES_PER_PACKET as u64;
+    late >= recovery_window || missed_slots > MAX_RECOVERY_BLOCKS as u64
+}
+
 pub(crate) fn plan_recovery_with_deadline(scheduled: Instant, now: Instant, rate: u32, queued: usize,
                                           recent: usize, deadline: Duration) -> RecoveryPlan {
     let spf = crate::audio_out::SAMPLES_PER_PACKET;
@@ -1221,5 +1226,32 @@ mod tests {
         assert_eq!(plan.recovered, MAX_RECOVERY_BLOCKS * spf);
         assert!(plan.first_due + AAC_RECOVERY_DEADLINE > now + Duration::from_millis(150),
             "AAC catch-up deadline must preserve headroom for MediaCodec encoding after 68ms stall");
+    }
+
+    #[test]
+    fn aac_100ms_app_switch_stall_keeps_fresh_100ms_cushion_when_missed_exceeds_max_blocks() {
+        let rate = 48_000;
+        let spf = crate::audio_out::SAMPLES_PER_PACKET;
+        // Verify exact production boundary: 8 missed slots (< 240ms) needs no scan; 9th slot (> MAX_RECOVERY_BLOCKS) MUST scan.
+        assert!(!needs_recent_recovery_scan(Duration::from_millis(60), 8 * spf as u64, AAC_RECOVERY_DEADLINE));
+        assert!(needs_recent_recovery_scan(Duration::from_millis(66), 9 * spf as u64, AAC_RECOVERY_DEADLINE));
+        assert!(needs_recent_recovery_scan(Duration::from_millis(240), 0, AAC_RECOVERY_DEADLINE));
+
+        let now = Instant::now();
+        // 100ms ColorOS app-switch stall: 13 missed slots (> MAX_RECOVERY_BLOCKS=8), while late < 240ms.
+        let scheduled = now - Duration::from_millis(100);
+        let late = now.saturating_duration_since(scheduled);
+        let missed = ((late.as_nanos() / period(rate).as_nanos()) as u64) * spf as u64;
+        let queued = 4_800; // 100ms cushion (< 14 * 352 so `complete` is false)
+        let mut trace = MediaQueueTrace::default();
+        let mut dropped = DroppedFrames::default();
+        trace.observe_push(0, queued, 0, now - Duration::from_millis(90), None, &mut dropped);
+        let recent = if needs_recent_recovery_scan(late, missed, AAC_RECOVERY_DEADLINE) {
+            trace.recent_frames_within(queued, now, AAC_RECOVERY_DEADLINE)
+        } else { 0 };
+        assert_eq!(recent, queued);
+        let plan = plan_recovery_with_deadline(scheduled, now, rate, queued, recent, AAC_RECOVERY_DEADLINE);
+        assert_eq!(plan.recovered, MAX_RECOVERY_BLOCKS * spf);
+        assert_eq!(plan.discard, 0, "fresh 100ms cushion must not be discarded during 66ms-239ms stall");
     }
 }

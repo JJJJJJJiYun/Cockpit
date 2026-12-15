@@ -1599,7 +1599,7 @@ async fn audio_pump(
                     (0, missed, ready_media.saturating_sub(SPF), current_due)
                 } else if missed > 0 &&
                     out.as_ref().is_some_and(|audio| audio.supports_main_recovery() && audio.owns_audio()) {
-                    let recent = if late >= recovery_window {
+                    let recent = if crate::audio_pacing::needs_recent_recovery_scan(late, missed, recovery_window) {
                         media_queue_trace.recent_frames_within(ready_media, now.into_std(), recovery_window)
                     } else { 0 };
                     let plan = crate::audio_pacing::plan_recovery_with_deadline(

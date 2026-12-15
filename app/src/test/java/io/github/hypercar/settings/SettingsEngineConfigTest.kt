@@ -11,7 +11,7 @@ import org.junit.Test
 import java.lang.reflect.Proxy
 
 class SettingsEngineConfigTest {
-    @Test fun independentNavigationDefaultsOffAndRespectsSavedChoicesForEverySource() {
+    @Test fun independentNavigationDefaultsOnAndRespectsSavedChoicesForEverySource() {
         val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
         val original = prefs.get(SettingsStore)
         var enabled: Boolean? = null
@@ -30,7 +30,7 @@ class SettingsEngineConfigTest {
 
             for ((gateway, system) in listOf(false to false, true to false, true to true)) {
                 enabled = null
-                assertFalse(config(gateway, system))
+                assertTrue(config(gateway, system))
                 enabled = true
                 assertTrue(config(gateway, system))
                 enabled = false
@@ -96,6 +96,7 @@ class SettingsEngineConfigTest {
             ))
             assertEquals(2736, bmwJson.getInt("width"))
             assertEquals(800, bmwJson.getInt("height"))
+            assertEquals(60, bmwJson.getInt("fps"))
             assertEquals(2736, bmwJson.getInt("touch_display_w"))
             assertEquals(800, bmwJson.getInt("touch_display_h"))
 
@@ -105,6 +106,7 @@ class SettingsEngineConfigTest {
             ))
             assertEquals(1920, genericJson.getInt("width"))
             assertEquals(1080, genericJson.getInt("height"))
+            assertEquals(30, genericJson.getInt("fps"))
 
             // Single-dimension override keeps BMW M2 height default (800) instead of generic 1080.
             stored["video_width"] = 2560

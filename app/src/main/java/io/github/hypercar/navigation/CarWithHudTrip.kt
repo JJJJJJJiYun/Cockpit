@@ -19,13 +19,14 @@ internal class CarWithHudTrip {
     fun clear() { matched = null }
 
     private fun sameJunctionDistance(
-        source: Long?, sourceAt: Long, link: Long?, linkAt: Long?, carPlus: Boolean = false,
+        source: Long?, sourceAt: Long, link: Long?, linkAt: Long?, allowRoundedStep: Boolean = false,
     ): Boolean {
         if (source == null || link == null || linkAt == null || source !in 0..0xffff_ffffL || link !in 0..0xffff_ffffL) return false
         val difference = kotlin.math.abs(source - link)
         if (difference <= 5 || minOf(source, link) == 0L && difference <= 10) return true
-        // OPPO Car+ rounds long junction distances (>= 1km) to 100m steps while AMap Link emits exact meters.
-        val roundedStep = carPlus && source >= 1_000L && source % 100L == 0L
+        // OPPO Car+ rounds long junction distances (>= 1km) to 100m steps while AMap Link emits exact meters;
+        // only apply when Link maneuver is known (docs/NAVIGATION.md keeps unknown maneuver strictly within 5m).
+        val roundedStep = allowRoundedStep && source >= 1_000L && source % 100L == 0L
         val baseTolerance = if (roundedStep) 50L else 5L
         if (roundedStep && difference <= baseTolerance) return true
         // The two publishers sample independently. Only allow additional distance in
@@ -46,6 +47,7 @@ internal class CarWithHudTrip {
             link.state != 1 || linkAt == null || now - linkAt !in 0..JUNCTION_SAMPLE_MAX_AGE_MS ||
             linkAt < routeStartedAt && !(carPlus && linkBinding != null && routeStartedAt - linkBinding in 0..CAR_PLUS_EARLY_MS) ||
             linkDistance == null || remaining == null || remaining !in linkDistance..0xffff_ffffL ||
+            source.distanceMeters?.let { remaining < it } == true ||
             link.estimatedArrivalEpochSeconds?.let { it > 0 } != true) {
             clear()
             return source
@@ -58,11 +60,16 @@ internal class CarWithHudTrip {
         // reaffirm exactly the distance pair we already observed together.
         val repeated = sameRoute && previous.sourceAt == sourceAt &&
             previous.source == source && previous.linkDistance == linkDistance
-        val compatible = source.maneuver == link.maneuver || carPlus && link.maneuver == null &&
-            sameJunctionDistance(source.distanceMeters, sourceAt, linkDistance, linkAt, carPlus = true)
+        val unknownLinkManeuver = carPlus && link.maneuver == null
+        val compatible = source.maneuver == link.maneuver || unknownLinkManeuver &&
+            source.distanceMeters != null && kotlin.math.abs(source.distanceMeters - linkDistance) <= 5L
         val matchingTurn = canMatchJunction && compatible && source.nextRoad.isNotBlank() &&
             source.nextRoad == link.nextRoad && (repeated || now - sourceAt in 0..JUNCTION_SAMPLE_MAX_AGE_MS &&
-                sameJunctionDistance(source.distanceMeters, sourceAt, linkDistance, linkAt, carPlus = carPlus))
+                (if (unknownLinkManeuver) {
+                    source.distanceMeters != null && kotlin.math.abs(source.distanceMeters - linkDistance) <= 5L
+                } else {
+                    sameJunctionDistance(source.distanceMeters, sourceAt, linkDistance, linkAt, allowRoundedStep = carPlus)
+                }))
         val routeMaxAge = if (carPlus) CAR_PLUS_ROUTE_MATCH_MAX_AGE_MS else ROUTE_MATCH_MAX_AGE_MS
         if (matchingTurn) {
             matched = Match(source, sourceAt, linkRoute, linkBinding, linkDistance, maxOf(sourceAt, linkAt), remaining)

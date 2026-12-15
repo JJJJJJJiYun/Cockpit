@@ -742,9 +742,20 @@ class OppoColorOsControllerTest {
         val logs = mutableListOf<String>()
         assertTrue(CarVoiceAssistant.wakeWith(true, { true }, { true }, { cmd, _ ->
             tried.add(cmd)
-            if (tried.size == 1) ExecResult(1, "", "blocked") else ExecResult(0, "", "warning")
+            when (tried.size) {
+                1 -> ExecResult(0, "Error: Activity not started", "")
+                2 -> ExecResult(1, "", "blocked")
+                else -> ExecResult(0, "", "warning")
+            }
         }, logs::add))
-        assertEquals(listOf("input keyevent 219", "am start -a android.intent.action.VOICE_COMMAND"), tried)
+        assertEquals(
+            listOf(
+                "am start -a android.intent.action.VOICE_COMMAND",
+                "am start -a android.intent.action.ASSIST",
+                "input keyevent 219",
+            ),
+            tried,
+        )
         assertTrue("exit=0 err=warning" in logs.last())
     }
 

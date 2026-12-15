@@ -360,9 +360,10 @@ internal fun StartupReadiness.radioSettingsEntries(): List<Pair<Int, String>> = 
 private fun degradedChipHint(snapshot: SessionSnapshot, startup: StartupReadiness): String? = when {
     snapshot.shizukuReady -> null
     io.github.hypercar.settings.SettingsStore.systemCarLifeMode -> stringResource(R.string.phone_carlife_projection_works_without_shizuku)
-    io.github.hypercar.settings.SettingsStore.carWithMode -> startup.carWithSourceProvider?.let {
-        stringResource(R.string.phone_carwith_works_without_shizuku, it.label)
-    }
+    io.github.hypercar.settings.SettingsStore.carWithMode || !io.github.hypercar.settings.SettingsStore.carSourceSelected ->
+        startup.carWithSourceProvider?.let {
+            stringResource(R.string.phone_carwith_works_without_shizuku, it.label)
+        } ?: stringResource(R.string.phone_hypercar_requires_shizuku)
     else -> stringResource(R.string.phone_hypercar_requires_shizuku)
 }
 

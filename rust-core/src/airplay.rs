@@ -1440,6 +1440,10 @@ pub(crate) const GRACEFUL_RTSP_CLOSE_BUDGET_MS: u64 = BUFFERED_CLOSE_WAIT_MS
 
 static LAST_SESSION_TEARDOWN_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) fn mark_last_session_teardown_failed() {
+    LAST_SESSION_TEARDOWN_FAILED.store(true, std::sync::atomic::Ordering::Release);
+}
+
 pub(crate) fn consume_last_session_teardown_failed() -> bool {
     LAST_SESSION_TEARDOWN_FAILED.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
@@ -1509,9 +1513,10 @@ async fn send_close_request(control: &RtspChannel, scope: &str, body: &[u8], tim
     let started = tokio::time::Instant::now();
     match control.request("TEARDOWN", "/", body, content_type, &[], timeout).await {
         Ok(reply) => {
-            emit_log(&format!("SESSION-CLOSE: {scope} TEARDOWN status={} CSeq={:?} elapsed_ms={}",
-                reply.status(), reply.cseq(), started.elapsed().as_millis()));
-            true
+            let status = reply.status();
+            emit_log(&format!("SESSION-CLOSE: {scope} TEARDOWN status={status} CSeq={:?} elapsed_ms={}",
+                reply.cseq(), started.elapsed().as_millis()));
+            status == 200
         }
         Err(error) => {
             emit_log(&format!("SESSION-CLOSE: {scope} TEARDOWN failed elapsed_ms={}: {error}",
@@ -1541,6 +1546,22 @@ mod shutdown_tests {
             "hung RTSP peer timing out on session TEARDOWN must set failure flag");
         assert!(!consume_last_session_teardown_failed(),
             "failure flag must be consumed once");
+    }
+
+    #[tokio::test]
+    async fn finish_session_marks_teardown_failed_when_peer_rejects_with_500() {
+        let (control, mut peer) = pair().await;
+        let reply_task = tokio::spawn(async move {
+            let request = read_request(&mut peer).await;
+            assert!(request.first_line.starts_with("TEARDOWN "));
+            let cseq = request.cseq().unwrap();
+            peer.write_all(format!("RTSP/1.0 500 Internal Server Error\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                .await.unwrap();
+        });
+        finish_session(&control, &[], true).await;
+        reply_task.await.unwrap();
+        assert!(consume_last_session_teardown_failed(),
+            "non-200 session TEARDOWN reply (e.g. RTSP 500) must set failure flag");
     }
     #[tokio::test]
     async fn id9_diagnostics_match_wire_transactions_on_one_session() {
