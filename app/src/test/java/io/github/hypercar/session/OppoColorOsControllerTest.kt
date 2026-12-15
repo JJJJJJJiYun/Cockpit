@@ -84,9 +84,15 @@ class OppoColorOsControllerTest {
     }
 
     // Execute the actual batched shell, including quotes, comparisons and per-key receipts.
-    private inner class Quick {
+    private inner class Quick(
+        initialOplusAppOaf: String? = null,
+        initialHeytapAppOaf: String? = null,
+        initialLegacyKey: String? = "1",
+    ) {
         val dir = temp.newFolder()
         val key = File(dir, "secure.oplus_quick_connect_switch")
+        val oplusAppFile = File(dir, "app.oplus.key_settings_strengthen_service_oaf")
+        val heytapAppFile = File(dir, "app.heytap.key_settings_strengthen_service_oaf")
         var backup = ""
         var ready = true
         var debug = false
@@ -96,10 +102,20 @@ class OppoColorOsControllerTest {
         val puts get() = File(dir, "writes").takeIf { it.exists() }?.readLines().orEmpty()
         val guard = OppoQuickConnectGuard(
             exec = { command, ms ->
-                assertTrue(command.startsWith("timeout 2 sh -c "))
-                assertEquals(2_000L, ms)
+                if (command.contains("content call")) {
+                    val isRestoreBatch = command.contains("GET_secure") && command.contains("PUT_secure")
+                    val expectedSec = if (isRestoreBatch) OppoQuickConnectGuard.CONTENT_CALL_RESTORE_TIMEOUT_SEC
+                        else OppoQuickConnectGuard.CONTENT_CALL_FAST_TIMEOUT_SEC
+                    val expectedMs = if (isRestoreBatch) OppoQuickConnectGuard.CONTENT_CALL_RESTORE_EXEC_MS
+                        else OppoQuickConnectGuard.CONTENT_CALL_FAST_EXEC_MS
+                    assertTrue(command.startsWith("timeout $expectedSec sh -c "))
+                    assertEquals(expectedMs, ms)
+                } else {
+                    assertTrue(command.startsWith("timeout 2 sh -c "))
+                    assertEquals(2_000L, ms)
+                }
                 commands.add(command)
-                if ("settings put" in command) assertTrue(backup.isNotEmpty())
+                if ("settings put" in command || "PUT_secure" in command) assertTrue(backup.isNotEmpty())
                 val builder = ProcessBuilder("sh", "-c", command).directory(dir)
                 builder.environment()["PATH"] = "$dir:" + System.getenv("PATH")
                 val child = builder.start()
@@ -111,7 +127,43 @@ class OppoColorOsControllerTest {
         )
 
         init {
-            key.writeText("1")
+            if (initialLegacyKey != null) key.writeText(initialLegacyKey)
+            if (initialOplusAppOaf != null) oplusAppFile.writeText(initialOplusAppOaf)
+            if (initialHeytapAppOaf != null) heytapAppFile.writeText(initialHeytapAppOaf)
+            val content = File(dir, "content")
+            content.writeText("""#!/bin/sh
+                uri=""
+                method=""
+                arg=""
+                extra=""
+                while [ "${'$'}#" -gt 0 ]; do
+                  case "${'$'}1" in
+                    --uri) uri="${'$'}2"; shift 2 ;;
+                    --method) method="${'$'}2"; shift 2 ;;
+                    --arg) arg="${'$'}2"; shift 2 ;;
+                    --extra) extra="${'$'}2"; shift 2 ;;
+                    *) shift ;;
+                  esac
+                done
+                case "${'$'}uri" in
+                  content://com.oplus.appplatform.settings/secure) f="app.oplus.${'$'}arg" ;;
+                  content://com.heytap.appplatform.settings/secure) f="app.heytap.${'$'}arg" ;;
+                  *) echo "Result: null"; exit 0 ;;
+                esac
+                case "${'$'}method" in
+                  GET_secure)
+                    if [ -f fail-next ]; then rm fail-next; echo "Result: Bundle[{value=$(cat "${'$'}f")}]"; exit 1; fi
+                    if [ -f "${'$'}f" ]; then echo "Result: Bundle[{value=$(cat "${'$'}f")}]"; else echo "Result: null"; fi ;;
+                  PUT_secure)
+                    val="${'$'}{extra#value:s:}"
+                    echo "${'$'}f=${'$'}val" >> writes
+                    [ ! -f denied ] || exit 1
+                    printf %s "${'$'}val" > "${'$'}f"
+                    if [ -f fail-verify ]; then touch fail-next; fi
+                    echo "Result: null" ;;
+                esac
+            """.trimIndent())
+            check(content.setExecutable(true))
             val settings = File(dir, "settings")
             settings.writeText("""#!/bin/sh
                 case "$1" in
@@ -133,11 +185,74 @@ class OppoColorOsControllerTest {
         suspend fun restore(attempt: Long = 1) = guard.restoreIfNeeded(attempt, "disconnect", logs::add)
     }
 
+    @Test fun colorOs17DomesticAppSettingsProviderPausesAndRestoresWithoutTouchingSettingsList() = runBlocking {
+        val q = Quick(initialOplusAppOaf = "1", initialLegacyKey = null)
+        assertEquals(1, q.pause())
+        assertEquals("0", q.oplusAppFile.readText())
+        assertEquals("oplus_app_secure|key_settings_strengthen_service_oaf|1", q.backup)
+        // Only GET probe + fast PUT batch (no redundant pre/post GET_secure on suspend, no settings list).
+        assertEquals(2, q.commands.size)
+        assertTrue(q.commands[0].contains("GET_secure") && !q.commands[0].contains("PUT_secure"))
+        assertTrue(q.commands[1].contains("PUT_secure") && !q.commands[1].contains("GET_secure"))
+        assertTrue(q.commands.none { "settings list" in it })
+        assertEquals(listOf("app.oplus.key_settings_strengthen_service_oaf=0"), q.puts)
+        // Restore still performs full GET -> PUT -> GET readback verification.
+        assertEquals(1, q.restore())
+        assertTrue(q.commands[2].contains("GET_secure") && q.commands[2].contains("PUT_secure"))
+        assertEquals("1", q.oplusAppFile.readText())
+        assertEquals("", q.backup)
+        // Verify audit logs contain exact key, transition, exit code and elapsedMs for both pause & restore.
+        assertTrue(q.logs.any { "oplus_app_secure/key_settings_strengthen_service_oaf:1->0" in it && "code=0" in it && "elapsedMs=" in it })
+        assertTrue(q.logs.any { "oplus_app_secure/key_settings_strengthen_service_oaf->1" in it && "code=0" in it && "elapsedMs=" in it })
+    }
+
+    @Test fun colorOs17DomesticAlreadyOffShortCircuitsAndNeverTurnsOnAtDisconnect() = runBlocking {
+        val q = Quick(initialOplusAppOaf = "0", initialLegacyKey = "1")
+        assertEquals(0, q.pause())
+        assertEquals("0", q.oplusAppFile.readText())
+        assertEquals("1", q.key.readText())
+        assertEquals("", q.backup)
+        assertTrue(q.puts.isEmpty())
+        assertEquals(1, q.commands.size)
+        assertEquals(0, q.restore())
+        assertEquals("0", q.oplusAppFile.readText())
+    }
+
+    @Test fun colorOsLegacyHeytapAuthorityFallbackWorksWhenOplusAuthorityEmpty() = runBlocking {
+        val q = Quick(initialOplusAppOaf = null, initialHeytapAppOaf = "1", initialLegacyKey = null)
+        assertEquals(1, q.pause())
+        assertEquals("0", q.heytapAppFile.readText())
+        assertEquals("heytap_app_secure|key_settings_strengthen_service_oaf|1", q.backup)
+        assertEquals(1, q.restore())
+        assertEquals("1", q.heytapAppFile.readText())
+        assertEquals("", q.backup)
+    }
+
+    @Test fun colorOsExportInvertedOafScanDisabledPausesWithOneAndRestoresZero() = runBlocking {
+        val q = Quick(initialOplusAppOaf = null, initialLegacyKey = null)
+        val exportKey = File(q.dir, "secure.oaf_scan_disabled").apply { writeText("0") }
+        assertEquals(1, q.pause())
+        assertEquals("1", exportKey.readText())
+        assertEquals("secure|oaf_scan_disabled|0", q.backup)
+        assertEquals(1, q.restore())
+        assertEquals("0", exportKey.readText())
+        assertEquals("", q.backup)
+    }
+
+    @Test fun colorOsExportAlreadyDisabledIsNotModified() = runBlocking {
+        val q = Quick(initialOplusAppOaf = null, initialLegacyKey = null)
+        val exportKey = File(q.dir, "secure.oaf_scan_disabled").apply { writeText("1") }
+        assertEquals(0, q.pause())
+        assertEquals("1", exportKey.readText())
+        assertEquals("", q.backup)
+        assertTrue(q.puts.isEmpty())
+    }
+
     @Test fun batchesMultipleKnownKeysAndConfirmsRestore() = runBlocking {
         val q = Quick()
         val second = File(q.dir, "global.coloros_quick_connect_enable").apply { writeText("true") }
         assertEquals(2, q.pause())
-        assertEquals(2, q.commands.size)
+        assertEquals(3, q.commands.size)
         assertEquals("0", q.key.readText())
         assertEquals("false", second.readText())
         assertEquals(2, OppoQuickConnectGuard.parseBackup(q.backup).size)
@@ -154,9 +269,9 @@ class OppoColorOsControllerTest {
         File(q.dir, "secure.wifi_quick_connect").writeText("1")
         assertEquals(0, q.pause())
         assertTrue(q.logs.isEmpty())
-        assertEquals(1, q.commands.size)
-        assertTrue("settings list" in q.commands.single())
-        assertFalse("settings get" in q.commands.single())
+        assertEquals(2, q.commands.size)
+        assertTrue("settings list" in q.commands.last())
+        assertFalse("settings get" in q.commands.last())
         q.debug = true
         assertEquals(0, q.pause())
         assertTrue(q.logs.single().contains("secure/coloros_fast_connect_switch=1"))
@@ -174,13 +289,16 @@ class OppoColorOsControllerTest {
             global|bluetooth_on|1
             secure|quick_connect_switch;echo bad|1
             secure|oplus_quick_connect_switch|0
+            secure|oaf_scan_disabled|1
+            oplus_app_secure|key_settings_strengthen_service_oaf|0
             secure|coloros_fast_connect_switch|true
             secure|quick_connect_switch|1;echo bad
         """.trimIndent()
         assertEquals(0, q.restore())
         assertTrue(q.commands.isEmpty())
         for ((ns, key) in OppoQuickConnectGuard.KNOWN_CANDIDATES) {
-            assertEquals(1, OppoQuickConnectGuard.parseBackup("$ns|$key|1").size)
+            val active = if (OppoQuickConnectGuard.isInvertedSwitch(ns, key)) "0" else "1"
+            assertEquals(1, OppoQuickConnectGuard.parseBackup("$ns|$key|$active").size)
         }
     }
 
@@ -242,6 +360,7 @@ class OppoColorOsControllerTest {
             exec = { cmd, _ ->
                 commands.add(cmd)
                 when {
+                    cmd.contains("GET_secure") -> ExecResult(0, "", "")
                     cmd.contains("settings list") -> ExecResult(0, "secure/oplus_quick_connect_switch=1\n", "")
                     cmd.contains("settings put") && current == "0" -> ExecResult(0, "already:0\n", "")
                     else -> ExecResult(0, "changed:0\n", "")
@@ -256,7 +375,7 @@ class OppoColorOsControllerTest {
         assertEquals(0, guard.suspendIfEnabled(1, true) {})
         assertEquals("", backup)
         assertEquals(0, guard.restoreIfNeeded(1, "disconnect", {}))
-        assertEquals(2, commands.size)
+        assertEquals(3, commands.size)
     }
 
     @Test fun lateOldDisconnectCannotRestoreNewQuickConnectOwner() = runBlocking {
@@ -287,13 +406,17 @@ class OppoColorOsControllerTest {
     @Test fun totalQuickConnectBudgetIncludesBothBatches() = runTest {
         var backup = ""
         val guard = OppoQuickConnectGuard(
-            exec = { _, _ -> delay(1_600); ExecResult(0, "secure/quick_connect_switch=1", "") },
+            exec = { cmd, _ ->
+                delay(7_000)
+                if (cmd.contains("GET_secure")) ExecResult(0, "oplus_app_secure/key_settings_strengthen_service_oaf=1\n", "")
+                else ExecResult(0, "changed:0\n", "")
+            },
             shizukuReady = { true }, readBackup = { backup }, writeBackup = { backup = it; true },
             debugLogEnabled = { false }, worker = backgroundScope,
         )
         assertEquals(0, guard.suspendIfEnabled(1, true) {})
-        assertEquals(2_500L, testScheduler.currentTime)
-        assertEquals("secure|quick_connect_switch|1", backup)
+        assertEquals(OppoQuickConnectGuard.SUSPEND_TOTAL_TIMEOUT_MS, testScheduler.currentTime)
+        assertEquals("oplus_app_secure|key_settings_strengthen_service_oaf|1", backup)
     }
 
     private class Night(scope: CoroutineScope, debounceMs: Long = 0L) {

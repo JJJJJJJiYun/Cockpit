@@ -51,6 +51,7 @@ internal class OppoQuickConnectGuard(
     private val writeBackup: (String) -> Boolean = SettingsStore::commitOppoQuickConnectBackup,
     private val debugLogEnabled: () -> Boolean = { SettingsStore.debugLogEnabled },
     private val worker: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val suspendTimeoutMs: Long = SUSPEND_TOTAL_TIMEOUT_MS,
 ) {
     internal data class SettingEntry(val namespace: String, val key: String, val originalValue: String) {
         fun serialize(): String = "$namespace|$key|$originalValue"
@@ -63,44 +64,27 @@ internal class OppoQuickConnectGuard(
     // wait independently. An overdue Binder transaction retains the mutex until it returns.
     suspend fun suspendIfEnabled(attempt: Long, enabled: Boolean, log: (String) -> Unit): Int {
         if (!enabled) return 0
+        val startedNs = System.nanoTime()
         val pending = worker.async {
             lock.withLock {
                 if (attempt < owner) return@withLock 0
                 owner = attempt
-                if (!shizukuReady()) return@withLock 0
+                if (!shizukuReady()) {
+                    log("CARPLUS-QC: attempt=$attempt 跳过暂停（Shizuku 未就绪）")
+                    return@withLock 0
+                }
                 val existing = readBackup()
                 if (parseBackup(existing).isNotEmpty()) {
-                    log("CARPLUS-QC: 沿用待恢复备份，未再次写入")
+                    log("CARPLUS-QC: attempt=$attempt 沿用待恢复备份，未再次写入")
                     return@withLock 0
                 }
                 val debug = debugLogEnabled()
-                // Run only 3 namespace dumps instead of 16 sequential `settings get` CLI spawns
-                // so the 2s shell timeout is never exhausted by per-command Binder startup cost.
-                val script = ALLOWED_NAMESPACES.joinToString("\n") { ns ->
-                    """settings list $ns | grep -iE 'connect|discover' | sed 's|^|$ns/|'"""
-                }
-                val result = batch(script)
-                if (!result.ok) return@withLock 0
-                val listedByNs = ALLOWED_NAMESPACES.associateWith { ns ->
-                    result.out.lineSequence()
-                        .filter { it.startsWith("$ns/") }
-                        .joinToString("\n") { it.removePrefix("$ns/") }
-                }
-                if (debug) {
-                    val candidates = ALLOWED_NAMESPACES.flatMap { ns ->
-                        scanDynamicCandidates(ns, listedByNs[ns].orEmpty())
-                    }
-                    log("CARPLUS-QC: 候选=" + candidates.take(12).joinToString {
-                        "${it.namespace}/${it.key}=${it.originalValue}"
-                    })
-                }
-                // Write path strictly accepts ONLY exact KNOWN_CANDIDATES with truthy boolean values.
-                val targets = extractKnownActiveTargets(listedByNs)
+                val targets = probeTargets(debug, log)
                 if (targets.isEmpty()) return@withLock 0
                 currentCoroutineContext().ensureActive()
                 if (!writeBackup(serializeBackup(targets))) {
                     writeBackup(existing) // commit may have updated the in-memory preference
-                    log("CARPLUS-QC: 备份提交失败，跳过暂停")
+                    log("CARPLUS-QC: attempt=$attempt 备份提交失败，跳过暂停")
                     return@withLock 0
                 }
                 // Retain uncertain keys, but drop keys that were already off or changed by the user before put.
@@ -109,17 +93,97 @@ internal class OppoQuickConnectGuard(
                 if (ownedBackup.size != targets.size) {
                     writeBackup(serializeBackup(ownedBackup))
                 }
-                log("CARPLUS-QC: 已确认暂停 ${outcome.changed.size}/${targets.size} 项" +
+                val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+                val summary = targets.joinToString {
+                    "${it.namespace}/${it.key}:${it.originalValue}->${offValueFor(it.namespace, it.key, it.originalValue)}"
+                }
+                val errSuffix = if (!outcome.ok && outcome.errorSnippet.isNotEmpty()) " err=${outcome.errorSnippet}" else ""
+                log("CARPLUS-QC: attempt=$attempt 已确认暂停 ${outcome.changed.size}/${targets.size} 项 [$summary] " +
+                    "code=${outcome.exitCode} elapsedMs=$elapsedMs" +
                     (if (outcome.alreadyTarget.isNotEmpty()) "（已关闭=${outcome.alreadyTarget.size}）" else "") +
-                    (if (outcome.userThirdValue.isNotEmpty()) "（用户改写=${outcome.userThirdValue.size}）" else ""))
+                    (if (outcome.userThirdValue.isNotEmpty()) "（用户改写=${outcome.userThirdValue.size}）" else "") +
+                    errSuffix)
                 outcome.changed.size
             }
         }
         return try {
-            withTimeoutOrNull(2_500) { pending.await() } ?: 0
+            withTimeoutOrNull(suspendTimeoutMs) { pending.await() } ?: run {
+                log("CARPLUS-QC: attempt=$attempt 暂停超时（>${suspendTimeoutMs}ms），不阻塞建连")
+                0
+            }
         } finally {
             pending.cancel()
         }
+    }
+
+    /**
+     * 优先探测国行 ColorOS 12–17 `AppSettingsProvider`（`key_settings_strengthen_service_oaf`）；
+     * 若明确返回 `0` 说明本机快连已关闭，直接短路退出，避免无意义的 `settings list`。
+     * 未命中时依次回退海外版 `secure/oaf_scan_disabled`（反向极性 `0`=开）及旧白名单。
+     */
+    private suspend fun probeTargets(debug: Boolean, log: (String) -> Unit): List<SettingEntry> {
+        val appScript = """
+            if command -v content >/dev/null 2>&1; then
+                for pair in "$NS_OPLUS_APP_SECURE|$URI_OPLUS_APP_SECURE" "$NS_HEYTAP_APP_SECURE|$URI_HEYTAP_APP_SECURE"; do
+                    ns=${'$'}{pair%%|*}
+                    uri=${'$'}{pair#*|}
+                    raw=$(content call --uri "${'$'}uri" --method GET_secure --arg $KEY_DOMESTIC_OAF 2>/dev/null)
+                    val=$(printf '%s\n' "${'$'}raw" | sed -n 's/.*value=\([^,}]*\).*/\1/p' | head -n 1)
+                    if [ "${'$'}val" = "0" ] || [ "${'$'}val" = "1" ]; then
+                        echo "${'$'}ns/$KEY_DOMESTIC_OAF=${'$'}val"
+                        exit 0
+                    fi
+                done
+            fi
+        """.trimIndent()
+        val probeStartNs = System.nanoTime()
+        val appResult = batch(appScript, shellSec = CONTENT_CALL_FAST_TIMEOUT_SEC, execMs = CONTENT_CALL_FAST_EXEC_MS)
+        val probeMs = (System.nanoTime() - probeStartNs) / 1_000_000L
+        if (!appResult.ok) {
+            val err = appResult.err.lineSequence().firstOrNull()?.trim().orEmpty().take(120)
+            log("CARPLUS-QC: 国行开关探测失败 code=${appResult.code} elapsedMs=$probeMs" +
+                if (err.isNotEmpty()) " err=$err" else "")
+        } else {
+            val domesticLine = appResult.out.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("$NS_OPLUS_APP_SECURE/") || it.startsWith("$NS_HEYTAP_APP_SECURE/") }
+            if (domesticLine != null) {
+                val ns = domesticLine.substringBefore('/')
+                val kv = domesticLine.substringAfter('/')
+                val key = kv.substringBefore('=')
+                val value = kv.substringAfter('=', "")
+                if (debug) log("CARPLUS-QC: 国行开关=$ns/$key=$value elapsedMs=$probeMs")
+                if (isSafeKey(ns, key)) {
+                    return if (isActiveSwitchValue(ns, key, value)) {
+                        listOf(SettingEntry(ns, key, value))
+                    } else {
+                        log("CARPLUS-QC: 设备快连当前已关闭（$ns/$key=$value, elapsedMs=$probeMs），无需暂停")
+                        emptyList()
+                    }
+                }
+            }
+        }
+
+        // Export / legacy fallback: 3 namespace dumps + explicit oaf_scan_disabled check.
+        val script = ALLOWED_SETTINGS_NAMESPACES.joinToString("\n") { ns ->
+            """settings list $ns | grep -iE 'connect|discover|oaf_scan_disabled' | sed 's|^|$ns/|'"""
+        }
+        val result = batch(script, shellSec = SETTINGS_SHELL_TIMEOUT_SEC, execMs = SETTINGS_EXEC_TIMEOUT_MS)
+        if (!result.ok) return emptyList()
+        val listedByNs = ALLOWED_SETTINGS_NAMESPACES.associateWith { ns ->
+            result.out.lineSequence()
+                .filter { it.startsWith("$ns/") }
+                .joinToString("\n") { it.removePrefix("$ns/") }
+        }
+        if (debug) {
+            val candidates = ALLOWED_SETTINGS_NAMESPACES.flatMap { ns ->
+                scanDynamicCandidates(ns, listedByNs[ns].orEmpty())
+            }
+            log("CARPLUS-QC: 候选=" + candidates.take(12).joinToString {
+                "${it.namespace}/${it.key}=${it.originalValue}"
+            })
+        }
+        return extractKnownActiveTargets(listedByNs)
     }
 
     suspend fun restoreIfNeeded(
@@ -131,74 +195,147 @@ internal class OppoQuickConnectGuard(
         if (!valid() || attempt < owner) return@withLock 0
         owner = attempt
         val entries = parseBackup(readBackup())
-        if (entries.isEmpty() || !shizukuReady()) return@withLock 0
+        if (entries.isEmpty()) return@withLock 0
+        if (!shizukuReady()) {
+            log("CARPLUS-QC: attempt=$attempt 暂缓恢复 ${entries.size} 项（$reason，Shizuku 未就绪，保留备份）")
+            return@withLock 0
+        }
+        val startedNs = System.nanoTime()
         val outcome = try {
             change(entries, restore = true)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            log("CARPLUS-QC: 恢复异常 ${error.javaClass.simpleName}，保留备份")
+            log("CARPLUS-QC: attempt=$attempt 恢复异常 ${error.javaClass.simpleName}（$reason），保留备份")
             return@withLock 0
         }
+        val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
         val restored = outcome.changed + outcome.alreadyTarget
         val cleared = restored + outcome.userThirdValue
         if (cleared.isNotEmpty()) writeBackup(serializeBackup(entries - cleared))
-        log("CARPLUS-QC: 已确认恢复 ${restored.size}/${entries.size} 项（$reason）" +
-            if (outcome.userThirdValue.isNotEmpty()) "，释放用户改写=${outcome.userThirdValue.size}" else "")
+        val summary = entries.joinToString { "${it.namespace}/${it.key}->${it.originalValue}" }
+        val errSuffix = if (!outcome.ok && outcome.errorSnippet.isNotEmpty()) " err=${outcome.errorSnippet}" else ""
+        log("CARPLUS-QC: attempt=$attempt 已确认恢复 ${restored.size}/${entries.size} 项 [$summary]（$reason）" +
+            "code=${outcome.exitCode} elapsedMs=$elapsedMs" +
+            (if (outcome.userThirdValue.isNotEmpty()) "，释放用户改写=${outcome.userThirdValue.size}" else "") +
+            errSuffix)
         restored.size
     }
 
-    private suspend fun batch(script: String): ExecResult {
+    private suspend fun batch(script: String, shellSec: Int, execMs: Long): ExecResult {
         currentCoroutineContext().ensureActive()
-        return exec("timeout 2 sh -c ${shellQuote(script)}", 2_000)
+        return exec("timeout $shellSec sh -c ${shellQuote(script)}", execMs)
     }
 
     private data class ChangeOutcome(
         val changed: Set<SettingEntry>,
         val alreadyTarget: Set<SettingEntry>,
         val userThirdValue: Set<SettingEntry>,
+        val ok: Boolean = true,
+        val exitCode: Int = 0,
+        val errorSnippet: String = "",
     )
 
     // Only literals from KNOWN_CANDIDATES and validated boolean values enter this script.
     // Separate receipts:
-    // - changed:$i : matched expected `from`, wrote `to`, and read back `to`
+    // - changed:$i : matched expected `from`, wrote `to`, and read back `to` (or confirmed PUT_secure exit 0 on fast suspend)
     // - already:$i : already equalled `to` before our write (user/system already toggled it)
     // - third:$i   : read a third value belonging to the user; leave untouched and release ownership
     private suspend fun change(entries: List<SettingEntry>, restore: Boolean): ChangeOutcome {
+        val usesContentCall = entries.any { appProviderUri(it.namespace) != null }
         val script = entries.mapIndexed { index, entry ->
             require(isSafeKey(entry.namespace, entry.key))
-            val off = requireNotNull(offValueFor(entry.originalValue))
+            val off = requireNotNull(offValueFor(entry.namespace, entry.key, entry.originalValue))
             val from = if (restore) off else entry.originalValue
             val to = if (restore) entry.originalValue else off
-            val address = "${entry.namespace} ${entry.key}"
-            """
-                if value=$(settings get $address); then
-                    if [ "${'$'}value" = "$from" ]; then
-                        settings put $address $to >/dev/null
-                        if value=$(settings get $address) && [ "${'$'}value" = "$to" ]; then echo changed:$index; fi
-                    elif [ "${'$'}value" = "$to" ]; then echo already:$index
-                    else echo third:$index
+            val providerUri = appProviderUri(entry.namespace)
+            if (providerUri != null && !restore) {
+                // Fast suspend path: probeTargets just confirmed `from` milliseconds ago and backup
+                // is already persisted. Skip redundant pre/post GET_secure ART VM spawns (~2.6s saved).
+                """
+                    if content call --uri $providerUri --method PUT_secure --arg ${entry.key} --extra value:s:$to >/dev/null 2>&1; then
+                        echo changed:$index
                     fi
-                fi
-            """.trimIndent()
+                """.trimIndent()
+            } else if (providerUri != null) {
+                // Full verified restore path: check current value first to respect user manual edits,
+                // write original value, then read back to confirm before clearing backup.
+                """
+                    if raw=$(content call --uri $providerUri --method GET_secure --arg ${entry.key} 2>/dev/null); then
+                        value=$(printf '%s\n' "${'$'}raw" | sed -n 's/.*value=\([^,}]*\).*/\1/p' | head -n 1)
+                        if [ "${'$'}value" = "$from" ]; then
+                            if content call --uri $providerUri --method PUT_secure --arg ${entry.key} --extra value:s:$to >/dev/null 2>&1; then
+                                if raw2=$(content call --uri $providerUri --method GET_secure --arg ${entry.key} 2>/dev/null); then
+                                    value2=$(printf '%s\n' "${'$'}raw2" | sed -n 's/.*value=\([^,}]*\).*/\1/p' | head -n 1)
+                                    if [ "${'$'}value2" = "$to" ]; then echo changed:$index; fi
+                                fi
+                            fi
+                        elif [ "${'$'}value" = "$to" ]; then echo already:$index
+                        elif [ -n "${'$'}value" ]; then echo third:$index
+                        fi
+                    fi
+                """.trimIndent()
+            } else {
+                val address = "${entry.namespace} ${entry.key}"
+                """
+                    if value=$(settings get $address); then
+                        if [ "${'$'}value" = "$from" ]; then
+                            settings put $address $to >/dev/null
+                            if value=$(settings get $address) && [ "${'$'}value" = "$to" ]; then echo changed:$index; fi
+                        elif [ "${'$'}value" = "$to" ]; then echo already:$index
+                        else echo third:$index
+                        fi
+                    fi
+                """.trimIndent()
+            }
         }.joinToString("\n")
-        val result = batch(script)
-        if (!result.ok) return ChangeOutcome(emptySet(), emptySet(), emptySet())
+        val (shellSec, execMs) = when {
+            usesContentCall && restore -> CONTENT_CALL_RESTORE_TIMEOUT_SEC to CONTENT_CALL_RESTORE_EXEC_MS
+            usesContentCall -> CONTENT_CALL_FAST_TIMEOUT_SEC to CONTENT_CALL_FAST_EXEC_MS
+            else -> SETTINGS_SHELL_TIMEOUT_SEC to SETTINGS_EXEC_TIMEOUT_MS
+        }
+        val result = batch(script, shellSec = shellSec, execMs = execMs)
+        val errSnippet = result.err.lineSequence().firstOrNull()?.trim().orEmpty().take(120)
+        if (!result.ok) return ChangeOutcome(emptySet(), emptySet(), emptySet(), ok = false, exitCode = result.code, errorSnippet = errSnippet)
         val receipts = result.out.lineSequence().toSet()
         return ChangeOutcome(
             changed = entries.filterIndexed { index, _ -> "changed:$index" in receipts || "ok:$index" in receipts }.toSet(),
             alreadyTarget = entries.filterIndexed { index, _ -> "already:$index" in receipts }.toSet(),
             userThirdValue = entries.filterIndexed { index, _ -> "third:$index" in receipts }.toSet(),
+            ok = true,
+            exitCode = result.code,
+            errorSnippet = errSnippet,
         )
     }
 
     companion object {
-        private val ALLOWED_NAMESPACES = listOf("secure", "global", "system")
+        internal const val NS_OPLUS_APP_SECURE = "oplus_app_secure"
+        internal const val NS_HEYTAP_APP_SECURE = "heytap_app_secure"
+        internal const val URI_OPLUS_APP_SECURE = "content://com.oplus.appplatform.settings/secure"
+        internal const val URI_HEYTAP_APP_SECURE = "content://com.heytap.appplatform.settings/secure"
+        internal const val KEY_DOMESTIC_OAF = "key_settings_strengthen_service_oaf"
+        internal const val KEY_EXPORT_OAF_DISABLED = "oaf_scan_disabled"
+
+        internal const val SETTINGS_SHELL_TIMEOUT_SEC = 2
+        internal const val SETTINGS_EXEC_TIMEOUT_MS = 2_000L
+        internal const val CONTENT_CALL_FAST_TIMEOUT_SEC = 5
+        internal const val CONTENT_CALL_FAST_EXEC_MS = 5_500L
+        internal const val CONTENT_CALL_RESTORE_TIMEOUT_SEC = 8
+        internal const val CONTENT_CALL_RESTORE_EXEC_MS = 8_500L
+        internal const val SUSPEND_TOTAL_TIMEOUT_MS = 10_000L
+
+        private val ALLOWED_SETTINGS_NAMESPACES = listOf("secure", "global", "system")
         private val SAFE_KEY_REGEX = Regex("^[a-zA-Z0-9._-]+$")
-        private val MATCH_KEYWORD_REGEX = Regex("(quick[_-]?connect|fast[_-]?connect|nearby[_-]?device[_-]?discover|device[_-]?quick[_-]?discover|synergy[_-]?discover)", RegexOption.IGNORE_CASE)
+        private val MATCH_KEYWORD_REGEX = Regex("(quick[_-]?connect|fast[_-]?connect|nearby[_-]?device[_-]?discover|device[_-]?quick[_-]?discover|synergy[_-]?discover|oaf_scan_disabled)", RegexOption.IGNORE_CASE)
         private val FORBIDDEN_KEYWORD_REGEX = Regex("(bluetooth_on|bluetooth_name|wifi|airplane|usb|adb|location|nfc|ocar|carlife|hotspot|tether|mobile_data|keyguard|lock|screen)", RegexOption.IGNORE_CASE)
 
         internal val KNOWN_CANDIDATES: List<Pair<String, String>> = listOf(
+            // ColorOS 12–17 CN real switch (AppSettingsProvider, 1=ON, 0=OFF)
+            NS_OPLUS_APP_SECURE to KEY_DOMESTIC_OAF,
+            NS_HEYTAP_APP_SECURE to KEY_DOMESTIC_OAF,
+            // ColorOS Export real switch (Settings.Secure, inverted: 0=ON, 1=OFF)
+            "secure" to KEY_EXPORT_OAF_DISABLED,
+            // Legacy ColorOS / OnePlus / realme fallback whitelist
             "secure" to "oplus_quick_connect_switch",
             "global" to "oplus_quick_connect_switch",
             "system" to "oplus_quick_connect_switch",
@@ -217,6 +354,15 @@ internal class OppoQuickConnectGuard(
             "global" to "coloros_quick_connect_enable",
         )
 
+        internal fun appProviderUri(namespace: String): String? = when (namespace) {
+            NS_OPLUS_APP_SECURE -> URI_OPLUS_APP_SECURE
+            NS_HEYTAP_APP_SECURE -> URI_HEYTAP_APP_SECURE
+            else -> null
+        }
+
+        internal fun isInvertedSwitch(namespace: String, key: String): Boolean =
+            namespace == "secure" && key == KEY_EXPORT_OAF_DISABLED
+
         internal fun isSafeKey(namespace: String, key: String): Boolean =
             (namespace to key) in KNOWN_CANDIDATES
 
@@ -227,8 +373,24 @@ internal class OppoQuickConnectGuard(
 
         internal fun isTruthySwitch(value: String): Boolean = value == "1" || value.equals("true", ignoreCase = true)
 
+        internal fun isFalsySwitch(value: String): Boolean = value == "0" || value.equals("false", ignoreCase = true)
+
+        internal fun isActiveSwitchValue(namespace: String, key: String, value: String): Boolean =
+            if (isInvertedSwitch(namespace, key)) isFalsySwitch(value) else isTruthySwitch(value)
+
         internal fun isAllowedSwitchValue(value: String): Boolean =
-            value == "0" || value == "1" || value.equals("true", ignoreCase = true) || value.equals("false", ignoreCase = true)
+            isFalsySwitch(value) || isTruthySwitch(value)
+
+        internal fun offValueFor(namespace: String, key: String, originalValue: String): String? =
+            if (isInvertedSwitch(namespace, key)) {
+                when {
+                    originalValue == "0" -> "1"
+                    originalValue.equals("false", ignoreCase = true) -> "true"
+                    else -> null
+                }
+            } else {
+                offValueFor(originalValue)
+            }
 
         internal fun offValueFor(originalValue: String): String? = when {
             originalValue == "1" -> "0"
@@ -237,7 +399,7 @@ internal class OppoQuickConnectGuard(
         }
 
         internal fun scanDynamicCandidates(namespace: String, settingsListOutput: String): List<SettingEntry> {
-            if (namespace !in ALLOWED_NAMESPACES) return emptyList()
+            if (namespace !in ALLOWED_SETTINGS_NAMESPACES) return emptyList()
             val out = mutableListOf<SettingEntry>()
             for (rawLine in settingsListOutput.lineSequence()) {
                 val sep = rawLine.indexOf('=')
@@ -255,13 +417,13 @@ internal class OppoQuickConnectGuard(
         internal fun extractKnownActiveTargets(listedByNamespace: Map<String, String>): List<SettingEntry> {
             val found = mutableListOf<SettingEntry>()
             for ((ns, output) in listedByNamespace) {
-                if (ns !in ALLOWED_NAMESPACES) continue
+                if (ns !in ALLOWED_SETTINGS_NAMESPACES) continue
                 for (rawLine in output.lineSequence()) {
                     val sep = rawLine.indexOf('=')
                     if (sep <= 0) continue
                     val key = rawLine.substring(0, sep).trim()
                     val value = rawLine.substring(sep + 1).trim()
-                    if (isSafeKey(ns, key) && isTruthySwitch(value)) {
+                    if (isSafeKey(ns, key) && isActiveSwitchValue(ns, key, value)) {
                         found.add(SettingEntry(ns, key, value))
                     }
                 }
@@ -277,7 +439,7 @@ internal class OppoQuickConnectGuard(
                 val parts = line.trim().split('|')
                 if (parts.size != 3) return@mapNotNull null
                 val (ns, key, value) = parts
-                if (!isSafeKey(ns, key) || !isTruthySwitch(value)) return@mapNotNull null
+                if (!isSafeKey(ns, key) || !isActiveSwitchValue(ns, key, value)) return@mapNotNull null
                 SettingEntry(ns, key, value)
             }.distinctBy { it.namespace to it.key }.toList()
     }

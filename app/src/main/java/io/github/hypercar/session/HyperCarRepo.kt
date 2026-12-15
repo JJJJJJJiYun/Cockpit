@@ -1674,17 +1674,24 @@ object HyperCarRepo {
                 appContext()?.let { io.github.hypercar.carui.MusicNotificationListener.sync(it) }
             },
         ) {
-            if (OplusDeviceBrand.isOplus() && carWithProvider == CarWithSourceProvider.Oppo) {
-                try {
-                    oppoQuickConnectGuard.suspendIfEnabled(attempt, SettingsStore.oppoAutoPauseQuickConnect, ::log)
-                } catch (c: kotlinx.coroutines.CancellationException) {
-                    throw c
-                } catch (t: Throwable) {
-                    log("CARPLUS-QC: 暂停异常（忽略并继续连接）：${t.message}")
+            kotlinx.coroutines.coroutineScope {
+                if (OplusDeviceBrand.isOplus() && carWithProvider == CarWithSourceProvider.Oppo) {
+                    // Run in parallel with runConnect so ColorOS `content call` (~1.2–3.8s) adds 0ms
+                    // to CarPlay connection startup; OppoQuickConnectGuard.lock + attempt ownership
+                    // serialize it cleanly against cancellation and disconnect restore.
+                    launch {
+                        try {
+                            oppoQuickConnectGuard.suspendIfEnabled(attempt, SettingsStore.oppoAutoPauseQuickConnect, ::log)
+                        } catch (c: kotlinx.coroutines.CancellationException) {
+                            throw c
+                        } catch (t: Throwable) {
+                            log("CARPLUS-QC: 暂停异常（忽略并继续连接）：${t.message}")
+                        }
+                    }
                 }
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                runConnect(context.applicationContext, attempt, wakePeer, manual, systemPrompt, suppressManualWindow)
             }
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            runConnect(context.applicationContext, attempt, wakePeer, manual, systemPrompt, suppressManualWindow)
         }
     }
 
