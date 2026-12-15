@@ -536,6 +536,27 @@ object SettingsStore {
         get() = p().getBoolean("independent_navigation_audio", true)
         set(value) = p().edit().putBoolean("independent_navigation_audio", value).apply()
 
+    /** 手机端混音模式（关闭独立声道时）：导航播报期间保留的音乐音量百分比（30..100，默认 100 不压音乐）。 */
+    var mixedNavMediaPct: Int
+        get() = p().getInt("mixed_nav_media_pct", 100).coerceIn(30, 100)
+        set(value) = setMixedNavBalance(value, mixedNavVoicePct)
+
+    /** 手机端混音模式（关闭独立声道时）：导航播报自身音量百分比（15..100，默认 45 压制偏响的导航语音）。 */
+    var mixedNavVoicePct: Int
+        get() = p().getInt("mixed_nav_voice_pct", 45).coerceIn(15, 100)
+        set(value) = setMixedNavBalance(mixedNavMediaPct, value)
+
+    /** 单次原子落盘并下发 Rust 实时混音比例，避免预设切换时产生半新半旧中间态。 */
+    fun setMixedNavBalance(mediaPct: Int, navPct: Int) {
+        val m = mediaPct.coerceIn(30, 100)
+        val n = navPct.coerceIn(15, 100)
+        p().edit()
+            .putInt("mixed_nav_media_pct", m)
+            .putInt("mixed_nav_voice_pct", n)
+            .apply()
+        io.github.hypercar.core.RustCoreBridge.setMixedNavBalance(m, n)
+    }
+
     /** 车机 /info 声明 keepAliveSendStatsAsBody 时置 true（屏幕 keepAlive 带统计体）。 */
     var keepAliveStats: Boolean
         get() = p().getBoolean(KEY_KEEP_ALIVE_STATS, false)
@@ -759,6 +780,8 @@ object SettingsStore {
             append("\"bmw_capabilities\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
             append("\"audio_codec\":\"").append(audioCodec).append("\",")
             append("\"independent_navigation_audio\":").append(independentNavigationAudio).append(",")
+            append("\"mixed_nav_media_pct\":").append(mixedNavMediaPct).append(",")
+            append("\"mixed_nav_voice_pct\":").append(mixedNavVoicePct).append(",")
             append("\"self_microphone_asr\":").append(profile.airplayAudioEnabled && carVoiceRecognition && !carWithSource).append(",")
             append("\"keep_alive_stats\":").append(keepAliveStats).append(",")
             append("\"request_receiver_stats\":").append(debugLogEnabled).append(",")

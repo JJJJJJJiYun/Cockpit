@@ -194,6 +194,7 @@ class SpikeCaster(
             runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
             runCatching { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) }
             if (independentOutput == null) runCatching { setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, maxOf(100_000L, (1_000_000L + fps - 1) / fps)) }
+            else runCatching { setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED) }
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 runCatching { setInteger(MediaFormat.KEY_LATENCY, 0) }
             }

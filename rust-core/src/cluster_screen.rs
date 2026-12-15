@@ -206,7 +206,8 @@ impl Display {
         let suggest_url = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
             .and_then(|urls| urls.iter().filter_map(Value::as_str).find(|url| map_url_options(url).is_some()))
             .map(str::to_owned);
-        let fps_cap = if same_uuid(&uuid, BMW_IC_UUID) { 4 } else { 2 };
+        // Keep BMW IC capped at the stock 2 FPS while isolating MGU-77 type=111 black screen.
+        let fps_cap = 2;
         Ok(Self {
             uuid, width, height, safe: area.safe, background: area.background,
             view_areas: areas.into_iter().map(Result::ok).collect(),
@@ -4231,7 +4232,7 @@ mod tests {
         reply(&mut f.car, &setup1, 200, &allocated1).await;
         let (_socket1, _) = timeout(Duration::from_secs(2), video1.accept()).await.unwrap().unwrap();
         let mut peek = [0u8; 1];
-        timeout(Duration::from_secs(4), f.car.peek(&mut peek)).await.unwrap().unwrap();
+        timeout(MAP_REBIND_WINDOW + Duration::from_secs(2), f.car.peek(&mut peek)).await.unwrap().unwrap();
         let teardown1 = read(&mut f.car).await;
         assert!(teardown1.first_line.starts_with("TEARDOWN "));
         reply(&mut f.car, &teardown1, 200, &[]).await;
@@ -4782,6 +4783,13 @@ mod tests {
                 assert!(Selection { received_at: Instant::now(), map_options: None, bmw_root: false }.apply(request));
             });
         }
+        let mut peek = [0u8; 1];
+        let teardown_wait = if exit == ProbeExit::NoShow {
+            PROBE_SHOW_UI_WAIT + Duration::from_secs(2)
+        } else {
+            Duration::from_secs(3)
+        };
+        timeout(teardown_wait, f.car.peek(&mut peek)).await.unwrap().unwrap();
         let teardown = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
         assert!(teardown.first_line.starts_with("TEARDOWN "));
         let body = bplist::parse(&teardown.body).unwrap();

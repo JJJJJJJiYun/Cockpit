@@ -648,7 +648,9 @@ pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_millis(60);
 // so AacTiming::deadline() = min(live_until, recover_until) does not shrink it back down to 60ms.
 pub(crate) const AAC_RECOVERY_DEADLINE: Duration = Duration::from_millis(240);
 // Time spent waiting for the mixer to accept a realtime media event.
-pub(crate) const REALTIME_MEDIA_INGRESS_MAX_AGE: Duration = Duration::from_millis(100);
+// Align with AAC_RECOVERY_DEADLINE (240ms) so ColorOS 100-200ms app-switch dispatch stalls
+// do not reject fresh buffered PCM upstream and starve the mixer into zero-fill silence.
+pub(crate) const REALTIME_MEDIA_INGRESS_MAX_AGE: Duration = Duration::from_millis(240);
 pub(crate) const MAX_RECOVERY_BLOCKS: usize = 8;
 
 pub(crate) fn media_fade_frames(rate: u32) -> u32 {
@@ -805,7 +807,7 @@ mod tests {
         let mut drops = DroppedFrames::default();
         let mut queue = VecDeque::new();
         let now = Instant::now();
-        let stale = now - Duration::from_millis(180);
+        let stale = now - (REALTIME_MEDIA_INGRESS_MAX_AGE + Duration::from_millis(20));
         for (sample, time) in [(1, now), (-1, stale), (2, now), (-1, stale)] {
             let before = queue.len() / 2;
             queue.extend([sample; 16]);
@@ -860,7 +862,7 @@ mod tests {
         let mut drops = DroppedFrames::default();
         let mut spans = Vec::new();
         let now = Instant::now();
-        let stale = now - Duration::from_millis(180);
+        let stale = now - (REALTIME_MEDIA_INGRESS_MAX_AGE + Duration::from_millis(20));
         for (sample, arrival) in [(-100i16, stale), (300, now)] {
             let before = queue.len() / 2;
             converter.push_timed(&sample.to_le_bytes().repeat(2), 16_000, 1, 48_000, &mut queue, arrival, &mut spans);
@@ -883,7 +885,7 @@ mod tests {
         let mut drops = DroppedFrames::default();
         let mut spans = Vec::new();
         let now = Instant::now();
-        let stale = now - Duration::from_millis(180);
+        let stale = now - (REALTIME_MEDIA_INGRESS_MAX_AGE + Duration::from_millis(20));
         for (sample, arrival) in [(100i16, now), (-1000, stale), (200, now)] {
             let before = queue.len() / 2;
             converter.push_timed(&sample.to_le_bytes(), 88_200, 1, 48_000, &mut queue, arrival, &mut spans);
@@ -900,7 +902,7 @@ mod tests {
         let mut converter = crate::audio_resample::PcmToStereo::default();
         let mut spans = Vec::new();
         let now = Instant::now();
-        let stale = now - Duration::from_millis(180);
+        let stale = now - (REALTIME_MEDIA_INGRESS_MAX_AGE + Duration::from_millis(20));
         converter.push_timed(&11i16.to_le_bytes(), 48_000, 2, 48_000, &mut queue, stale, &mut spans);
         assert!(queue.is_empty());
         let fresh: Vec<_> = [12i16, 700, -1300].into_iter().flat_map(i16::to_le_bytes).collect();
@@ -1253,5 +1255,14 @@ mod tests {
         let plan = plan_recovery_with_deadline(scheduled, now, rate, queued, recent, AAC_RECOVERY_DEADLINE);
         assert_eq!(plan.recovered, MAX_RECOVERY_BLOCKS * spf);
         assert_eq!(plan.discard, 0, "fresh 100ms cushion must not be discarded during 66ms-239ms stall");
+    }
+
+    #[test]
+    fn realtime_media_ingress_max_age_covers_coloros_app_switch_dispatch_stall() {
+        let now = Instant::now();
+        // 143.6ms ColorOS app-switch pcmDispatch pause must stay fresh instead of triggering zeroFill.
+        assert!(!realtime_media_expired(now, now - Duration::from_millis(150)));
+        assert!(!realtime_media_expired(now, now - Duration::from_millis(239)));
+        assert!(realtime_media_expired(now, now - Duration::from_millis(240)));
     }
 }

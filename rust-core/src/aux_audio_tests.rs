@@ -3445,39 +3445,53 @@ async fn bmw_id85_decoupled_box_navigation_preserves_silence_call_guards_and_tea
     assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err(),
         "pure-zero PCM must not trigger BMW type=101 SETUP");
 
-    // 2. Non-silent PCM opens SETUP type=101 directly with ZERO receiver duckAudio AND ZERO phone local ducking (100% media volume).
+    // 2. Non-silent PCM sends duckAudio(0.0 dB) BEFORE SETUP type=101 (xiap2 order) with ZERO phone local ducking (100% media volume).
     assert_eq!(f.input.push(kind, 16_000, 1, &pcm), super::Route::Independent);
+    let (duck1, duck1_body) = f.request("duckAudio").await;
+    assert_eq!(duck1_body.get("params").and_then(|p| p.get("volume")), Some(&Value::Real(0.0)),
+        "BMW CarPlay media must declare 0.0 dB (100% gain) in pre-SETUP duckAudio");
+    f.ack(&duck1, None).await;
     let (setup1, body1) = f.request("setup:101:default").await;
     f.setup_reply(&setup1, &body1).await;
     f.opus_packet(101).await;
     assert!(f.input.navigation_gain_scope().is_some_and(|scope| !scope.local_duck && scope.phone_owned),
         "BMW CarPlay media must stay at 100% volume (no local duck) while type=101 streams");
 
-    // 3. Quiet tail without STOP tears down type=101 directly with ZERO unduckAudio or box_after_teardown unduckAudio.
+    // 3. Quiet tail without STOP sends unduckAudio -> TEARDOWN type=101 -> 100ms supplemental unduckAudio.
     assert_eq!(f.input.push(kind, 16_000, 1, &silence), super::Route::Independent);
-    let (teardown1, _) = tokio::time::timeout(Duration::from_secs(2), f.request("teardown:101")).await
-        .expect("quiet tail must tear down BMW type=101 directly without sending unduckAudio");
+    let (unduck1, _) = tokio::time::timeout(Duration::from_secs(2), f.request("unduckAudio")).await
+        .expect("quiet tail must send unduckAudio before tearing down BMW type=101");
+    f.ack(&unduck1, None).await;
+    let (teardown1, _) = tokio::time::timeout(Duration::from_secs(1), f.request("teardown:101")).await
+        .expect("quiet tail must tear down BMW type=101 after unduckAudio");
     f.ack(&teardown1, None).await;
-    assert!(tokio::time::timeout(Duration::from_millis(220), f.peer.read_u8()).await.is_err(),
-        "no stray box_after_teardown unduckAudio when duckAudio was never sent");
+    let (post1, _) = tokio::time::timeout(Duration::from_secs(1), f.request("unduckAudio")).await
+        .expect("BMW type=101 teardown must reassert unduckAudio after 100ms");
+    f.ack(&post1, None).await;
 
     // 4. While a call is active, a second phrase on the SAME INIT must wait and never open type=101.
     f.controller.session.resource.modes.lock().set_phone_entity(2);
     assert_eq!(f.input.push(kind, 16_000, 1, &pcm), super::Route::Independent);
     assert!(tokio::time::timeout(Duration::from_millis(80), f.peer.read_u8()).await.is_err(),
-        "active call must block BMW navigation SETUP");
+        "active call must block BMW navigation duckAudio/SETUP");
 
-    // 5. Once call ends, the queued second phrase on the same INIT opens a fresh type=101 -> OPUS -> STOP -> TEARDOWN (zero duck/unduck).
+    // 5. Once call ends, the queued second phrase on the same INIT runs duckAudio(0.0) -> SETUP -> OPUS -> STOP -> unduckAudio -> TEARDOWN -> 100ms unduckAudio.
     f.controller.session.resource.modes.lock().set_phone_entity(0);
+    let (duck2, duck2_body) = tokio::time::timeout(Duration::from_secs(1), f.request("duckAudio")).await
+        .expect("same-INIT second phrase must send pre-SETUP duckAudio after call ends");
+    assert_eq!(duck2_body.get("params").and_then(|p| p.get("volume")), Some(&Value::Real(0.0)));
+    f.ack(&duck2, None).await;
     let (setup2, body2) = tokio::time::timeout(Duration::from_secs(1), f.request("setup:101:default")).await
         .expect("same-INIT second phrase must reopen type=101 after call ends");
     f.setup_reply(&setup2, &body2).await;
     f.opus_packet(101).await;
     f.input.stop(kind);
+    let (unduck2, _) = tokio::time::timeout(Duration::from_secs(1), f.request("unduckAudio")).await.unwrap();
+    f.ack(&unduck2, None).await;
     let (teardown2, _) = tokio::time::timeout(Duration::from_secs(1), f.request("teardown:101")).await.unwrap();
     f.ack(&teardown2, None).await;
-    assert!(tokio::time::timeout(Duration::from_millis(220), f.peer.read_u8()).await.is_err(),
-        "second prompt under CarPlay media must also send zero unduckAudio");
+    let (post2, _) = tokio::time::timeout(Duration::from_secs(1), f.request("unduckAudio")).await.unwrap();
+    f.ack(&post2, None).await;
     f.stopped().await;
 }
 
@@ -3493,10 +3507,12 @@ async fn bmw_id85_car_owned_audio_fm_radio_still_ducks_and_reasserts_after_teard
 
     f.input.init(kind, 16_000, 1);
     assert_eq!(f.input.push(kind, 16_000, 1, &pcm), super::Route::Independent);
+    let (duck, duck_body) = f.request("duckAudio").await;
+    assert_eq!(duck_body.get("params").and_then(|p| p.get("volume")), Some(&Value::Real(-12.0)),
+        "FM radio path must send -12.0 dB duckAudio before SETUP type=101");
+    f.ack(&duck, None).await;
     let (setup, body) = f.request("setup:101:default").await;
     f.setup_reply(&setup, &body).await;
-    let (duck, _) = f.request("duckAudio").await;
-    f.ack(&duck, None).await;
     f.opus_packet(101).await;
 
     f.input.stop(kind);

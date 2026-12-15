@@ -32,7 +32,7 @@ mod aac_worker;
 pub(crate) use buffered::tests::{accept_start, control_pair, control_pair_with_player_flush_policy};
 use crate::timing::ntp_be;
 use std::collections::VecDeque;
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, atomic::{AtomicU32, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
 
@@ -251,10 +251,39 @@ pub(crate) struct MainAudioMix<'a> {
     pub navigation_levels: Option<(&'a mut crate::audio_levels::NavigationMediaLevels, usize)>,
 }
 
+/** Phone-side mixed navigation balance (live-adjustable without reconnect). */
+pub const DEFAULT_MIXED_NAV_MEDIA_PCT: u32 = 100;
+pub const DEFAULT_MIXED_NAV_VOICE_PCT: u32 = 45;
+static MIXED_NAV_MEDIA_PCT: AtomicU32 = AtomicU32::new(DEFAULT_MIXED_NAV_MEDIA_PCT);
+static MIXED_NAV_VOICE_PCT: AtomicU32 = AtomicU32::new(DEFAULT_MIXED_NAV_VOICE_PCT);
+
+pub(crate) fn clamp_mixed_navigation_balance(media_pct: u32, nav_pct: u32) -> (u32, u32) {
+    (media_pct.clamp(30, 100), nav_pct.clamp(15, 100))
+}
+
+pub(crate) fn set_mixed_navigation_balance(media_pct: u32, nav_pct: u32) {
+    let (media, nav) = clamp_mixed_navigation_balance(media_pct, nav_pct);
+    MIXED_NAV_MEDIA_PCT.store(media, Ordering::Relaxed);
+    MIXED_NAV_VOICE_PCT.store(nav, Ordering::Relaxed);
+}
+
+pub(crate) fn mixed_navigation_gains() -> (f32, f32) {
+    let (media, nav) = clamp_mixed_navigation_balance(
+        MIXED_NAV_MEDIA_PCT.load(Ordering::Relaxed),
+        MIXED_NAV_VOICE_PCT.load(Ordering::Relaxed),
+    );
+    (media as f32 / 100.0, nav as f32 / 100.0)
+}
+
 impl MainAudioMix<'_> {
-    fn sample(&self, index: usize) -> i32 {
-        i32::from(self.navigation.get(index).copied().unwrap_or(0)) +
-            i32::from(self.speech.as_ref().and_then(|queue| queue.get(index)).copied().unwrap_or(0))
+    fn sample_with_nav_gain(&self, index: usize, nav_gain: f32) -> i32 {
+        let nav = self.navigation.get(index).copied().unwrap_or(0);
+        let scaled_nav = if (nav_gain - 1.0).abs() < f32::EPSILON {
+            i32::from(nav)
+        } else {
+            (f32::from(nav) * nav_gain).round() as i32
+        };
+        scaled_nav + i32::from(self.speech.as_ref().and_then(|queue| queue.get(index)).copied().unwrap_or(0))
     }
 
     fn consume(&mut self, samples: usize) {
@@ -399,6 +428,7 @@ pub struct AudioOut {
     pub(crate) navigation_eld: Option<crate::navigation_eld::NavigationEncoder>,
     aac_needs_reset: bool,
     sample_rate: u32,
+    pub(crate) mixed_nav_gain: f32,
 }
 
 impl AudioOut {
@@ -481,6 +511,7 @@ impl AudioOut {
             navigation_eld: None,
             aac_needs_reset: false,
             sample_rate: 48000,
+            mixed_nav_gain: 1.0,
         }
     }
 
@@ -1265,6 +1296,7 @@ impl AudioOut {
                 let mut payload = Vec::with_capacity(chunk.len() * 2);
                 let fade_position = self.media_recovery_fade.as_ref().map(|fade| fade.position);
                 if let Some(mix) = &mut mix {
+                    let mixed_nav_gain = self.mixed_nav_gain;
                     let mut fade = self.media_recovery_fade();
                     for (frame, media) in chunk.chunks_exact(CHANNELS).enumerate() {
                         let gain = splice_gains.get(frame).map_or(mix.media_gain, |&splice_gain| {
@@ -1282,7 +1314,7 @@ impl AudioOut {
                             if let Some(levels) = &mut packet_levels {
                                 levels.media_after_gain.observe([mix_media_sample(media, 0, gain)]);
                             }
-                            let auxiliary = if use_auxiliary { mix.sample(frame * CHANNELS + lane) } else { 0 };
+                            let auxiliary = if use_auxiliary { mix.sample_with_nav_gain(frame * CHANNELS + lane, mixed_nav_gain) } else { 0 };
                             payload.extend_from_slice(&mix_media_sample(media, auxiliary, gain).to_be_bytes());
                         }
                     }
@@ -1511,7 +1543,7 @@ impl AudioOut {
                 aac_worker::MediaFrame {
                     gain: has_media.then_some(mix.media_gain),
                     auxiliary: (index * CHANNELS).checked_sub(current_start).map_or([0; CHANNELS], |sample|
-                        std::array::from_fn(|lane| mix.sample(sample + lane))),
+                        std::array::from_fn(|lane| mix.sample_with_nav_gain(sample + lane, self.mixed_nav_gain))),
                     splice: splice || retry || recovery,
                 }
             }).collect();
@@ -3863,5 +3895,28 @@ mod ownership_tests {
         assert_eq!(received,payload.len()+12+16+8);
         assert_eq!(audio.payload_bytes_sent(),32);
         assert_eq!(audio.packets_sent(),1);
+    }
+
+    #[test]
+    fn mixed_navigation_balance_scales_nav_only_and_clamps_bounds() {
+        let mut nav = VecDeque::from([10_000i16, -20_000]);
+        let mut speech = VecDeque::from([3_000i16, 4_000]);
+        let mix = MainAudioMix {
+            navigation: &mut nav,
+            speech: Some(&mut speech),
+            media_gain: 1.0,
+            media_splice_gains: &[],
+            navigation_levels: None,
+        };
+        assert_eq!(mix.sample_with_nav_gain(0, 0.45), 4_500 + 3_000);
+        assert_eq!(mix.sample_with_nav_gain(1, 0.45), -9_000 + 4_000);
+        assert_eq!(mix.sample_with_nav_gain(0, 1.0), 10_000 + 3_000);
+
+        assert_eq!(clamp_mixed_navigation_balance(10, 5), (30, 15));
+        assert_eq!(clamp_mixed_navigation_balance(150, 200), (100, 100));
+        assert_eq!(
+            clamp_mixed_navigation_balance(DEFAULT_MIXED_NAV_MEDIA_PCT, DEFAULT_MIXED_NAV_VOICE_PCT),
+            (100, 45),
+        );
     }
 }

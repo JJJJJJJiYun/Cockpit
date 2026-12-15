@@ -156,6 +156,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeTakeCal
     call_audio::take_result(token, attempt) as jint
 }
 
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSetMixedNavBalance(
+    _env: JNIEnv, _class: JClass, media_pct: jint, nav_pct: jint,
+) {
+    audio_out::set_mixed_navigation_balance(media_pct.max(0) as u32, nav_pct.max(0) as u32);
+}
+
 static TOKIO_RT: Lazy<Runtime> = Lazy::new(|| {
     Builder::new_multi_thread()
         .worker_threads(4)

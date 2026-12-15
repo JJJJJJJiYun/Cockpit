@@ -25,6 +25,8 @@ pub(crate) struct VolumeRestore<'a> {
     phone_handles_gain: bool,
     box_navigation: bool,
     retained_navigation: bool,
+    duck_before_setup: bool,
+    duck_volume_db: Option<f64>,
 }
 
 #[derive(Default)]
@@ -69,6 +71,15 @@ impl<'a> VolumeRestore<'a> {
         Self { retained_navigation: enabled, ..self }
     }
 
+    pub(crate) fn with_box_duck_before_setup(self, enabled: bool, volume_db: f64) -> Self {
+        if !enabled { return self; }
+        Self { duck_before_setup: true, duck_volume_db: Some(volume_db), ..self }
+    }
+
+    fn effective_duck_volume_db(self) -> f64 {
+        self.duck_volume_db.unwrap_or(-12.0)
+    }
+
     pub(crate) fn restores_realtime_gain(self) -> bool {
         self.phone_handles_gain && !self.retained_navigation && matches!(self.media_type, Some(100 | 102))
     }
@@ -96,8 +107,8 @@ impl<'a> VolumeRestore<'a> {
             if !self.can_write(control.trace_id(), true) { return None; }
             allowed(write)
         };
-        let reply = control.command_while(&gain_command(false), GAIN_TIMEOUT, &check, cancel).await?;
-        gain_ack(control, &reply, false, "box_after_teardown")
+        let reply = control.command_while(&gain_command(false, self.effective_duck_volume_db()), GAIN_TIMEOUT, &check, cancel).await?;
+        gain_ack(control, &reply, false, self.effective_duck_volume_db(), "box_after_teardown")
     }
 
     fn mark(self, trace_id: u64) {
@@ -199,7 +210,8 @@ impl<'a> VolumeRestore<'a> {
             };
             match allowed { Some(allowed) => allowed(&mut track), None => control.while_session_live(track) }
         };
-        let body = gain_command(enabled);
+        let volume_db = self.effective_duck_volume_db();
+        let body = gain_command(enabled, volume_db);
         let mut late_revision = None;
         let reply = match wait {
             GainWait::Ack => control.request_plist_while("POST", "/command", &body, GAIN_TIMEOUT, Some(&check)).await,
@@ -224,7 +236,7 @@ impl<'a> VolumeRestore<'a> {
             GainWait::FollowDuck(cancel, late) =>
                 control.navigation_duck(&body, GAIN_TIMEOUT, &check, cancel, late).await,
         };
-        let result = match reply.and_then(|reply| gain_ack(control, &reply, enabled, phase)) {
+        let result = match reply.and_then(|reply| gain_ack(control, &reply, enabled, volume_db, phase)) {
             Err(RequestError::Withdrawn) if !enabled && !self.can_write(control.trace_id(), false) => {
                 crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase={phase} superseded", control.trace_id()));
                 Ok(())
@@ -269,8 +281,8 @@ impl<'a> VolumeRestore<'a> {
             self.can_restore_realtime_gain(control).then(|| allowed(write)).flatten()
         };
         // command_while finishes a partially written RTSP frame before relinquishing its ACK.
-        let result = control.command_while(&gain_command(false), GAIN_TIMEOUT, &check, cancel).await
-            .and_then(|reply| gain_ack(control, &reply, false, phase));
+        let result = control.command_while(&gain_command(false, self.effective_duck_volume_db()), GAIN_TIMEOUT, &check, cancel).await
+            .and_then(|reply| gain_ack(control, &reply, false, self.effective_duck_volume_db(), phase));
         match &result {
             Ok(()) => self.clear(control.trace_id()),
             Err(RequestError::Withdrawn) => (),
@@ -472,13 +484,13 @@ pub(crate) fn output_response(reply: &RtspMessage, stream_type: i64, role: &str,
     }else{None};
     Ok((data,control))
 }
-fn gain_command(enabled: bool) -> Vec<u8> {
+fn gain_command(enabled: bool, volume_db: f64) -> Vec<u8> {
     // Apple CarPlay RTSP /command: duckAudio carries durationMs + dB volume (-144..0);
     // unduckAudio carries durationMs only (sending volume=0.2 on unduckAudio is non-standard
     // and may confuse BMW MGU-77's gain restorer).
     let mut params = vec![("durationMs", Value::real(DUCK_RAMP_MS as f64))];
     if enabled {
-        params.push(("volume", Value::real(-12.0)));
+        params.push(("volume", Value::real(volume_db)));
     }
     bplist::encode(&Value::dict(vec![
         ("type", Value::str(if enabled { "duckAudio" } else { "unduckAudio" })),
@@ -502,16 +514,16 @@ fn plist_summary(body: &[u8]) -> String {
         Err(err) => format!("non_bplist({}B, {err:?})", body.len()),
     }
 }
-fn gain_ack(control: &RtspChannel, reply: &RtspMessage, enabled: bool, phase: &str) -> Result<(), RequestError> {
+fn gain_ack(control: &RtspChannel, reply: &RtspMessage, enabled: bool, volume_db: f64, phase: &str) -> Result<(), RequestError> {
     let result = ack(reply).map_err(RequestError::Rejected);
-    let tx_params = if enabled { "durationMs=100,volume=-12.0" } else { "durationMs=100" };
+    let tx_params = if enabled { format!("durationMs=100,volume={volume_db:.1}") } else { "durationMs=100".into() };
     crate::emit_log(&format!("NAV-VOLUME: RTSP#{} cseq={:?} phase={phase} duck={enabled} tx=[{tx_params}] rtsp={} rx=[{}] acknowledged={} monoNs={}",
         control.trace_id(), reply.cseq(), reply.status(), plist_summary(&reply.body), result.is_ok(), crate::timing::monotonic_nanos()));
     result
 }
 async fn duck(control:&RtspChannel,enabled:bool,check:Option<CheckedWrite<'_>>,phase:&str)->Result<(),RequestError> {
-    let reply=control.request_plist_while("POST","/command",&gain_command(enabled),GAIN_TIMEOUT,check).await?;
-    gain_ack(control, &reply, enabled, phase)
+    let reply=control.request_plist_while("POST","/command",&gain_command(enabled, -12.0),GAIN_TIMEOUT,check).await?;
+    gain_ack(control, &reply, enabled, -12.0, phase)
 }
 
 pub(crate) struct PendingDuck {
@@ -527,7 +539,7 @@ impl PendingDuck {
             Some(false)
         } else if let Some(reply) = self.reply.take_reply() {
             let rejected = reply.received_at <= self.deadline.into_std()
-                && gain_ack(control, &reply, true, &format!("after_setup_late navStream={}", self.stream_id)).is_err();
+                && gain_ack(control, &reply, true, -12.0, &format!("after_setup_late navStream={}", self.stream_id)).is_err();
             Some(rejected)
         } else if tokio::time::Instant::now() >= self.deadline {
             crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=after_setup navStream={} duck ACK timed out after write", control.trace_id(), self.stream_id));
@@ -614,6 +626,34 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
     let new_overlay_revision = std::sync::OnceLock::new();
     let receiver_handles_gain = kind == Kind::Navigation && !restore.phone_handles_gain;
     tokio::pin!(cancel);
+    let mut pre_duck_started = false;
+    if receiver_handles_gain && restore.duck_before_setup {
+        // Commercial BMW box (xiap2 0x41670 -> 0x41bc0) sends duckAudio BEFORE SETUP type=101
+        // so BMW's AudioManager enters overlay mixing mode rather than exclusive interrupt.
+        let phase = format!("before_setup navStream={id}");
+        let (duck_res, started) = restore.change_gain(
+            control, true, &phase, duck_check, GainWait::Until(cancel.as_mut(), None),
+        ).await;
+        pre_duck_started = started;
+        if let Err(error) = duck_res {
+            let withdrawn = matches!(error, RequestError::Withdrawn);
+            if !started {
+                return Err(before_write(format!("{} duck failed before SETUP: {error}", kind.label()), withdrawn));
+            }
+            let mut cleanup_state = CloseState { torn_down: true, ..CloseState::default() };
+            if restore.retained_navigation {
+                return Err(OpenError {
+                    message: format!("{} duck failed before SETUP: {error}", kind.label()),
+                    withdrawn, cleanup_confirmed: false, cleanup_state, retry_opus: false,
+                });
+            }
+            let cleanup = close(control, kind, &mut cleanup_state, restore).await;
+            return Err(OpenError {
+                message: format!("{} duck failed before SETUP: {error}; cleanup={cleanup:?}", kind.label()),
+                withdrawn, cleanup_confirmed: cleanup.is_ok(), cleanup_state, retry_opus: false,
+            });
+        }
+    }
     let (reply, setup_started) = if restore.phone_handles_gain {
         crate::emit_log(&format!("NAV-VOLUME: RTSP#{} phase=start navStream={id} gain_owner=phone",control.trace_id()));
         let _command = restore.command().await;
@@ -664,15 +704,17 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
     }
     let mut withdrawn = matches!(reply, Err(RequestError::Withdrawn));
     let setup_unwritten = withdrawn && !setup_started;
-    if (receiver_handles_gain || restore.retained_navigation || speech_tail) && setup_unwritten {
+    if (receiver_handles_gain || restore.retained_navigation || speech_tail) && setup_unwritten && !pre_duck_started {
         return Err(before_write(RequestError::Withdrawn.to_string(), true));
     }
     if allow_opus_fallback && reply.as_ref().is_ok_and(format_rejected) {
         let status = reply.as_ref().unwrap().status();
-        // No duck command has been sent. Retire the rejected slot with the same
-        // stream-scoped ACK checks used for retained navigation before retrying.
-        let mut cleanup_state = CloseState { no_duck: true, ..CloseState::default() };
-        cleanup_state.confirm_gain_restored();
+        // Retire the rejected slot (and any pre-SETUP duckAudio) with the same
+        // stream-scoped ACK checks used for retained navigation before retrying Opus.
+        let mut cleanup_state = CloseState { no_duck: !pre_duck_started, ..CloseState::default() };
+        if !pre_duck_started {
+            cleanup_state.confirm_gain_restored();
+        }
         let cleanup = close(control, kind, &mut cleanup_state, restore.with_retained_navigation(true)).await;
         if cleanup.is_ok() {
             if let Some(&revision) = new_overlay_revision.get() {
@@ -716,10 +758,10 @@ async fn open_codec_at(control:&Arc<RtspChannel>,factory:&Arc<dyn SocketProvider
         output.observe_d4(control.trace_id(), id, control_port.unwrap_or(0));
         Ok(output)
     })();
-    let mut duck_started = false;
+    let mut duck_started = pre_duck_started;
     let mut pending_duck = None;
     let result = match result {
-        Ok(out) if receiver_handles_gain => {
+        Ok(out) if receiver_handles_gain && !restore.duck_before_setup => {
             let (duck, started) = duck_after_setup(control, id, duck_check, restore, cancel.as_mut()).await;
             duck_started = started;
             match duck {
@@ -1369,13 +1411,16 @@ mod tests {
 
     #[test]
     fn unduck_audio_omits_volume_while_duck_audio_keeps_db_attenuation() {
-        let duck = bplist::parse(&gain_command(true)).unwrap();
+        let duck = bplist::parse(&gain_command(true, -12.0)).unwrap();
         assert_eq!(duck.get("type").and_then(Value::as_str), Some("duckAudio"));
         let duck_params = duck.get("params").unwrap();
         assert_eq!(duck_params.get("durationMs"), Some(&Value::Real(DUCK_RAMP_MS as f64)));
         assert_eq!(duck_params.get("volume"), Some(&Value::Real(-12.0)));
 
-        let unduck = bplist::parse(&gain_command(false)).unwrap();
+        let zero_duck = bplist::parse(&gain_command(true, 0.0)).unwrap();
+        assert_eq!(zero_duck.get("params").and_then(|p| p.get("volume")), Some(&Value::Real(0.0)));
+
+        let unduck = bplist::parse(&gain_command(false, -12.0)).unwrap();
         assert_eq!(unduck.get("type").and_then(Value::as_str), Some("unduckAudio"));
         let unduck_params = unduck.get("params").unwrap();
         assert_eq!(unduck_params.get("durationMs"), Some(&Value::Real(DUCK_RAMP_MS as f64)));

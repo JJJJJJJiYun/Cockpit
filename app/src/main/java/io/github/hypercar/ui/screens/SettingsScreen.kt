@@ -46,7 +46,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.TextButton
+import kotlin.math.roundToInt
 import io.github.hypercar.ui.components.GlassSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldDefaults
@@ -1367,6 +1370,15 @@ private fun AudioSection() {
     var ringtone by remember { mutableStateOf(SettingsStore.carRingtone) }
     var codec by rememberSaveable { mutableStateOf(SettingsStore.audioCodec) }
     var independentNavigationAudio by rememberSaveable { mutableStateOf(SettingsStore.independentNavigationAudio) }
+    var mixedMediaPct by rememberSaveable { mutableIntStateOf(SettingsStore.mixedNavMediaPct) }
+    var mixedNavPct by rememberSaveable { mutableIntStateOf(SettingsStore.mixedNavVoicePct) }
+    val applyMixedBalance = { media: Int, nav: Int ->
+        val m = media.coerceIn(30, 100)
+        val n = nav.coerceIn(15, 100)
+        mixedMediaPct = m
+        mixedNavPct = n
+        SettingsStore.setMixedNavBalance(m, n)
+    }
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
         Text(stringResource(R.string.phone_audio_format), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
         Spacer(Modifier.height(8.dp))
@@ -1388,6 +1400,75 @@ private fun AudioSection() {
                 independentNavigationAudio = it
             },
         )
+        if (!independentNavigationAudio) {
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f), modifier = Modifier.padding(vertical = 6.dp))
+            Text(stringResource(R.string.phone_mixed_nav_balance_title),
+                style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+            Spacer(Modifier.height(8.dp))
+            val activePreset = when {
+                mixedMediaPct == 100 && mixedNavPct == 45 -> "music"
+                mixedMediaPct == 85 && mixedNavPct == 65 -> "balanced"
+                mixedMediaPct == 55 && mixedNavPct == 85 -> "nav"
+                else -> "custom"
+            }
+            AdaptiveChoiceGroup(
+                options = listOf(
+                    "music" to stringResource(R.string.phone_mixed_nav_preset_music),
+                    "balanced" to stringResource(R.string.phone_mixed_nav_preset_balanced),
+                    "nav" to stringResource(R.string.phone_mixed_nav_preset_nav),
+                ),
+                selected = activePreset,
+                onSelect = { preset ->
+                    when (preset) {
+                        "music" -> applyMixedBalance(100, 45)
+                        "balanced" -> applyMixedBalance(85, 65)
+                        "nav" -> applyMixedBalance(55, 85)
+                    }
+                },
+                labelStyle = MaterialTheme.typography.labelMedium,
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(stringResource(R.string.phone_mixed_nav_media_label),
+                    style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                Text("$mixedMediaPct%", style = MaterialTheme.typography.labelMedium, color = ElectricCyan)
+            }
+            Slider(
+                value = mixedMediaPct.toFloat(),
+                onValueChange = { raw ->
+                    val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(30, 100)
+                    if (snapped != mixedMediaPct) applyMixedBalance(snapped, mixedNavPct)
+                },
+                valueRange = 30f..100f,
+                colors = SliderDefaults.colors(
+                    thumbColor = ElectricCyan,
+                    activeTrackColor = ElectricCyan,
+                    inactiveTrackColor = StrokeGlass,
+                ),
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(stringResource(R.string.phone_mixed_nav_voice_label),
+                    style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                Text("$mixedNavPct%", style = MaterialTheme.typography.labelMedium, color = ElectricCyan)
+            }
+            Slider(
+                value = mixedNavPct.toFloat(),
+                onValueChange = { raw ->
+                    val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(15, 100)
+                    if (snapped != mixedNavPct) applyMixedBalance(mixedMediaPct, snapped)
+                },
+                valueRange = 15f..100f,
+                colors = SliderDefaults.colors(
+                    thumbColor = ElectricCyan,
+                    activeTrackColor = ElectricCyan,
+                    inactiveTrackColor = StrokeGlass,
+                ),
+            )
+            Text(stringResource(R.string.phone_mixed_nav_balance_hint),
+                style = MaterialTheme.typography.bodySmall, color = TextSecondary,
+                modifier = Modifier.padding(bottom = 8.dp))
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f), modifier = Modifier.padding(bottom = 4.dp))
+        }
         SwitchRow(
             title = stringResource(R.string.phone_car_ringtone),
             subtitle = stringResource(R.string.phone_car_ringtone_hint),

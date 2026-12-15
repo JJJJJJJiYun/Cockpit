@@ -1188,7 +1188,7 @@ impl NavigationGain {
     fn follow_prompts(session: Arc<Session>, grant: NavigationAudioGrant,
         playback: watch::Sender<NavigationPlayback>, initial_duck: Option<Arc<AtomicBool>>,
         gain_scope: watch::Sender<Option<NavigationGainScope>>, stream_id: i64,
-        receiver_ducked: bool, skip_local_duck: bool) -> Self {
+        receiver_ducked: bool, box_prompt_teardown: bool) -> Self {
         let (mut alive, lifetime) = oneshot::channel();
         let pcm_ready = Arc::new(AtomicBool::new(false));
         let can_send_pcm = pcm_ready.clone();
@@ -1212,10 +1212,10 @@ impl NavigationGain {
                 let call_idle = phone_idle && grant.stop.with_call_idle(|| Some(())).is_some();
                 let deadline = phase.release_at.filter(|_| phase.drained);
                 let prompt_active = deadline.is_none_or(|at| tokio::time::Instant::now() < at);
-                // When BMW M2 plays CarPlay media (owner_phone=true) alongside independent type=101
-                // navigation, keep main media at 100% volume (skip_local_duck=true) and never send
-                // receiver duckAudio (which locks out BMW MGU-77 type=102 playback).
-                let local_duck = !skip_local_duck && prompt_active && phone_owned && call_idle && !phase.gain_failed;
+                // BMW M2 Path A (xiap2 order): keep CarPlay local media at 100% (no local duck),
+                // and hold receiver duckAudio (0 dB for CarPlay media / -12 dB for FM radio) across
+                // the prompt until drained, then unduckAudio before TEARDOWN + 100ms reassert.
+                let local_duck = !box_prompt_teardown && prompt_active && phone_owned && call_idle && !phase.gain_failed;
                 let scope = (prompt_active && call_idle && !phase.gain_failed).then_some(NavigationGainScope {
                     rtsp: session.control.trace_id(), stream: stream_id, epoch: phase.epoch,
                     prompt: phase.revision, phone_owned, local_duck,
@@ -1225,7 +1225,7 @@ impl NavigationGain {
                     *current = scope;
                     true
                 });
-                let duck = prompt_active && !phone_owned;
+                let duck = if box_prompt_teardown { prompt_active } else { prompt_active && !phone_owned };
                 // After unduck, an idle retained stream must wait for the next
                 // gain decision before draining the first packet of a new phrase.
                 can_send_pcm.store(prompt_active && call_idle && !phase.gain_failed && (!duck || ducked), Ordering::Release);
@@ -1269,7 +1269,8 @@ impl NavigationGain {
                             })).flatten()
                         },
                     ).flatten());
-                    let restore = crate::aux_setup::VolumeRestore::for_session(&session.params, Kind::Navigation, None);
+                    let restore = crate::aux_setup::VolumeRestore::for_session(&session.params, Kind::Navigation, None)
+                        .with_box_duck_before_setup(box_prompt_teardown, if phone_owned { 0.0 } else { -12.0 });
                     let control = &session.control;
                     let mut prompt = phases.clone();
                     let mut owner = ownership.clone();
@@ -2313,17 +2314,28 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
     let box_prompt_teardown = box_navigation && retained_navigation && input.box_prompt_teardown;
     cleanup.retained_navigation = retained_navigation;
     cleanup.box_prompt_teardown = box_prompt_teardown;
-    // Never send receiver duckAudio when the phone owns CarPlay main audio (owner_phone=true);
-    // only duck the receiver when the head unit owns main audio (e.g. car FM radio).
+    // BMW M2 Path A (box_prompt_teardown): follow commercial box (xiap2) sequence by sending
+    // duckAudio BEFORE SETUP type=101 (0.0 dB when CarPlay owns main audio so music stays 100%,
+    // -12.0 dB when car FM owns main audio), unduckAudio BEFORE TEARDOWN, and 100ms reassert after.
     let desired_receiver_duck = needs_receiver_duck;
-    let receiver_duck = (navigation.is_some() && (retained_navigation ||
-        session.params.head_unit_profile == "bmw_id85" && !box_navigation))
-        .then(|| desired_receiver_duck(&session.resource.modes.lock()));
+    let initial_phone_owned = session.resource.modes.lock().audio_owned();
+    let receiver_duck = if box_prompt_teardown {
+        Some(true)
+    } else {
+        (navigation.is_some() && (retained_navigation ||
+            session.params.head_unit_profile == "bmw_id85" && !box_navigation))
+            .then(|| desired_receiver_duck(&session.resource.modes.lock()))
+    };
+    let box_duck_volume_db = if initial_phone_owned { 0.0 } else { -12.0 };
     cleanup.phone_handles_gain = receiver_duck == Some(false);
     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>, owns_gain: bool| navigation.and_then(|grant| {
         let mut write_prompt = || grant.while_valid_if(
             |modes| (!retained_navigation || modes.phone_entity() == 0)
-                && receiver_duck.is_none_or(|duck| duck == desired_receiver_duck(modes)),
+                && if box_prompt_teardown {
+                    modes.audio_owned() == initial_phone_owned
+                } else {
+                    receiver_duck.is_none_or(|duck| duck == desired_receiver_duck(modes))
+                },
             || grant.while_current_prompt(|| {
                 let result = write();
                 if owns_gain && matches!(result, Ok(bytes) if bytes > 0) {
@@ -2366,7 +2378,8 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
     let restore = crate::aux_setup::VolumeRestore::for_session(&session.params,kind,media_type)
         .with_box_navigation(box_navigation)
         .with_retained_navigation(retained_navigation)
-        .with_phone_gain(cleanup.phone_handles_gain);
+        .with_phone_gain(cleanup.phone_handles_gain)
+        .with_box_duck_before_setup(box_prompt_teardown, box_duck_volume_db);
     match crate::aux_setup::open(&session.control,&session.factory,&session.params,&session.shared,&session.info,kind,checks,restore,cancel).await {
         Ok((mut output, stream_id, pending_duck))=>{
             cleanup.close_state.speech_id = tail.map(|_| stream_id);

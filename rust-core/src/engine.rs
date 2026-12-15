@@ -94,6 +94,10 @@ pub struct EngineConfig {
     #[serde(default)]
     pub independent_navigation_audio: bool,
     #[serde(default)]
+    pub mixed_nav_media_pct: Option<u32>,
+    #[serde(default)]
+    pub mixed_nav_voice_pct: Option<u32>,
+    #[serde(default)]
     pub audio_codec: String,
     #[serde(default)]
     pub video_codec: String,
@@ -650,6 +654,12 @@ pub async fn run_engine(
     // 编码画布尺寸：/info 报到车机真实尺寸后写入，编码器回报后覆盖
     let encoder_size: Arc<Mutex<(u32, u32)>> =
         Arc::new(Mutex::new((cfg.width.max(2), cfg.height.max(2))));
+    if cfg.mixed_nav_media_pct.is_some() || cfg.mixed_nav_voice_pct.is_some() {
+        crate::audio_out::set_mixed_navigation_balance(
+            cfg.mixed_nav_media_pct.unwrap_or(crate::audio_out::DEFAULT_MIXED_NAV_MEDIA_PCT),
+            cfg.mixed_nav_voice_pct.unwrap_or(crate::audio_out::DEFAULT_MIXED_NAV_VOICE_PCT),
+        );
+    }
     let call_audio_enabled = cfg.call_audio_enabled();
     let params = AirplayParams {
         car_ip: cfg.car_ip.clone(),
@@ -1055,6 +1065,7 @@ async fn audio_pump(
     let mut tts_mix: VecDeque<i16> = VecDeque::with_capacity(48_000 * 2);
     let mut voice = VoicePcm::default();
     let mut duck_hold: u32 = 0;
+    let mut voice_duck_hold: u32 = 0;
     let mut last_audio_at: Option<std::time::Instant> = None;
     let mut gain: f32 = 1.0;
     // Skip elapsed send slots. Queued music is consumed one block per tick.
@@ -1116,6 +1127,7 @@ async fn audio_pump(
             voice.mix.clear(); voice.remain.clear();
             if let Some(sender) = out.as_mut() { sender.invalidate_pcm_auxiliary_retry(); }
             duck_hold = 0;
+            voice_duck_hold = 0;
         }
         if std::mem::take(&mut inherit_startup_media) {
             if out.as_ref().is_some_and(AudioOut::supports_main_recovery) {
@@ -1661,12 +1673,21 @@ async fn audio_pump(
                 // Keep silent frames for pacing, but don't let digital silence renew ducking.
                 // Look only at this tick (including catch-up), not future queued prompts.
                 let auxiliary_queued = !tts_mix.is_empty() || !voice.mix.is_empty();
-                duck_hold = mixed_duck_hold(duck_hold, &tts_mix, SPF + recovered, !voice.mix.is_empty());
+                let voice_active = !voice.mix.is_empty();
+                duck_hold = mixed_duck_hold(duck_hold, &tts_mix, SPF + recovered, voice_active);
+                voice_duck_hold = if voice_active { 40 } else { voice_duck_hold.saturating_sub(1) };
                 let navigation_gain = auxiliary.navigation_gain_scope();
                 navigation_levels.select(navigation_gain.map(|scope| (scope, sender_id.map(|id| id.stream_id), generation)));
                 let navigation_duck = main_owned && navigation_gain.is_some_and(|scope| scope.local_duck);
+                let (mixed_nav_media_gain, mixed_nav_voice_gain) = crate::audio_out::mixed_navigation_gains();
                 let ducking = duck_hold > 0 || navigation_duck;
-                let target = if ducking { 0.25f32 } else { 1.0f32 };
+                let target = if voice_duck_hold > 0 || navigation_duck {
+                    0.25f32
+                } else if duck_hold > 0 {
+                    mixed_nav_media_gain
+                } else {
+                    1.0f32
+                };
                 gain += (target - gain) * 0.15;
 
                 let mixed = &mut mixed[..(SPF + recovered) * 2];
@@ -1735,8 +1756,10 @@ async fn audio_pump(
                         mixed[i * 2] = mix_audio_sample(ml, 0, 0, media_gain);
                         mixed[i * 2 + 1] = mix_audio_sample(mr, 0, 0, media_gain);
                     } else {
-                        let tl = take_or_zero(&mut tts_mix);
-                        let tr = take_or_zero(&mut tts_mix);
+                        let tl = (f32::from(take_or_zero(&mut tts_mix)) * mixed_nav_voice_gain).round()
+                            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                        let tr = (f32::from(take_or_zero(&mut tts_mix)) * mixed_nav_voice_gain).round()
+                            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
                         let (vl, vr) = if defer_voice { (0, 0) } else {
                             (take_or_zero(&mut voice.mix), take_or_zero(&mut voice.mix))
                         };
@@ -1766,6 +1789,7 @@ async fn audio_pump(
                     let result = if a.buffered_failed() {
                         Err(std::io::Error::other("buffered playback control failed"))
                     } else {
+                        a.mixed_nav_gain = mixed_nav_voice_gain;
                         let aux_mix = defer_media_mix.then(|| crate::audio_out::MainAudioMix {
                             navigation: &mut tts_mix, speech: (!defer_voice).then_some(&mut voice.mix),
                             media_gain: gain,

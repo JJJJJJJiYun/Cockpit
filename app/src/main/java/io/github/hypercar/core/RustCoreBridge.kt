@@ -116,6 +116,11 @@ object RustCoreBridge {
 
     external fun nativeInitLogger()
     external fun nativeFlushMediaDiagnosticsForExport()
+    external fun nativeSetMixedNavBalance(mediaPct: Int, navPct: Int)
+
+    fun setMixedNavBalance(mediaPct: Int, navPct: Int) {
+        runCatching { nativeSetMixedNavBalance(mediaPct, navPct) }
+    }
 
     fun clusterMapAvailable(w: Int, h: Int) = ClusterMapEncoder.available(w, h)
     fun clusterMapCapable() = ClusterMapEncoder.capable()

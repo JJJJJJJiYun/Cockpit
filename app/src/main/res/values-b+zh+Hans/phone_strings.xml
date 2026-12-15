@@ -380,7 +380,14 @@
     <string name="phone_prefer_aac">"AAC优先"</string>
     <string name="phone_audio_format_hint">"自动模式按车机能力优先协商低延迟无损/AAC 通道；AAC 优先需车机声明支持，下次连接生效。"</string>
     <string name="phone_separate_navigation_audio_channel">"导航独立声道"</string>
-    <string name="phone_navigation_audio_hint">"默认开启：BMW M2 使用独立导航通道，音乐保持 100% 原音量；播报完毕自动释放通道。下次连接生效。"</string>
+    <string name="phone_navigation_audio_hint">"开启：走宝马盒子前置 0 dB 独立通道；关闭：走手机端零断歌混音并可实时调节音乐/导航音量比例。下次连接生效。"</string>
+    <string name="phone_mixed_nav_balance_title">"混音音量比例"</string>
+    <string name="phone_mixed_nav_preset_music">"6/4 音乐为主"</string>
+    <string name="phone_mixed_nav_preset_balanced">"均衡"</string>
+    <string name="phone_mixed_nav_preset_nav">"导航清晰"</string>
+    <string name="phone_mixed_nav_media_label">"播报时音乐音量"</string>
+    <string name="phone_mixed_nav_voice_label">"导航播报音量"</string>
+    <string name="phone_mixed_nav_balance_hint">"实时生效，无需断开重连；仅影响导航混音，不影响语音助手。"</string>
     <string name="phone_just_now">"刚刚"</string>
     <string name="phone_minutes_ago">"%1$s 分钟前"</string>
     <string name="phone_hours_ago">"%1$s 小时前"</string>

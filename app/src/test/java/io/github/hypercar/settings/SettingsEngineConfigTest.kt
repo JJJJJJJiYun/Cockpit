@@ -99,6 +99,8 @@ class SettingsEngineConfigTest {
             assertEquals(60, bmwJson.getInt("fps"))
             assertEquals(2736, bmwJson.getInt("touch_display_w"))
             assertEquals(800, bmwJson.getInt("touch_display_h"))
+            assertEquals(100, bmwJson.getInt("mixed_nav_media_pct"))
+            assertEquals(45, bmwJson.getInt("mixed_nav_voice_pct"))
 
             val genericJson = JSONObject(SettingsStore.engineConfigJson(
                 "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity",

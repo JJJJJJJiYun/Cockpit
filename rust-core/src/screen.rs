@@ -650,7 +650,8 @@ impl ScreenSender {
         self.publish_format(sps_size, Some((display_w, display_h)));
         self.config_sent = true;
         self.waiting_idr = true;
-        self.video_log(format_args!("config TCP written {}B codec={} header={}x{} encoder_report={}x{} sps={sps_size:?} report_matches_sps={:?} flags=0x{:02x} header_stretch=false requested_target={:?}; receiver decode/display unconfirmed",
+        let avcc_hex: String = avcc.iter().take(96).map(|b| format!("{b:02x}")).collect();
+        self.video_log(format_args!("config TCP written {}B codec={} header={}x{} encoder_report={}x{} sps={sps_size:?} report_matches_sps={:?} flags=0x{:02x} avcc={avcc_hex} header_stretch=false requested_target={:?}; receiver decode/display unconfirmed",
             avcc.len(), self.codec.as_str(), display_w, display_h, self.width, self.height, sps_size.map(|s| s == self.size()), header[6], self.display_target));
         if let Some((trace, connection)) = self.instrument_probe {
             crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} type111 config written connection={connection} header={display_w}x{display_h} sps={sps_size:?}"));

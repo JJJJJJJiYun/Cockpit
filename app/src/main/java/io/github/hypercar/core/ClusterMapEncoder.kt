@@ -241,20 +241,37 @@ class ClusterMapEncoder private constructor(
     private fun mapSample(source: MapInput = card) =
         if (card === source && source.isCurrent()) observeMap(bound = true).takeIf { it.ready } else null
 
+    private data class GridLumaStats(val nonBlackPct: Int, val avgLuma: Int, val maxLuma: Int, val alphaMin: Int)
+
     // Observe only the visible base map, before rendering any changing turn or ETA text.
     // A static grid is diagnostic only. It must never suppress a stationary map.
-    private fun observeGrid(map: Bitmap, crop: Rect?, changedSource: Boolean) {
+    private fun observeGrid(map: Bitmap, crop: Rect?, changedSource: Boolean): GridLumaStats {
         val left = crop?.left ?: 0
         val top = crop?.top ?: 0
         val w = crop?.width() ?: map.width
         val h = crop?.height() ?: map.height
         var grid = 1
+        var nonBlack = 0
+        var sumLuma = 0
+        var maxLuma = 0
+        var alphaMin = 255
         for (y in 1..6) for (x in 1..8) {
-            grid = 31 * grid + map.getPixel(left + x * w / 9, top + y * h / 7)
+            val px = map.getPixel(left + x * w / 9, top + y * h / 7)
+            grid = 31 * grid + px
+            val a = (px ushr 24) and 0xFF
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            val luma = (77 * r + 150 * g + 29 * b) ushr 8
+            if (luma > 8) nonBlack++
+            sumLuma += luma
+            if (luma > maxLuma) maxLuma = luma
+            if (a < alphaMin) alphaMin = a
         }
         val now = SystemClock.elapsedRealtime()
         if (changedSource || grid != lastGrid) gridChangedAt = now
         lastGrid = grid
+        return GridLumaStats(nonBlack * 100 / 48, sumLuma / 48, maxLuma, alphaMin)
     }
 
     private fun noteSnapshotDrop(reason: String, detail: String) {
@@ -295,7 +312,7 @@ class ClusterMapEncoder private constructor(
             }
             val capture = CaptureLog(source.generation, layout.view, layout.safe, map.width, map.height,
                 native != null, crop?.left ?: plan.left)
-            observeGrid(map, crop, lastCaptureLog != capture)
+            val luma = observeGrid(map, crop, lastCaptureLog != capture)
             if (lastCaptureLog != capture) {
                 lastCaptureLog = capture
                 HyperCarRepo.log("CLUSTER: map sample card=${capture.card} area=${areaWidth}x$areaHeight " +
@@ -303,6 +320,7 @@ class ClusterMapEncoder private constructor(
                     "source=${source.width}x${source.height} crop=(${plan.left},${plan.top},${plan.width},${plan.height}) " +
                     "fallbackCrop=${crop?.toShortString() ?: "none"} fullscreenGuidance=$fullscreenGuidance " +
                     "bannerTop=${layout.bannerTop.toInt()} bannerHeight=${layout.bannerHeight.toInt()} " +
+                    "nonBlackPct=${luma.nonBlackPct}% avgLuma=${luma.avgLuma} maxLuma=${luma.maxLuma} alphaMin=${luma.alphaMin} " +
                     "elapsed=${SystemClock.elapsedRealtime() - beganAt}ms")
             }
             return Frame(source, after.cue, map, crop, after.revision)
