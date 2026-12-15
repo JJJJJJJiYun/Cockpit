@@ -349,6 +349,7 @@ impl ScreenSender {
             p.keyframe_trace = Default::default();
             self.keyframe_trace = Some(trace);
             p.video_tcp = Some(snapshot);
+            if let Some(stats) = &p.source_cadence { stats.lock().bind(Some(connection_id)); }
             p.main_video_writes = std::sync::Arc::downgrade(&writes);
             p.main_video_projection_trace = None;
             p.main_video_connection = None;

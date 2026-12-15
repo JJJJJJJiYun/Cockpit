@@ -343,6 +343,7 @@ pub async fn run_engine(
     // The connection attempt owns the source; a media retry only replaces its subscriber.
     let prepared = if cfg.carlife_source {Some(crate::carwith_source::attach(cfg.carwith_source_owner)?)} else {None};
     let carwith_media_rate = prepared.as_ref().map(|source|source.media_rate.clone());
+    pipeline.lock().source_cadence = prepared.as_ref().and_then(|source| source.cadence.clone());
     let carwith_display = prepared.as_ref().map(|source|source.display.clone());
     let microphone_probe = if cfg.carlife_source {
         prepared.as_ref().and_then(|source|source.microphone.clone())
@@ -624,6 +625,13 @@ pub async fn run_engine(
                 snapshot.wifi_iap2=crate::wifi_iap2::phase(snapshot.wifi_id);
                 let now_ms=crate::timing::monotonic_nanos()/1_000_000;
                 if let Some(report) = queue_report { report.log(snapshot.generation, now_ms); }
+                if let Some(stats) = &snapshot.source_cadence {
+                    let connection = snapshot.video_tcp.as_ref().map(|tcp| tcp.connection_id);
+                    let report = stats.lock().report(connection, std::time::Instant::now());
+                    if let Some(report) = report {
+                        emit_log(&format!("CARWITH-CADENCE: gen={} monoMs={now_ms} {report}", snapshot.generation));
+                    }
+                }
                 snapshot.timing.refresh_age(now_ms);
                 if let Some(tcp)=snapshot.video_tcp.as_mut() {tcp.age_ms=now_ms.saturating_sub(tcp.sampled_ms);}
                 if let Ok(json)=serde_json::to_string(&snapshot) { crate::emit_pipeline(&json); }
