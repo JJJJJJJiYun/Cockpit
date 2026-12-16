@@ -127,4 +127,8 @@ interface ISpikeShell {
     void releaseInstrumentMapMirror();
     /** Last capture stage timings in ms: [verifyMs, mirrorCaptureMs, publishMs], or null. */
     long[] lastInstrumentMapTimings();
+    /** Read-only diagnostic probe for OPPO AppSettingsProvider via UID 2000 ContentResolver.call. */
+    String probeOplusAppSetting(String authority, String key);
+    /** Strict whitelist write+readback for OPPO AppSettingsProvider quick-connect switch via UID 2000. */
+    String setOplusAppSetting(String authority, String key, String value);
 }

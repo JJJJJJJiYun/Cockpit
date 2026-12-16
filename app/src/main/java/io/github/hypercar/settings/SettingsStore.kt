@@ -47,9 +47,13 @@ object SettingsStore {
                     prefs = context.applicationContext.getSharedPreferences("hypercar_settings", Context.MODE_PRIVATE).also {
                         val edit = it.edit()
                         var changed = false
-                        // Retired Wi-Fi experiments must not survive an upgrade as saved opt-ins.
-                        if (it.contains("proactive_wifi_reconnect") || it.contains("proactive_wifi_session")) {
-                            edit.remove("proactive_wifi_reconnect").remove("proactive_wifi_session")
+                        // Retired Wi-Fi and mixed-nav slider experiments must not survive an upgrade as saved opt-ins.
+                        if (it.contains("proactive_wifi_reconnect") || it.contains("proactive_wifi_session") ||
+                            it.contains("mixed_nav_media_pct") || it.contains("mixed_nav_voice_pct")) {
+                            edit.remove("proactive_wifi_reconnect")
+                                .remove("proactive_wifi_session")
+                                .remove("mixed_nav_media_pct")
+                                .remove("mixed_nav_voice_pct")
                             changed = true
                         }
                         // Pure BMW M2 private edition hides Yadea / head-unit picker / remote profiles UI;
@@ -533,29 +537,13 @@ object SettingsStore {
         set(v) { p().edit().putString("audio_codec", v.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto").apply() }
 
     var independentNavigationAudio: Boolean
-        get() = p().getBoolean("independent_navigation_audio", true)
+        get() = p().getBoolean("independent_navigation_audio", false)
         set(value) = p().edit().putBoolean("independent_navigation_audio", value).apply()
 
-    /** 手机端混音模式（关闭独立声道时）：导航播报期间保留的音乐音量百分比（30..100，默认 100 不压音乐）。 */
-    var mixedNavMediaPct: Int
-        get() = p().getInt("mixed_nav_media_pct", 100).coerceIn(30, 100)
-        set(value) = setMixedNavBalance(value, mixedNavVoicePct)
-
-    /** 手机端混音模式（关闭独立声道时）：导航播报自身音量百分比（15..100，默认 45 压制偏响的导航语音）。 */
-    var mixedNavVoicePct: Int
-        get() = p().getInt("mixed_nav_voice_pct", 45).coerceIn(15, 100)
-        set(value) = setMixedNavBalance(mixedNavMediaPct, value)
-
-    /** 单次原子落盘并下发 Rust 实时混音比例，避免预设切换时产生半新半旧中间态。 */
-    fun setMixedNavBalance(mediaPct: Int, navPct: Int) {
-        val m = mediaPct.coerceIn(30, 100)
-        val n = navPct.coerceIn(15, 100)
-        p().edit()
-            .putInt("mixed_nav_media_pct", m)
-            .putInt("mixed_nav_voice_pct", n)
-            .apply()
-        io.github.hypercar.core.RustCoreBridge.setMixedNavBalance(m, n)
-    }
+    /** 进程内纯 Rust 软件 AAC-LC 编码器（oxideav-aac），绕开 ColorOS 跨进程 MediaCodec 阻塞；关闭即回退系统 MediaCodec。 */
+    var softwareAacEncoder: Boolean
+        get() = p().getBoolean("software_aac_encoder", true)
+        set(value) = p().edit().putBoolean("software_aac_encoder", value).apply()
 
     /** 车机 /info 声明 keepAliveSendStatsAsBody 时置 true（屏幕 keepAlive 带统计体）。 */
     var keepAliveStats: Boolean
@@ -778,10 +766,10 @@ object SettingsStore {
             append("\"carwith_microphone\":").append(profile.airplayAudioEnabled && carWithSource && !systemCarLifeSource).append(",")
             append("\"video_codec\":\"").append(VideoCodecPolicy.forHardware(videoCodec, VideoHardwareCapabilities.hevcEncoderAvailable)).append("\",")
             append("\"bmw_capabilities\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
+            append("\"bmw_disable_cluster_probe\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
             append("\"audio_codec\":\"").append(audioCodec).append("\",")
             append("\"independent_navigation_audio\":").append(independentNavigationAudio).append(",")
-            append("\"mixed_nav_media_pct\":").append(mixedNavMediaPct).append(",")
-            append("\"mixed_nav_voice_pct\":").append(mixedNavVoicePct).append(",")
+            append("\"software_aac_encoder\":").append(softwareAacEncoder).append(",")
             append("\"self_microphone_asr\":").append(profile.airplayAudioEnabled && carVoiceRecognition && !carWithSource).append(",")
             append("\"keep_alive_stats\":").append(keepAliveStats).append(",")
             append("\"request_receiver_stats\":").append(debugLogEnabled).append(",")

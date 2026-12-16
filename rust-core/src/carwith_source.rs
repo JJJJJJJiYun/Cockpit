@@ -51,6 +51,7 @@ struct Feed {
     codec: Option<VideoCodec>, size: Option<(u32,u32)>, source_fps: Option<u32>,
     formats: [Option<CarLifeEvent>;3], handshake: bool,
     navigation: Arc<Mutex<NavigationCache>>,
+    pending_media: Option<(Instant, String)>,
     media_rate: tokio::sync::watch::Sender<Option<u32>>,
 }
 impl Feed {
@@ -70,6 +71,7 @@ impl Feed {
                 self.reset_video();
                 self.formats=[None,None,None];
                 self.navigation.lock().replace(None);
+                self.pending_media = None;
                 self.media_rate.send_replace(None);
                 if let Some(cleared) = cache_cleared { cleared.notify_one(); }
             }
@@ -78,7 +80,16 @@ impl Feed {
             CarLifeEvent::Navigation(Some(update)) if matches!(update.action, 1 | 2) =>
                 self.navigation.lock().replace(Some((update.clone(), crate::timing::elapsed_realtime_millis()))),
             CarLifeEvent::Navigation(Some(update)) if update.action == 3 => self.navigation.lock().replace(None),
-            CarLifeEvent::NavigationReset => self.navigation.lock().replace(None),
+            CarLifeEvent::NavigationReset => {
+                self.navigation.lock().replace(None);
+                self.pending_media = None;
+            }
+            // The projection source can start before the first AirPlay subscriber. Never
+            // replay already-delivered metadata when a later engine replaces it.
+            CarLifeEvent::MediaInfo(json) if self.target.is_none() => {
+                self.pending_media = Some((Instant::now(), json.clone()));
+                return;
+            }
             CarLifeEvent::EncoderFrameRate(rate) => self.source_fps = Some(*rate),
             CarLifeEvent::EncoderResolution{width,height} => {
                 if self.size.is_some_and(|old|old!=(*width,*height)) {
@@ -153,6 +164,11 @@ impl Feed {
         let (tx,rx)=mpsc::unbounded_channel();
         let _=tx.send((CarLifeEvent::SourceReset { cache_cleared: None }, FrameOrigin::Live));
         if self.handshake {let _=tx.send((CarLifeEvent::Handshake, FrameOrigin::Live));}
+        if let Some((at, json)) = self.pending_media.take() {
+            if at.elapsed() <= Duration::from_secs(5) {
+                let _ = tx.send((CarLifeEvent::MediaInfo(json), FrameOrigin::Cached));
+            }
+        }
         {
             let mut cache = self.navigation.lock();
             cache.revision = cache.revision.wrapping_add(1);
@@ -185,6 +201,7 @@ struct Prepared {
     owner: u64, hub: Arc<CarLifeHub>, feed: Arc<Mutex<Feed>>,
     display: crate::carlife::DisplayRequest, microphone: Option<Arc<crate::mic_probe::ProbeControl>>,
     vehicle_gps: Arc<crate::carlife::vehicle_gps::PendingLocation>,
+    theme: Option<crate::carlife::theme::ThemeSource>,
     source_budget: Option<CarWithSourcePolicy>,
     stop: Arc<DialStop>, task: tokio::task::JoinHandle<()>,
 }
@@ -268,6 +285,7 @@ fn prepare_source(
     let display = crate::carlife::DisplayRequest::new(receiver.unwrap_or(cached));
     let microphone=cfg.carwith_microphone.then(||Arc::new(crate::mic_probe::ProbeControl::for_carwith()));
     let vehicle_gps = Arc::new(crate::carlife::vehicle_gps::PendingLocation::default());
+    let theme = cfg.carlife_receiver_theme.then(crate::carlife::theme::ThemeSource::default);
     let config=CarLifeConfig{
         dialect:if system {crate::carlife::CarLifeDialect::SystemAuto} else {crate::carlife::CarLifeDialect::CarWithEncrypted41},
         manufacturer:if system {cfg.hu_manufacturer.clone()} else {String::new()},
@@ -280,18 +298,19 @@ fn prepare_source(
         bt_address:if system && !cfg.hu_bt_address.is_empty() {cfg.hu_bt_address.clone()} else {cfg.device_id.clone()},
         bt_name:if system && !cfg.hu_bt_name.is_empty() {cfg.hu_bt_name.clone()} else {"HyperCar".into()},
         navigation_updates:cfg.carwith_navigation_enabled || cfg.enable_audio && cfg.independent_navigation_audio,
-        microphone:microphone.clone(),vehicle_gps:Some(vehicle_gps.clone())};
+        microphone:microphone.clone(),vehicle_gps:Some(vehicle_gps.clone()),theme:theme.clone()};
     let (hub,mut events)=CarLifeHub::connect(config,"127.0.0.1".into(),stop.clone(),Some(display.clone()),
         reopen)?;
     let hub=Arc::new(hub);
     let feed=Arc::new(Mutex::new(Feed { hub: Arc::downgrade(&hub), ..Feed::default() }));let sink=feed.clone();
     let task=tokio::spawn(async move {while let Some(event)=events.recv().await {sink.lock().receive(event);}});
-    slot.current=Some(Prepared{system,owner,hub,feed,display,microphone,vehicle_gps,source_budget,stop,task});
+    slot.current=Some(Prepared{system,owner,hub,feed,display,microphone,vehicle_gps,theme,source_budget,stop,task});
     drop(slot);
     crate::emit_log(&format!("CARWITH-SOURCE: owner={owner} seven-channel service prepared independently of AirPlay"));
     Ok(())
 }
 pub(crate) struct Attachment {
+    pub theme: Option<Arc<crate::carlife::theme::ThemeLink>>,
     pub cadence: Option<Arc<Mutex<SourceCadence>>>,
     pub media_rate:tokio::sync::watch::Receiver<Option<u32>>,
     pub hub:Arc<CarLifeHub>, pub events:mpsc::UnboundedReceiver<(CarLifeEvent, FrameOrigin)>,
@@ -309,7 +328,8 @@ pub(crate) fn attach(owner:u64)->Result<Attachment,String> {
     };
     source.hub.request_keyframe();
     crate::emit_log(&format!("CARWITH-SOURCE: owner={owner} media attached; cached GOP then live events compact={compact}"));
-    Ok(Attachment{cadence,media_rate,hub:source.hub.clone(),events,display:source.display.clone(),microphone:source.microphone.clone()})
+    let theme = source.theme.as_ref().map(|source| source.attach());
+    Ok(Attachment{theme,cadence,media_rate,hub:source.hub.clone(),events,display:source.display.clone(),microphone:source.microphone.clone()})
 }
 pub(crate) fn stop(owner:u64) {
     let mut slot=SOURCE.lock();
@@ -385,6 +405,27 @@ mod tests {
     use tokio::sync::Notify;
     fn video(kind: u8) -> CarLifeEvent {
         CarLifeEvent::VideoFrame { pts_us: 1, data: vec![0,0,0,1,kind,8] }
+    }
+
+    #[test]
+    fn media_during_initial_attach_is_consumed_once_and_never_reused_after_reset() {
+        let attach = |feed: &mut Feed| {
+            let mut stream = feed.attach();
+            std::iter::from_fn(|| stream.try_recv().ok()).filter_map(|(event, _)| match event {
+                CarLifeEvent::MediaInfo(text) => Some(text), _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut feed = Feed::default();
+        feed.receive(CarLifeEvent::MediaInfo("a".into()));
+        feed.receive(CarLifeEvent::MediaInfo("b".into()));
+        assert_eq!(attach(&mut feed), vec!["b"]);
+        assert!(attach(&mut feed).is_empty());
+        for reset in [CarLifeEvent::NavigationReset, CarLifeEvent::SourceReset { cache_cleared: None }] {
+            let mut feed = Feed::default();
+            feed.receive(CarLifeEvent::MediaInfo("a".into()));
+            feed.receive(reset);
+            assert!(attach(&mut feed).is_empty());
+        }
     }
 
     #[test]

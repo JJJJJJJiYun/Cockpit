@@ -156,17 +156,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeTakeCal
     call_audio::take_result(token, attempt) as jint
 }
 
-#[no_mangle]
-pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSetMixedNavBalance(
-    _env: JNIEnv, _class: JClass, media_pct: jint, nav_pct: jint,
-) {
-    audio_out::set_mixed_navigation_balance(media_pct.max(0) as u32, nav_pct.max(0) as u32);
-}
-
 static TOKIO_RT: Lazy<Runtime> = Lazy::new(|| {
     Builder::new_multi_thread()
         .worker_threads(4)
         .thread_name("hypercar-core")
+        .on_thread_start(|| {
+            crate::audio_pacing::elevate_worker_thread_priority("hypercar-core");
+        })
         .enable_all()
         .build()
         .expect("tokio runtime 创建失败")
@@ -390,6 +386,13 @@ pub(crate) fn emit_local_keyframe() {
     });
 }
 
+pub(crate) fn emit_carlife_media(json: &str) {
+    call_listener("onCarLifeMedia", |env, obj| {
+        let data = env.new_string(json)?;
+        env.call_method(obj, "onCarLifeMedia", "(Ljava/lang/String;)V", &[(&data).into()]).map(|_| ())
+    });
+}
+
 pub(crate) fn emit_carwith_navigation(token:u64, update:Option<&carlife::navigation::NavigationUpdate>, source_reset:bool,
     replay_sampled_at: Option<u64>) {
     if token==0 {return;}
@@ -417,13 +420,15 @@ pub(crate) fn emit_iap2_start(id: u64, device: &str, device_name: &str, profile_
     });
 }
 
-pub(crate) fn emit_iap2_ingress(id: u64, ticket: u64, written_syn_ack: u64, received_at_ms: u64, bytes: &[u8], event: bool) -> bool {
+pub(crate) fn emit_iap2_ingress(id: u64, ticket: u64, written_syn_ack: u64, received_at_ms: u64, bytes: &[u8],
+                               event: bool, standalone: bool, reply_generation: Option<u64>) -> bool {
     let mut accepted = false;
     call_listener("onIap2Ingress", |env, obj| {
         let data = env.byte_array_from_slice(bytes)?;
-        accepted = env.call_method(obj, "onIap2Ingress", "(JJ[BJJZ)Z",
+        accepted = env.call_method(obj, "onIap2Ingress", "(JJ[BJJZZJ)Z",
             &[(id as jlong).into(), (ticket as jlong).into(), (&data).into(), (written_syn_ack as jlong).into(),
-              (received_at_ms as jlong).into(), (event as jboolean).into()])?.z()?;
+              (received_at_ms as jlong).into(), (event as jboolean).into(), (standalone as jboolean).into(),
+              reply_generation.map_or(-1, |generation| generation as jlong).into()])?.z()?;
         Ok(())
     });
     accepted
@@ -717,7 +722,7 @@ fn call_listener(method: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::err
         return;
     }
     // Engine state without an owner must never terminate whichever session happens to be current.
-    if matches!(method, "onState" | "onReceiverAudioTake") { return; }
+    if matches!(method, "onState" | "onReceiverAudioTake" | "onCarLifeMedia") { return; }
     let guard = LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let _ = with_env(|env| f(env, global.as_obj()));

@@ -364,4 +364,86 @@ class CarWithMapDisplaySelectionTest {
         assertEquals(boundSub, CarWithMapObservation.parse(boundSub.wire() + "focused", CarWithSourceProvider.Oppo.packageName).source)
         assertNull(CarWithMapObservation.parse(boundSub.wire() + "focused", CarWithSourceProvider.Xiaomi.packageName).source)
     }
+
+    @Test fun carPlusHostTokenStaysStableAcrossCarPlusFocusChangesAndTransientWindows() {
+        val main = CarWithMapIdentity(10016, "oplus_mirage_car:16", "Mirage_car_display", 1000, "", 5, 2736, 800)
+        val sub = CarWithMapIdentity(10017, "oplus_mirage_car:17", "Mirage_car_display", 1000, "", 5, 2256, 655)
+        val launcher = """
+            Window #1 Window{1234 u0 com.oplus.ocar/.Launcher}:
+              mDisplayId=10016 mSession=Session{a}
+              mOwnerUid=10456 showForAllUsers=false package=com.oplus.ocar appop=NONE
+              mHasSurface=true isReadyForDisplay()=true
+              isOnScreen=true
+              isVisible=true
+        """.trimIndent()
+        val dock = """
+            Window #2 Window{5678 u0 com.oplus.ocar/.Dock}:
+              mDisplayId=10017 mSession=Session{b}
+              mOwnerUid=10456 showForAllUsers=false package=com.oplus.ocar appop=NONE
+              mHasSurface=true isReadyForDisplay()=true
+              isOnScreen=true
+              isVisible=true
+        """.trimIndent()
+        val transientOverlay = """
+            Window #3 Window{0100 u0 com.oplus.ocar/.Toast}:
+              mDisplayId=10017 mSession=Session{c}
+              mOwnerUid=10456 showForAllUsers=false package=com.oplus.ocar appop=NONE
+              mHasSurface=true isReadyForDisplay()=true
+              isOnScreen=true
+              isVisible=true
+        """.trimIndent()
+        val amapOnSub = visibleMapWindow(10017).replace("a123", "abc10017")
+            .replace("mHasSurface=", "mOwnerUid=10314 package=com.autonavi.minimap appop=NONE\n  mHasSurface=")
+        val dockFocusedDisplay = """
+            Display: mDisplayId=10016
+            mCurrentFocus=null
+            InsetsSource type=ime visible=false
+            Display: mDisplayId=10017
+            mCurrentFocus=Window{5678 u0 com.oplus.ocar/.Dock}
+            InsetsSource type=ime visible=false
+        """.trimIndent().lines()
+
+        // Shifting focus to another verified Car+ host window ("5678") must NOT churn carPlusHostToken away from "1234".
+        val initial = carPlusMapWindow(
+            listOf(main, sub),
+            dockFocusedDisplay,
+            listOf(launcher, dock, amapOnSub).joinToString("\n").lines(),
+            10456,
+            { 10314 },
+        )?.first
+        assertEquals(sub.copy(windowToken = "abc10017", carPlusHostToken = "1234"), initial)
+
+        // A transient smaller-token Car+ overlay ("0100") must NOT churn carPlusHostToken while preferred "1234" stays visible.
+        val withTransient = carPlusMapWindow(
+            listOf(main, sub),
+            dockFocusedDisplay,
+            listOf(launcher, dock, transientOverlay, amapOnSub).joinToString("\n").lines(),
+            10456,
+            { 10314 },
+            preferredHostToken = "1234",
+        )?.first
+        assertEquals(sub.copy(windowToken = "abc10017", carPlusHostToken = "1234"), withTransient)
+
+        // Security: an unverified non-Car+ focused window is still rejected even when preferredHostToken is present.
+        val foreignFocus = """
+            Display: mDisplayId=10016
+            mCurrentFocus=null
+            InsetsSource type=ime visible=false
+            Display: mDisplayId=10017
+            mCurrentFocus=Window{9999 u0 com.evil.app/.Overlay}
+            InsetsSource type=ime visible=false
+        """.trimIndent().lines()
+        var rejectReason = ""
+        assertNull(
+            carPlusMapWindow(
+                listOf(main, sub),
+                foreignFocus,
+                listOf(launcher, dock, amapOnSub).joinToString("\n").lines(),
+                10456,
+                { 10314 },
+                preferredHostToken = "1234",
+            ) { rejectReason = it },
+        )
+        assertEquals("unverified_carplus_focus", rejectReason)
+    }
 }

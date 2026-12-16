@@ -5,10 +5,12 @@
 //! CarWith DATA is port 9440. Do not mix generic CarLife assumptions with this path.
 
 pub(crate) mod navigation;
+mod media_info;
 mod session;
 mod protocol_selection;
 use protocol_selection::RoundEnd;
 pub(crate) mod vehicle_gps;
+pub(crate) mod theme;
 mod log_sampling;
 mod video;
 pub(crate) mod microphone;
@@ -179,6 +181,7 @@ pub struct CarLifeConfig {
     pub navigation_updates: bool,
     pub microphone: Option<Arc<crate::mic_probe::ProbeControl>>,
     pub(crate) vehicle_gps: Option<Arc<vehicle_gps::PendingLocation>>,
+    pub(crate) theme: Option<theme::ThemeSource>,
     /// `HU_INFO` 里 required 的 `btaddress`（车机蓝牙 MAC）。
     pub bt_address: String,
     /// `HU_INFO` 里 required 的 `btname`（车机蓝牙名）。

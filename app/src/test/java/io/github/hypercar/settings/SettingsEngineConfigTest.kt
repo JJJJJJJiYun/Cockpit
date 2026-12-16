@@ -11,7 +11,7 @@ import org.junit.Test
 import java.lang.reflect.Proxy
 
 class SettingsEngineConfigTest {
-    @Test fun independentNavigationDefaultsOnAndRespectsSavedChoicesForEverySource() {
+    @Test fun independentNavigationDefaultsOffAndRespectsSavedChoicesForEverySource() {
         val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
         val original = prefs.get(SettingsStore)
         var enabled: Boolean? = null
@@ -30,7 +30,7 @@ class SettingsEngineConfigTest {
 
             for ((gateway, system) in listOf(false to false, true to false, true to true)) {
                 enabled = null
-                assertTrue(config(gateway, system))
+                assertFalse(config(gateway, system))
                 enabled = true
                 assertTrue(config(gateway, system))
                 enabled = false
@@ -99,8 +99,9 @@ class SettingsEngineConfigTest {
             assertEquals(60, bmwJson.getInt("fps"))
             assertEquals(2736, bmwJson.getInt("touch_display_w"))
             assertEquals(800, bmwJson.getInt("touch_display_h"))
-            assertEquals(100, bmwJson.getInt("mixed_nav_media_pct"))
-            assertEquals(45, bmwJson.getInt("mixed_nav_voice_pct"))
+            assertTrue(bmwJson.getBoolean("software_aac_encoder"))
+            assertFalse(bmwJson.has("mixed_nav_media_pct"))
+            assertFalse(bmwJson.has("mixed_nav_voice_pct"))
 
             val genericJson = JSONObject(SettingsStore.engineConfigJson(
                 "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity",

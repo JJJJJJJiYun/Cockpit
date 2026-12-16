@@ -232,7 +232,7 @@ impl ScreenSession {
             // This also publishes audio/app updates while video is awaiting screen ownership.
             let feedback = self.control.request("POST", "/command", &declaration, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await
                 .and_then(|response| {
-                    let business = bplist::parse(&response.body).ok().and_then(|v| v.get("status").and_then(Value::as_int));
+                    let business = bplist::parse_rtsp(&response.body).ok().and_then(|v| v.get("status").and_then(Value::as_int));
                     crate::emit_log(&format!("SCREEN-LIFECYCLE: modes feedback revision={revision} RTSP_status={} business_status={business:?}; receiver display unconfirmed", response.status()));
                     if response.status() != 200 || business.is_some_and(|s| s != 0) {
                         return Err("画面资源声明未被接受".into());
@@ -328,7 +328,7 @@ fn validate_screen_teardown(reply: &crate::rtsp::RtspMessage, uuid: &str) -> Res
     const STAGE: &str = "SCREEN_TEARDOWN";
     crate::resource_trace::validate_ack(STAGE, reply)?;
     if reply.body.is_empty() { return Ok(()); }
-    let body = bplist::parse(&reply.body).map_err(|_| format!("{STAGE} malformed response"))?;
+    let body = bplist::parse_rtsp(&reply.body).map_err(|_| format!("{STAGE} malformed response"))?;
     if let Some(streams) = body.get("streams") {
         let streams = streams.as_array().ok_or_else(|| format!("{STAGE} invalid streams"))?;
         for stream in streams {
@@ -419,7 +419,7 @@ pub(crate) mod tests {
                 head_unit_profile:if mbux { "mercedes_mbux" } else { "bmw_id85" }.into(),
                 bmw_box_bootstrap:!mbux,skip_bluetooth_handoff:false,cadillac_bluetooth_handoff:false,m2pro_bluetooth_handoff:false,m2pro_can_learn:false,denso_outback_hint:false,mbux_screen_bootstrap:mbux,id9_screen_bootstrap:false,nbt_audio_first:false,mbux_media_compat:false,desktop_receiver:false,width:1920,height:720,touch_display:None,touch_rect:None,
                 encoder_size:Arc::new(Mutex::new((1920,720))),touch_size:Arc::new(Mutex::new((1920,720))),
-                carwith_display:None,carwith_media_rate:None,carwith_stretch:false,system_carlife_source:false,screen_resource_lifecycle:true,pipeline:pipeline.clone(),
+                carwith_display:None,carlife_theme:None,bmw_disable_cluster_probe:false,carwith_media_rate:None,carwith_stretch:false,system_carlife_source:false,screen_resource_lifecycle:true,pipeline:pipeline.clone(),
             };
             let (commands,rx)=mpsc::channel(2);let (source,video_rx)=crate::video_queue::channel();
             let pump=tokio::spawn(video_pump(Arc::new(Notify::new()),Arc::new(Mutex::new(PumpStat::default())),true,pipeline,rx,video_rx,None,30,None,None));

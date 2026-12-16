@@ -368,6 +368,9 @@ object HyperCarRepo {
                          ConnectionDiagnostics.LinkObservation.WIFI_RADIO, baseline.detail)
                  }
                 RustCoreBridge.setListener(EngineEventListener(engineCallbacks, callbackOwner, object : RustCoreBridge.EventListener by rustListener {
+                    override fun onCarLifeMedia(json: String) {
+                        io.github.hypercar.iap2.Iap2NowPlayingSource.carLife.receive(callbackOwner, json, MusicBridge.state.value)
+                    }
                     override fun onState(state: String, detail: String) {
                         if (toyotaDiagnostics && sessionSockets === sockets && connectionAttemptId == attempt &&
                             state in setOf("connected", "failed", "ended", "error")) {
@@ -388,8 +391,9 @@ object HyperCarRepo {
                     }
 
                     override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
-                        receivedAtMillis: Long, eventChannel: Boolean): Boolean =
-                        io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel)
+                        receivedAtMillis: Long, eventChannel: Boolean, standalone: Boolean, replyGeneration: Long): Boolean =
+                        io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis,
+                            eventChannel, standalone, replyGeneration)
 
                     override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) {
                         hfpTrace?.bindIap2(id)
@@ -1676,16 +1680,73 @@ object HyperCarRepo {
         ) {
             kotlinx.coroutines.coroutineScope {
                 if (OplusDeviceBrand.isOplus() && carWithProvider == CarWithSourceProvider.Oppo) {
-                    // Run in parallel with runConnect so ColorOS `content call` (~1.2–3.8s) adds 0ms
-                    // to CarPlay connection startup; OppoQuickConnectGuard.lock + attempt ownership
-                    // serialize it cleanly against cancellation and disconnect restore.
-                    launch {
-                        try {
-                            oppoQuickConnectGuard.suspendIfEnabled(attempt, SettingsStore.oppoAutoPauseQuickConnect, ::log)
-                        } catch (c: kotlinx.coroutines.CancellationException) {
-                            throw c
-                        } catch (t: Throwable) {
-                            log("CARPLUS-QC: 暂停异常（忽略并继续连接）：${t.message}")
+                    if (SettingsStore.oppoAutoPauseQuickConnect) {
+                        // Trigger SpikeShell bind on the repo-level scope so pre-connect polling
+                        // timeout NEVER cancels SpikeShell.connect() (which would disconnect a
+                        // freshly bound UserService needed for both quick-connect and cluster map).
+                        if (ShizukuTools.isReady && !io.github.hypercar.spike.SpikeShell.isConnected()) {
+                            val appCtx = context.applicationContext
+                            scope.launch {
+                                try {
+                                    io.github.hypercar.spike.SpikeShell.connect(appCtx)
+                                } catch (c: kotlinx.coroutines.CancellationException) {
+                                    throw c
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                        // Pause Quick Connect BEFORE runConnect starts CarPlay/iAP2 handshake:
+                        // Poll up to 1.0s for SpikeShell to finish binding (without cancelling it),
+                        // then run fast UserService (<30ms) or shell fallback; cap total pre-connect
+                        // wait at 2.0s and let slow shell finish in the background.
+                        val qcJob = launch {
+                            try {
+                                if (ShizukuTools.isReady && !io.github.hypercar.spike.SpikeShell.isConnected()) {
+                                    val waitStart = SystemClock.elapsedRealtime()
+                                    while (!io.github.hypercar.spike.SpikeShell.isConnected() &&
+                                        SystemClock.elapsedRealtime() - waitStart < 1_000L
+                                    ) {
+                                        delay(50L)
+                                    }
+                                }
+                                oppoQuickConnectGuard.suspendIfEnabled(attempt, true, ::log)
+                            } catch (c: kotlinx.coroutines.CancellationException) {
+                                throw c
+                            } catch (t: Throwable) {
+                                log("CARPLUS-QC: 暂停异常（忽略并继续连接）：${t.message}")
+                            }
+                        }
+                        val qcWaitStartMs = SystemClock.elapsedRealtime()
+                        val completedBeforeConnect = kotlinx.coroutines.withTimeoutOrNull(2_000L) {
+                            qcJob.join()
+                            true
+                        } == true
+                        if (!completedBeforeConnect) {
+                            log("CARPLUS-QC: attempt=$attempt 握手前等待已达 2000ms，放行建连并在后台继续收尾（elapsedMs=${SystemClock.elapsedRealtime() - qcWaitStartMs}）")
+                        }
+                    } else if (SettingsStore.debugLogEnabled) {
+                        // Read-only UserService diagnostic when auto-pause is disabled.
+                        launch {
+                            try {
+                                val probeStartMs = SystemClock.elapsedRealtime()
+                                var usvcProbe = io.github.hypercar.spike.SpikeShell.probeOplusAppSetting(
+                                    OppoQuickConnectGuard.AUTH_OPLUS_APP,
+                                    OppoQuickConnectGuard.KEY_DOMESTIC_OAF,
+                                )
+                                while (usvcProbe == "unbound" && SystemClock.elapsedRealtime() - probeStartMs < 2_500L) {
+                                    delay(100L)
+                                    usvcProbe = io.github.hypercar.spike.SpikeShell.probeOplusAppSetting(
+                                        OppoQuickConnectGuard.AUTH_OPLUS_APP,
+                                        OppoQuickConnectGuard.KEY_DOMESTIC_OAF,
+                                    )
+                                }
+                                val waitedMs = SystemClock.elapsedRealtime() - probeStartMs
+                                log("CARPLUS-QC-USVC: waitMs=$waitedMs $usvcProbe")
+                            } catch (c: kotlinx.coroutines.CancellationException) {
+                                throw c
+                            } catch (t: Throwable) {
+                                log("CARPLUS-QC-USVC: err ${t.javaClass.simpleName}")
+                            }
                         }
                     }
                 }
@@ -5108,7 +5169,18 @@ object HyperCarRepo {
         retireCarPlusVideo("会话结束")
         val releasedAttempt = connectionAttemptId
         carPlusNightModeBridge.restoreIfNeeded(releasedAttempt, "会话结束")
-        scope.launch { oppoQuickConnectGuard.restoreIfNeeded(releasedAttempt, "会话结束", ::log) }
+        if (stopOrigin == "app_stop") {
+            scope.launch { oppoQuickConnectGuard.restoreIfNeeded(releasedAttempt, "用户断开", ::log) }
+        } else {
+            // Debounce non-manual disconnects by 12s so automatic reconnect retries do not
+            // bounce Quick Connect back on right before the next Bluetooth/CarPlay handshake.
+            scope.launch {
+                delay(12_000L)
+                oppoQuickConnectGuard.restoreIfNeeded(releasedAttempt, "会话结束（12s防抖）", ::log) {
+                    !sessionLive.get() && connectionAttemptId == releasedAttempt
+                }
+            }
+        }
         CarUiCaster.stopAsync(io.github.hypercar.navigation.AmapLinkNavigation::routeInProgress)
         io.github.hypercar.navigation.NavigationSources.clear()
         sessionSockets?.invalidate() // 阻止旧引擎继续创建/移交 socket，先于 nativeStop。
@@ -8064,11 +8136,15 @@ object HyperCarRepo {
             fun current() = scopeCurrent() && !activationPending()
             if (!current()) return null
             fun linkProperties() = context.getSystemService(ConnectivityManager::class.java)?.getLinkProperties(network)
-            fun hotspotHosts(): Set<String> {
-                val link = linkProperties() ?: return emptySet()
+            val allowDirect = discoveryProfile == HeadUnitProfiles.BMW_ID85.id
+            fun hotspotHosts(link: android.net.LinkProperties? = linkProperties()): Set<String> {
+                val props = link ?: return emptySet()
                 // Some NBT Evo networks publish the receiver as DNS without a usable default gateway.
-                val gateways = link.routes.filter { it.isDefaultRoute && it.hasGateway() }.mapNotNull { it.gateway }
-                return (gateways + link.dnsServers).mapNotNull { it.hostAddress }.toSet()
+                val gateways = props.routes.filter { it.isDefaultRoute && it.hasGateway() }.mapNotNull { it.gateway }
+                val hosts = (gateways + props.dnsServers).filterNot { allowDirect && it.isAnyLocalAddress }
+                    .mapNotNull { it.hostAddress }.toSet()
+                if (hosts.isNotEmpty() || !allowDirect) return hosts
+                return setOfNotNull(props.dhcpServerAddress?.takeUnless { it.isAnyLocalAddress }?.hostAddress)
             }
             fun gatewayEndpoint(): CarPlayEndpoint? {
                 if (requireActivation) return null
@@ -8076,14 +8152,19 @@ object HyperCarRepo {
                     ?.mapNotNull { it.gateway as? java.net.Inet4Address }?.firstOrNull() ?: return null
                 return LegacyWifiAirplayFallback.gatewayEndpoint(credentials, gateway, GATEWAY_FALLBACK_PORT)
             }
-            if (hotspotHosts().isEmpty() || !legacyWifiDiscovery.beginBrowse(binding, now, activationPending())) return null
+            // Wait until Android publishes LinkProperties with a usable interface name before
+            // spending the single mDNS browse slot; otherwise directIpv4Only would exit immediately.
+            val link = linkProperties()?.takeUnless { it.interfaceName.isNullOrBlank() } ?: return null
+            val hostsKnown = hotspotHosts(link).isNotEmpty()
+            if ((!hostsKnown && !allowDirect) || !legacyWifiDiscovery.beginBrowse(binding, now, activationPending())) return null
+            if (!hostsKnown) log("LEGACY-WIFI-MDNS: attempt=$diagnosticId 无网关、DNS 或 DHCP 地址，仅接受同一车机网络自报的 CarPlay 服务")
             log("LEGACY-WIFI-MDNS: attempt=$diagnosticId profile=$discoveryProfile network=#$network，0x5703 入网且邀请等待窗已过，发现本轮 CarPlay 服务")
             fun endpoint(service: AirplayServiceProbe.Endpoint) =
-                LegacyWifiAirplayFallback.endpoint(credentials, service, hotspotHosts())
+                LegacyWifiAirplayFallback.endpoint(credentials, service, hotspotHosts(), allowDirect && !hostsKnown)
             fun verify(candidate: CarPlayEndpoint) = verifyBoundAirplayEndpoint(context, candidate, network)?.singlePreferredHost()
             fun verifiedEndpoint(service: AirplayServiceProbe.Endpoint) = endpoint(service)?.let(::verify)
             val service = AirplayServiceProbe(context, ::log).browse(network, strictNetwork = true,
-                startQuery = ::current, continueQuery = ::current) { verifiedEndpoint(it) != null }
+                startQuery = ::current, continueQuery = ::current, directIpv4Only = !hostsKnown) { verifiedEndpoint(it) != null }
             val selected = autoConnectChanges.withLock {
                 if (!current()) return@withLock null
                 val mdns = service?.let(::verifiedEndpoint)
@@ -9288,6 +9369,7 @@ object HyperCarRepo {
         config.put("width", width).put("height", height)
             .put("carwith_cached_canvas", (cached != null || bmwOppoPreset) && !guarded)
             .put("carwith_cached_max_fps", cachedMaxFps)
+            .put("carlife_receiver_theme", CarLifeSourcePolicy.receiverTheme(sessionCarSource, provider))
             .put("carwith_recover_missing_first_frame", CarLifeSourcePolicy.recoverMissingFirstFrame(sessionCarSource, headUnitProfile, provider))
             .put("denso_outback_hint", outbackKey != null && validator != null)
             .put("carwith_navigation_enabled", carWithHudNavigationAllowed)

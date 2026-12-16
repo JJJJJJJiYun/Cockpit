@@ -52,9 +52,22 @@ internal class OppoQuickConnectGuard(
     private val debugLogEnabled: () -> Boolean = { SettingsStore.debugLogEnabled },
     private val worker: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val suspendTimeoutMs: Long = SUSPEND_TOTAL_TIMEOUT_MS,
+    private val userServiceGet: suspend (String, String) -> String = { authority, key ->
+        SpikeShell.probeOplusAppSetting(authority, key)
+    },
+    private val userServicePut: suspend (String, String, String) -> String = { authority, key, value ->
+        SpikeShell.setOplusAppSetting(authority, key, value)
+    },
 ) {
     internal data class SettingEntry(val namespace: String, val key: String, val originalValue: String) {
         fun serialize(): String = "$namespace|$key|$originalValue"
+    }
+
+    private data class ProbePlan(
+        val activeTargets: List<SettingEntry>,
+        val alreadyOffTargets: List<SettingEntry>,
+    ) {
+        val allRestoreTargets: List<SettingEntry> get() = activeTargets + alreadyOffTargets
     }
 
     private val lock = Mutex()
@@ -79,28 +92,39 @@ internal class OppoQuickConnectGuard(
                     return@withLock 0
                 }
                 val debug = debugLogEnabled()
-                val targets = probeTargets(debug, log)
-                if (targets.isEmpty()) return@withLock 0
+                val plan = probeTargets(debug, log)
+                val allBackup = plan.allRestoreTargets
+                if (allBackup.isEmpty()) return@withLock 0
                 currentCoroutineContext().ensureActive()
-                if (!writeBackup(serializeBackup(targets))) {
+                if (!writeBackup(serializeBackup(allBackup))) {
                     writeBackup(existing) // commit may have updated the in-memory preference
                     log("CARPLUS-QC: attempt=$attempt 备份提交失败，跳过暂停")
                     return@withLock 0
                 }
-                // Retain uncertain keys, but drop keys that were already off or changed by the user before put.
+                if (plan.activeTargets.isEmpty()) {
+                    val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+                    val summary = plan.alreadyOffTargets.joinToString { "${it.namespace}/${it.key}->${it.originalValue}" }
+                    log("CARPLUS-QC: attempt=$attempt 设备快连当前已关闭，已登记断连自动开启 [$summary] elapsedMs=$elapsedMs")
+                    return@withLock 0
+                }
+                val targets = plan.activeTargets
+                // Retain uncertain and already-off keys so disconnect always turns quick-connect back on;
+                // only drop keys with an unrecognized third value belonging to the user.
                 val outcome = change(targets, restore = false)
-                val ownedBackup = targets - outcome.alreadyTarget - outcome.userThirdValue
-                if (ownedBackup.size != targets.size) {
+                val ownedBackup = allBackup - outcome.userThirdValue
+                if (ownedBackup.size != allBackup.size) {
                     writeBackup(serializeBackup(ownedBackup))
                 }
                 val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
                 val summary = targets.joinToString {
                     "${it.namespace}/${it.key}:${it.originalValue}->${offValueFor(it.namespace, it.key, it.originalValue)}"
                 }
-                val errSuffix = if (!outcome.ok && outcome.errorSnippet.isNotEmpty()) " err=${outcome.errorSnippet}" else ""
+                val errSuffix = if ((!outcome.ok || outcome.changed.size < targets.size) && outcome.errorSnippet.isNotEmpty())
+                    " err=${outcome.errorSnippet}" else ""
                 log("CARPLUS-QC: attempt=$attempt 已确认暂停 ${outcome.changed.size}/${targets.size} 项 [$summary] " +
                     "code=${outcome.exitCode} elapsedMs=$elapsedMs" +
-                    (if (outcome.alreadyTarget.isNotEmpty()) "（已关闭=${outcome.alreadyTarget.size}）" else "") +
+                    (if (outcome.alreadyTarget.isNotEmpty()) "（已关闭=${outcome.alreadyTarget.size}，断连将自动开启）" else "") +
+                    (if (plan.alreadyOffTargets.isNotEmpty()) "（另登记已关闭项断连开启=${plan.alreadyOffTargets.size}）" else "") +
                     (if (outcome.userThirdValue.isNotEmpty()) "（用户改写=${outcome.userThirdValue.size}）" else "") +
                     errSuffix)
                 outcome.changed.size
@@ -117,36 +141,82 @@ internal class OppoQuickConnectGuard(
     }
 
     /**
-     * 优先探测国行 ColorOS 12–17 `AppSettingsProvider`（`key_settings_strengthen_service_oaf`）；
-     * 若明确返回 `0` 说明本机快连已关闭，直接短路退出，避免无意义的 `settings list`。
+     * 优先通过常驻 UID 2000 Shizuku UserService（`<20ms`）探测国行 ColorOS 12–17 `AppSettingsProvider`
+     * （`key_settings_strengthen_service_oaf`）；UserService 未绑定或失败时回退 Shell `content call`。
+     * 若返回 `0` 说明本机快连当前已关闭，仍短路跳过无意义的 `settings list`，但登记开启目标值以便断连自动打开。
      * 未命中时依次回退海外版 `secure/oaf_scan_disabled`（反向极性 `0`=开）及旧白名单。
      */
-    private suspend fun probeTargets(debug: Boolean, log: (String) -> Unit): List<SettingEntry> {
+    private suspend fun probeTargets(debug: Boolean, log: (String) -> Unit): ProbePlan {
+        val usvcStartNs = System.nanoTime()
+        val usvcNotes = mutableListOf<String>()
+        for ((ns, authority) in listOf(NS_OPLUS_APP_SECURE to AUTH_OPLUS_APP, NS_HEYTAP_APP_SECURE to AUTH_HEYTAP_APP)) {
+            val resp = userServiceGet(authority, KEY_DOMESTIC_OAF)
+            if (resp == "unbound") {
+                usvcNotes.add("unbound")
+                break
+            }
+            val normalized = parseUserServiceValue(resp)
+            if (normalized != null && isSafeKey(ns, KEY_DOMESTIC_OAF)) {
+                val usvcMs = (System.nanoTime() - usvcStartNs) / 1_000_000L
+                if (debug) log("CARPLUS-QC: 国行开关(usvc)=$ns/$KEY_DOMESTIC_OAF=$normalized elapsedMs=$usvcMs ($resp)")
+                return if (isActiveSwitchValue(ns, KEY_DOMESTIC_OAF, normalized)) {
+                    ProbePlan(activeTargets = listOf(SettingEntry(ns, KEY_DOMESTIC_OAF, normalized)), alreadyOffTargets = emptyList())
+                } else {
+                    val restoreValue = onValueFor(ns, KEY_DOMESTIC_OAF, normalized)
+                    if (restoreValue != null) {
+                        ProbePlan(
+                            activeTargets = emptyList(),
+                            alreadyOffTargets = listOf(SettingEntry(ns, KEY_DOMESTIC_OAF, restoreValue)),
+                        )
+                    } else {
+                        ProbePlan(emptyList(), emptyList())
+                    }
+                }
+            }
+            usvcNotes.add("$ns:${resp.take(90)}")
+        }
+        val usvcNote = usvcNotes.joinToString("; ").take(140)
+
         val appScript = """
+            export PATH="${'$'}PATH:/system/bin:/system_ext/bin"
+            probe_app() {
+                ns="${'$'}1"
+                uri="${'$'}2"
+                raw=$(content call --uri "${'$'}uri" --method GET_secure --arg $KEY_DOMESTIC_OAF)
+                rc=${'$'}?
+                ${parseBundleValueShell("raw", "val")}
+                if [ "${'$'}rc" -eq 0 ] && { [ "${'$'}val" = "0" ] || [ "${'$'}val" = "1" ]; }; then
+                    echo "${'$'}ns/$KEY_DOMESTIC_OAF=${'$'}val"
+                    exit 0
+                fi
+                snippet=$(printf '%s' "${'$'}raw" | tr '\r\n' ' ' | cut -c1-120)
+                if [ "${'$'}rc" -ne 0 ]; then
+                    echo "err:${'$'}ns:rc=${'$'}rc:${'$'}snippet"
+                else
+                    echo "miss:${'$'}ns:${'$'}snippet"
+                fi
+            }
             if command -v content >/dev/null 2>&1; then
-                for pair in "$NS_OPLUS_APP_SECURE|$URI_OPLUS_APP_SECURE" "$NS_HEYTAP_APP_SECURE|$URI_HEYTAP_APP_SECURE"; do
-                    ns=${'$'}{pair%%|*}
-                    uri=${'$'}{pair#*|}
-                    raw=$(content call --uri "${'$'}uri" --method GET_secure --arg $KEY_DOMESTIC_OAF 2>/dev/null)
-                    val=$(printf '%s\n' "${'$'}raw" | sed -n 's/.*value=\([^,}]*\).*/\1/p' | head -n 1)
-                    if [ "${'$'}val" = "0" ] || [ "${'$'}val" = "1" ]; then
-                        echo "${'$'}ns/$KEY_DOMESTIC_OAF=${'$'}val"
-                        exit 0
-                    fi
-                done
+                probe_app "$NS_OPLUS_APP_SECURE" "$URI_OPLUS_APP_SECURE"
+                probe_app "$NS_HEYTAP_APP_SECURE" "$URI_HEYTAP_APP_SECURE"
+            else
+                echo "err:no_content_bin:PATH=${'$'}PATH"
             fi
         """.trimIndent()
         val probeStartNs = System.nanoTime()
         val appResult = batch(appScript, shellSec = CONTENT_CALL_FAST_TIMEOUT_SEC, execMs = CONTENT_CALL_FAST_EXEC_MS)
         val probeMs = (System.nanoTime() - probeStartNs) / 1_000_000L
+        var domesticMissDetail = ""
+        val appStderr = appResult.err.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" | ").take(160)
         if (!appResult.ok) {
-            val err = appResult.err.lineSequence().firstOrNull()?.trim().orEmpty().take(120)
+            val err = appStderr.ifEmpty { appResult.out.lineSequence().firstOrNull()?.trim().orEmpty().take(160) }
             log("CARPLUS-QC: 国行开关探测失败 code=${appResult.code} elapsedMs=$probeMs" +
                 if (err.isNotEmpty()) " err=$err" else "")
         } else {
-            val domesticLine = appResult.out.lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.startsWith("$NS_OPLUS_APP_SECURE/") || it.startsWith("$NS_HEYTAP_APP_SECURE/") }
+            val lines = appResult.out.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+            val domesticLine = lines.firstOrNull {
+                it.startsWith("$NS_OPLUS_APP_SECURE/") || it.startsWith("$NS_HEYTAP_APP_SECURE/")
+            }
             if (domesticLine != null) {
                 val ns = domesticLine.substringBefore('/')
                 val kv = domesticLine.substringAfter('/')
@@ -155,12 +225,33 @@ internal class OppoQuickConnectGuard(
                 if (debug) log("CARPLUS-QC: 国行开关=$ns/$key=$value elapsedMs=$probeMs")
                 if (isSafeKey(ns, key)) {
                     return if (isActiveSwitchValue(ns, key, value)) {
-                        listOf(SettingEntry(ns, key, value))
+                        ProbePlan(activeTargets = listOf(SettingEntry(ns, key, value)), alreadyOffTargets = emptyList())
                     } else {
-                        log("CARPLUS-QC: 设备快连当前已关闭（$ns/$key=$value, elapsedMs=$probeMs），无需暂停")
-                        emptyList()
+                        val restoreValue = onValueFor(ns, key, value)
+                        if (restoreValue != null) {
+                            ProbePlan(
+                                activeTargets = emptyList(),
+                                alreadyOffTargets = listOf(SettingEntry(ns, key, restoreValue)),
+                            )
+                        } else {
+                            ProbePlan(emptyList(), emptyList())
+                        }
                     }
                 }
+            } else {
+                val errLines = lines.filter { it.startsWith("err:") }
+                if (errLines.isNotEmpty() || appStderr.isNotEmpty()) {
+                    val detailParts = buildList {
+                        if (errLines.isNotEmpty()) add("detail=${errLines.joinToString("; ").take(180)}")
+                        if (appStderr.isNotEmpty()) add("err=$appStderr")
+                    }.joinToString(" ")
+                    log("CARPLUS-QC: 国行开关探测异常 elapsedMs=$probeMs $detailParts")
+                }
+                domesticMissDetail = lines.filter { it.startsWith("miss:") }.joinToString("; ").take(160)
+                    .ifEmpty {
+                        val rawOut = appResult.out.replace('\n', '|').trim().take(120)
+                        "empty(code=${appResult.code},ms=$probeMs,outLen=${appResult.out.length},raw=${rawOut.ifEmpty { "<empty>" }})"
+                    }
             }
         }
 
@@ -169,7 +260,7 @@ internal class OppoQuickConnectGuard(
             """settings list $ns | grep -iE 'connect|discover|oaf_scan_disabled' | sed 's|^|$ns/|'"""
         }
         val result = batch(script, shellSec = SETTINGS_SHELL_TIMEOUT_SEC, execMs = SETTINGS_EXEC_TIMEOUT_MS)
-        if (!result.ok) return emptyList()
+        if (!result.ok) return ProbePlan(emptyList(), emptyList())
         val listedByNs = ALLOWED_SETTINGS_NAMESPACES.associateWith { ns ->
             result.out.lineSequence()
                 .filter { it.startsWith("$ns/") }
@@ -179,11 +270,16 @@ internal class OppoQuickConnectGuard(
             val candidates = ALLOWED_SETTINGS_NAMESPACES.flatMap { ns ->
                 scanDynamicCandidates(ns, listedByNs[ns].orEmpty())
             }
+            val domesticSuffix = if (domesticMissDetail.isNotEmpty()) " domestic=$domesticMissDetail" else ""
+            val usvcSuffix = if (usvcNote.isNotEmpty() && usvcNote != "unbound") " usvc=$usvcNote" else ""
             log("CARPLUS-QC: 候选=" + candidates.take(12).joinToString {
                 "${it.namespace}/${it.key}=${it.originalValue}"
-            })
+            } + domesticSuffix + usvcSuffix)
         }
-        return extractKnownActiveTargets(listedByNs)
+        val activeTargets = extractKnownActiveTargets(listedByNs)
+        val activeKeys = activeTargets.mapTo(mutableSetOf()) { it.namespace to it.key }
+        val alreadyOffTargets = extractKnownOffTargets(listedByNs).filterNot { (it.namespace to it.key) in activeKeys }
+        return ProbePlan(activeTargets = activeTargets, alreadyOffTargets = alreadyOffTargets)
     }
 
     suspend fun restoreIfNeeded(
@@ -214,7 +310,8 @@ internal class OppoQuickConnectGuard(
         val cleared = restored + outcome.userThirdValue
         if (cleared.isNotEmpty()) writeBackup(serializeBackup(entries - cleared))
         val summary = entries.joinToString { "${it.namespace}/${it.key}->${it.originalValue}" }
-        val errSuffix = if (!outcome.ok && outcome.errorSnippet.isNotEmpty()) " err=${outcome.errorSnippet}" else ""
+        val errSuffix = if ((!outcome.ok || restored.size < entries.size) && outcome.errorSnippet.isNotEmpty())
+            " err=${outcome.errorSnippet}" else ""
         log("CARPLUS-QC: attempt=$attempt 已确认恢复 ${restored.size}/${entries.size} 项 [$summary]（$reason）" +
             "code=${outcome.exitCode} elapsedMs=$elapsedMs" +
             (if (outcome.userThirdValue.isNotEmpty()) "，释放用户改写=${outcome.userThirdValue.size}" else "") +
@@ -242,36 +339,44 @@ internal class OppoQuickConnectGuard(
     // - already:$i : already equalled `to` before our write (user/system already toggled it)
     // - third:$i   : read a third value belonging to the user; leave untouched and release ownership
     private suspend fun change(entries: List<SettingEntry>, restore: Boolean): ChangeOutcome {
+        if (entries.isNotEmpty() && entries.all { appProviderAuthority(it.namespace) != null }) {
+            tryUserServiceChange(entries, restore)?.let { return it }
+        }
         val usesContentCall = entries.any { appProviderUri(it.namespace) != null }
-        val script = entries.mapIndexed { index, entry ->
+        val bodyScript = entries.mapIndexed { index, entry ->
             require(isSafeKey(entry.namespace, entry.key))
             val off = requireNotNull(offValueFor(entry.namespace, entry.key, entry.originalValue))
             val from = if (restore) off else entry.originalValue
             val to = if (restore) entry.originalValue else off
             val providerUri = appProviderUri(entry.namespace)
             if (providerUri != null && !restore) {
-                // Fast suspend path: probeTargets just confirmed `from` milliseconds ago and backup
-                // is already persisted. Skip redundant pre/post GET_secure ART VM spawns (~2.6s saved).
+                val toNorm = if (isTruthySwitch(to)) "1" else "0"
+                // Verified suspend path: AOSP `content` catches provider exceptions and can still exit 0,
+                // so always read back with GET_secure after PUT_secure to confirm the switch actually flipped.
                 """
-                    if content call --uri $providerUri --method PUT_secure --arg ${entry.key} --extra value:s:$to >/dev/null 2>&1; then
-                        echo changed:$index
+                    if content call --uri $providerUri --method PUT_secure --arg ${entry.key} --extra value:s:$to >/dev/null; then
+                        if raw2=$(content call --uri $providerUri --method GET_secure --arg ${entry.key}); then
+                            ${parseBundleValueShell("raw2", "value2")}
+                            if [ "${'$'}value2" = "$toNorm" ]; then echo changed:$index; fi
+                        fi
                     fi
                 """.trimIndent()
             } else if (providerUri != null) {
-                // Full verified restore path: check current value first to respect user manual edits,
-                // write original value, then read back to confirm before clearing backup.
+                val fromNorm = if (isTruthySwitch(from)) "1" else "0"
+                val toNorm = if (isTruthySwitch(to)) "1" else "0"
+                // Full verified restore path: normalize boolean aliases (true/false -> 1/0) so `false`
+                // is never misclassified as user-owned `third`; parse errors or `null` retain backup.
                 """
-                    if raw=$(content call --uri $providerUri --method GET_secure --arg ${entry.key} 2>/dev/null); then
-                        value=$(printf '%s\n' "${'$'}raw" | sed -n 's/.*value=\([^,}]*\).*/\1/p' | head -n 1)
-                        if [ "${'$'}value" = "$from" ]; then
-                            if content call --uri $providerUri --method PUT_secure --arg ${entry.key} --extra value:s:$to >/dev/null 2>&1; then
-                                if raw2=$(content call --uri $providerUri --method GET_secure --arg ${entry.key} 2>/dev/null); then
-                                    value2=$(printf '%s\n' "${'$'}raw2" | sed -n 's/.*value=\([^,}]*\).*/\1/p' | head -n 1)
-                                    if [ "${'$'}value2" = "$to" ]; then echo changed:$index; fi
+                    if raw=$(content call --uri $providerUri --method GET_secure --arg ${entry.key}); then
+                        ${parseBundleValueShell("raw", "value")}
+                        if [ "${'$'}value" = "$fromNorm" ]; then
+                            if content call --uri $providerUri --method PUT_secure --arg ${entry.key} --extra value:s:$to >/dev/null; then
+                                if raw2=$(content call --uri $providerUri --method GET_secure --arg ${entry.key}); then
+                                    ${parseBundleValueShell("raw2", "value2")}
+                                    if [ "${'$'}value2" = "$toNorm" ]; then echo changed:$index; fi
                                 fi
                             fi
-                        elif [ "${'$'}value" = "$to" ]; then echo already:$index
-                        elif [ -n "${'$'}value" ]; then echo third:$index
+                        elif [ "${'$'}value" = "$toNorm" ]; then echo already:$index
                         fi
                     fi
                 """.trimIndent()
@@ -289,9 +394,13 @@ internal class OppoQuickConnectGuard(
                 """.trimIndent()
             }
         }.joinToString("\n")
+        val script = if (usesContentCall) {
+            "export PATH=\"${'$'}PATH:/system/bin:/system_ext/bin\"\n$bodyScript"
+        } else {
+            bodyScript
+        }
         val (shellSec, execMs) = when {
-            usesContentCall && restore -> CONTENT_CALL_RESTORE_TIMEOUT_SEC to CONTENT_CALL_RESTORE_EXEC_MS
-            usesContentCall -> CONTENT_CALL_FAST_TIMEOUT_SEC to CONTENT_CALL_FAST_EXEC_MS
+            usesContentCall -> CONTENT_CALL_RESTORE_TIMEOUT_SEC to CONTENT_CALL_RESTORE_EXEC_MS
             else -> SETTINGS_SHELL_TIMEOUT_SEC to SETTINGS_EXEC_TIMEOUT_MS
         }
         val result = batch(script, shellSec = shellSec, execMs = execMs)
@@ -308,11 +417,46 @@ internal class OppoQuickConnectGuard(
         )
     }
 
+    /** Fast `<30ms` UserService path for ColorOS domestic AppSettingsProvider; returns null to fall back to shell. */
+    private suspend fun tryUserServiceChange(entries: List<SettingEntry>, restore: Boolean): ChangeOutcome? {
+        val changed = mutableSetOf<SettingEntry>()
+        val already = mutableSetOf<SettingEntry>()
+        for (entry in entries) {
+            require(isSafeKey(entry.namespace, entry.key))
+            val authority = appProviderAuthority(entry.namespace) ?: return null
+            val off = requireNotNull(offValueFor(entry.namespace, entry.key, entry.originalValue))
+            val from = if (restore) off else entry.originalValue
+            val to = if (restore) entry.originalValue else off
+            val fromNorm = if (isTruthySwitch(from)) "1" else "0"
+            val toNorm = if (isTruthySwitch(to)) "1" else "0"
+            if (restore) {
+                val currentResp = userServiceGet(authority, entry.key)
+                val currentNorm = parseUserServiceValue(currentResp) ?: return null
+                when (currentNorm) {
+                    toNorm -> already.add(entry)
+                    fromNorm -> {
+                        val putResp = userServicePut(authority, entry.key, toNorm)
+                        if (parseUserServiceValue(putResp) != toNorm) return null
+                        changed.add(entry)
+                    }
+                    else -> return null
+                }
+            } else {
+                val putResp = userServicePut(authority, entry.key, toNorm)
+                if (parseUserServiceValue(putResp) != toNorm) return null
+                changed.add(entry)
+            }
+        }
+        return ChangeOutcome(changed = changed, alreadyTarget = already, userThirdValue = emptySet(), ok = true, exitCode = 0)
+    }
+
     companion object {
         internal const val NS_OPLUS_APP_SECURE = "oplus_app_secure"
         internal const val NS_HEYTAP_APP_SECURE = "heytap_app_secure"
-        internal const val URI_OPLUS_APP_SECURE = "content://com.oplus.appplatform.settings/secure"
-        internal const val URI_HEYTAP_APP_SECURE = "content://com.heytap.appplatform.settings/secure"
+        internal const val AUTH_OPLUS_APP = "com.oplus.appplatform.settings"
+        internal const val AUTH_HEYTAP_APP = "com.heytap.appplatform.settings"
+        internal const val URI_OPLUS_APP_SECURE = "content://$AUTH_OPLUS_APP/secure"
+        internal const val URI_HEYTAP_APP_SECURE = "content://$AUTH_HEYTAP_APP/secure"
         internal const val KEY_DOMESTIC_OAF = "key_settings_strengthen_service_oaf"
         internal const val KEY_EXPORT_OAF_DISABLED = "oaf_scan_disabled"
 
@@ -322,7 +466,16 @@ internal class OppoQuickConnectGuard(
         internal const val CONTENT_CALL_FAST_EXEC_MS = 5_500L
         internal const val CONTENT_CALL_RESTORE_TIMEOUT_SEC = 8
         internal const val CONTENT_CALL_RESTORE_EXEC_MS = 8_500L
-        internal const val SUSPEND_TOTAL_TIMEOUT_MS = 10_000L
+        internal const val SUSPEND_TOTAL_TIMEOUT_MS = 16_000L
+
+        /**
+         * POSIX BRE `sed` extractor that only reads standalone `value=` inside a complete, flat,
+         * closed `Result: Bundle[{...}]` line (stripping outer delimiters, rejecting ANY residual
+         * `{`/`}`/`[`/`]` to block nested maps/bundles/concatenations, rejecting duplicate `value=`,
+         * and matching comma-delimited `,value=...,`) and normalizes `true`/`false` to `1`/`0`.
+         */
+        private fun parseBundleValueShell(rawVar: String, outVar: String): String =
+            """$outVar=$(printf '%s\n' "${'$'}$rawVar" | tr -d '\r' | sed -n '/^Result: Bundle\[{.*}]${'$'}/{ s/^Result: Bundle\[{//; s/}]${'$'}//; /[{}]/d; /[][]/d; s/^/,/; s/${'$'}/,/; s/, /,/g; /,value=.*,value=/d; s/.*,\(value=\)\([^,]*\),.*/\2/p; }' | head -n 1); case "${'$'}$outVar" in true|TRUE) $outVar=1 ;; false|FALSE) $outVar=0 ;; esac"""
 
         private val ALLOWED_SETTINGS_NAMESPACES = listOf("secure", "global", "system")
         private val SAFE_KEY_REGEX = Regex("^[a-zA-Z0-9._-]+$")
@@ -354,10 +507,29 @@ internal class OppoQuickConnectGuard(
             "global" to "coloros_quick_connect_enable",
         )
 
+        internal fun appProviderAuthority(namespace: String): String? = when (namespace) {
+            NS_OPLUS_APP_SECURE -> AUTH_OPLUS_APP
+            NS_HEYTAP_APP_SECURE -> AUTH_HEYTAP_APP
+            else -> null
+        }
+
         internal fun appProviderUri(namespace: String): String? = when (namespace) {
             NS_OPLUS_APP_SECURE -> URI_OPLUS_APP_SECURE
             NS_HEYTAP_APP_SECURE -> URI_HEYTAP_APP_SECURE
             else -> null
+        }
+
+        internal fun parseUserServiceValue(response: String): String? {
+            if (!response.startsWith("ok ")) return null
+            val marker = " value="
+            val idx = response.lastIndexOf(marker)
+            if (idx < 0) return null
+            val raw = response.substring(idx + marker.length).substringBefore(' ').trim()
+            return when {
+                raw == "1" || raw.equals("true", ignoreCase = true) -> "1"
+                raw == "0" || raw.equals("false", ignoreCase = true) -> "0"
+                else -> null
+            }
         }
 
         internal fun isInvertedSwitch(namespace: String, key: String): Boolean =
@@ -380,6 +552,16 @@ internal class OppoQuickConnectGuard(
 
         internal fun isAllowedSwitchValue(value: String): Boolean =
             isFalsySwitch(value) || isTruthySwitch(value)
+
+        internal fun onValueFor(namespace: String, key: String, sampleValue: String): String? {
+            if (!isAllowedSwitchValue(sampleValue)) return null
+            val numeric = sampleValue == "0" || sampleValue == "1"
+            return if (isInvertedSwitch(namespace, key)) {
+                if (numeric) "0" else "false"
+            } else {
+                if (numeric) "1" else "true"
+            }
+        }
 
         internal fun offValueFor(namespace: String, key: String, originalValue: String): String? =
             if (isInvertedSwitch(namespace, key)) {
@@ -425,6 +607,26 @@ internal class OppoQuickConnectGuard(
                     val value = rawLine.substring(sep + 1).trim()
                     if (isSafeKey(ns, key) && isActiveSwitchValue(ns, key, value)) {
                         found.add(SettingEntry(ns, key, value))
+                    }
+                }
+            }
+            return found.distinctBy { it.namespace to it.key }
+        }
+
+        internal fun extractKnownOffTargets(listedByNamespace: Map<String, String>): List<SettingEntry> {
+            val found = mutableListOf<SettingEntry>()
+            for ((ns, output) in listedByNamespace) {
+                if (ns !in ALLOWED_SETTINGS_NAMESPACES) continue
+                for (rawLine in output.lineSequence()) {
+                    val sep = rawLine.indexOf('=')
+                    if (sep <= 0) continue
+                    val key = rawLine.substring(0, sep).trim()
+                    val value = rawLine.substring(sep + 1).trim()
+                    // Only register already-off restore for verified real switches (Export oaf_scan_disabled);
+                    // domestic AppSettingsProvider keys are already handled in probeTargets.
+                    if (ns == "secure" && key == KEY_EXPORT_OAF_DISABLED && isSafeKey(ns, key) && !isActiveSwitchValue(ns, key, value)) {
+                        val restoreValue = onValueFor(ns, key, value) ?: continue
+                        found.add(SettingEntry(ns, key, restoreValue))
                     }
                 }
             }

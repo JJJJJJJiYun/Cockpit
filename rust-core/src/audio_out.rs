@@ -32,7 +32,7 @@ mod aac_worker;
 pub(crate) use buffered::tests::{accept_start, control_pair, control_pair_with_player_flush_policy};
 use crate::timing::ntp_be;
 use std::collections::VecDeque;
-use std::sync::{Arc, atomic::{AtomicU32, AtomicU64, Ordering}};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
 
@@ -251,31 +251,6 @@ pub(crate) struct MainAudioMix<'a> {
     pub navigation_levels: Option<(&'a mut crate::audio_levels::NavigationMediaLevels, usize)>,
 }
 
-/** Phone-side mixed navigation balance (live-adjustable without reconnect). */
-pub const DEFAULT_MIXED_NAV_MEDIA_PCT: u32 = 100;
-pub const DEFAULT_MIXED_NAV_VOICE_PCT: u32 = 45;
-const fn pack_mixed_nav_balance(media_pct: u32, nav_pct: u32) -> u32 {
-    ((media_pct & 0xffff) << 16) | (nav_pct & 0xffff)
-}
-static MIXED_NAV_BALANCE_PACKED: AtomicU32 = AtomicU32::new(
-    pack_mixed_nav_balance(DEFAULT_MIXED_NAV_MEDIA_PCT, DEFAULT_MIXED_NAV_VOICE_PCT),
-);
-
-pub(crate) fn clamp_mixed_navigation_balance(media_pct: u32, nav_pct: u32) -> (u32, u32) {
-    (media_pct.clamp(30, 100), nav_pct.clamp(15, 100))
-}
-
-pub(crate) fn set_mixed_navigation_balance(media_pct: u32, nav_pct: u32) {
-    let (media, nav) = clamp_mixed_navigation_balance(media_pct, nav_pct);
-    MIXED_NAV_BALANCE_PACKED.store(pack_mixed_nav_balance(media, nav), Ordering::Relaxed);
-}
-
-pub(crate) fn mixed_navigation_gains() -> (f32, f32) {
-    let packed = MIXED_NAV_BALANCE_PACKED.load(Ordering::Relaxed);
-    let (media, nav) = clamp_mixed_navigation_balance(packed >> 16, packed & 0xffff);
-    (media as f32 / 100.0, nav as f32 / 100.0)
-}
-
 impl MainAudioMix<'_> {
     fn sample_with_nav_gain(&self, index: usize, nav_gain: f32) -> i32 {
         let nav = self.navigation.get(index).copied().unwrap_or(0);
@@ -377,6 +352,7 @@ pub struct AudioOut {
     nbt_synced_generation: Option<u64>,
     pub(crate) realtime_flush_enabled: bool,
     pub(crate) main_playback_generation: Option<u64>,
+    pub(crate) main_media_epoch: u64,
     media_timestamp_floor: Option<u32>,
     realtime_flush_cut: Option<crate::realtime_flush::Cut>,
     realtime_flush_resync: Option<crate::realtime_flush::Cut>,
@@ -426,6 +402,9 @@ pub struct AudioOut {
     pub(crate) aac_queue_dropped_frames: u64,
     opus: Option<crate::opus_encode::OpusEncoder>,
     speech_pcm: bool,
+    // Position of the next type 101 PCM sample within a 48 kHz source frame,
+    // expressed in units of 1 / sample_rate. No audio is retained between prompts.
+    navigation_pcm_phase: Option<u32>,
     pub(crate) navigation_eld: Option<crate::navigation_eld::NavigationEncoder>,
     aac_needs_reset: bool,
     sample_rate: u32,
@@ -468,6 +447,7 @@ impl AudioOut {
             nbt_synced_generation: None,
             realtime_flush_enabled: false,
             main_playback_generation: None,
+            main_media_epoch: 0,
             media_timestamp_floor: None,
             realtime_flush_cut: None,
             realtime_flush_resync: None,
@@ -509,6 +489,7 @@ impl AudioOut {
             aac_queue_dropped_frames: 0,
             opus: None,
             speech_pcm: false,
+            navigation_pcm_phase: None,
             navigation_eld: None,
             aac_needs_reset: false,
             sample_rate: 48000,
@@ -578,6 +559,12 @@ impl AudioOut {
     pub(crate) fn install_speech_pcm(&mut self) {
         self.sample_rate = 24_000;
         self.speech_pcm = true;
+    }
+    pub(crate) fn install_navigation_pcm(&mut self, rate: u32) {
+        debug_assert_eq!(self.pt, 101);
+        debug_assert!(matches!(rate, 48_000 | 44_100));
+        self.sample_rate = rate;
+        self.navigation_pcm_phase = Some(0);
     }
     pub(crate) fn set_resend_active(&self, active: bool) {
         if let Some(observer) = &self.control_observer { observer.set_resend_active(active); }
@@ -789,7 +776,7 @@ impl AudioOut {
     }
 
     fn is_aac(&self) -> bool { matches!(self.pt, 102 | 103) && self.opus.is_none() }
-    pub fn codec_name(&self) -> &'static str { if self.opus.is_some() { "OPUS" } else if self.navigation_eld.is_some() { "AAC-ELD" } else if self.is_aac() { "AAC" } else if self.pt==100 { "PCM" } else { "" } }
+    pub fn codec_name(&self) -> &'static str { if self.opus.is_some() { "OPUS" } else if self.navigation_eld.is_some() { "AAC-ELD" } else if self.is_aac() { "AAC" } else if self.pt==100 || self.navigation_pcm_phase.is_some() { "PCM" } else { "" } }
     pub fn payload_bytes_sent(&self) -> u64 {
         match &self.transport {
             AudioTransport::Buffered(link) => link.payload_bytes,
@@ -966,10 +953,60 @@ impl AudioOut {
         true
     }
 
+    // Input queues are always 48 kHz stereo. At 44.1 kHz a 352-sample packet
+    // consumes 383 or 384 frames. Count by samples, even when skipping late ticks.
+    pub(crate) fn aux_source_frames(&self, packets: u64) -> u64 {
+        let phase = u128::from(self.navigation_pcm_phase.unwrap_or(0));
+        ((phase + u128::from(packets) * self.samples_per_packet() as u128 * 48_000)
+            / u128::from(self.sample_rate)) as u64
+    }
+
+    pub(crate) fn take_aux_frame(&self, queue: &mut VecDeque<i16>) -> Vec<i16> {
+        if queue.is_empty() { return Vec::new(); }
+        let count = (self.aux_source_frames(1) as usize * CHANNELS).min(queue.len());
+        let lookahead = self.navigation_pcm_phase.is_some() && self.sample_rate != 48_000;
+        let mut frame = Vec::with_capacity(count + if lookahead { CHANNELS } else { 0 });
+        frame.extend(queue.drain(..count));
+        if lookahead {
+            // Interpolate across packet boundaries, without consuming the next frame twice.
+            frame.extend(queue.iter().take(CHANNELS).copied());
+        }
+        frame
+    }
+
+    pub(crate) fn skip_aux_packets(&mut self, packets: u64) {
+        let samples = packets * self.samples_per_packet() as u64;
+        if let Some(phase) = &mut self.navigation_pcm_phase {
+            *phase = ((u128::from(*phase) + u128::from(samples) * 48_000) % u128::from(self.sample_rate)) as u32;
+        }
+        self.skip_source_frames(if self.opus.is_some() { self.aux_source_frames(packets) } else { samples });
+    }
+
     pub(crate) async fn send_aux_pcm(&mut self, frames: &mut Vec<i16>) -> std::io::Result<()> {
         if let Some(eld) = self.navigation_eld.as_mut() {
             let au = eld.encode(frames)?;
             self.send_payload(&au, crate::call_aac_eld::SAMPLES_PER_AU as u32, None).await
+        } else if let Some(phase) = &mut self.navigation_pcm_phase {
+            let stereo_sum = |index: usize| {
+                let start = index * CHANNELS;
+                frames.get(start..start + CHANNELS).map_or(0, |pair| i64::from(pair[0]) + i64::from(pair[1]))
+            };
+            let rate = self.sample_rate;
+            let mut payload = [0; SAMPLES_PER_PACKET * 2];
+            for sample in payload.chunks_exact_mut(2) {
+                let index = (*phase / rate) as usize;
+                let fraction = *phase % rate;
+                let sum = if fraction == 0 {
+                    stereo_sum(index) / 2
+                } else {
+                    (stereo_sum(index) * i64::from(rate - fraction) + stereo_sum(index + 1) * i64::from(fraction))
+                        / (2 * i64::from(rate))
+                };
+                sample.copy_from_slice(&(sum as i16).to_be_bytes());
+                *phase += 48_000;
+            }
+            *phase %= rate;
+            self.send_payload(&payload, SAMPLES_PER_PACKET as u32, None).await
         } else if self.speech_pcm {
             let samples = self.samples_per_packet();
             // Each 24 kHz mono sample covers two stereo frames from the 48 kHz mixer.
@@ -1555,10 +1592,9 @@ impl AudioOut {
             ts: self.aac_input_ts,
             recover_until: if self.pt == 102 { recover_until } else { None },
             // Queue age is separate from the existing catch-up block deadline.
-            // 280ms matches BMW MGU-77's ~214ms negotiated buffer + ColorOS app-switch scheduling
-            // headroom (实测 100–201ms wakeLateMs), preventing spurious MediaCodec AAC restarts
-            // and RTSP FLUSH audio cutouts when switching apps.
-            live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + Duration::from_millis(280)),
+            // 350ms pairs with QUEUED_BLOCKS=32 (~235ms) and in-process software AAC
+            // to absorb ColorOS scheduling jitter without accumulating excessive latency.
+            live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + Duration::from_millis(350)),
             schedule: current_due.filter(|_| self.pt == 102 &&
                 (self.scheduled_main_clock || self.nbt_synced_generation.is_some())).map(|due| {
                 let blocks = if recover_until.is_some() {
@@ -1574,7 +1610,8 @@ impl AudioOut {
             auxiliary,
             media_fade: None,
         };
-        let accepted = self.aac_worker.as_ref().unwrap().submit_mixed(generation, frames, timing, worker_mix)?;
+        let accepted = self.aac_worker.as_ref().unwrap()
+            .submit_mixed(generation, frames, timing, worker_mix, Some(self.main_media_epoch))?;
         if self.pt == 102 {
             if accepted && submitted_splice { self.rejected_aac_splice = None; }
             if accepted && carries_recovery_fade {
@@ -1871,6 +1908,48 @@ impl AudioOut {
 mod opus_output_tests {
     use super::*;
     use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    #[tokio::test]
+    async fn navigation_pcm_downmix_resampling_and_skips_keep_the_declared_rtp_clock() {
+        for rate in [48_000u32, 44_100] {
+            let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            data.connect(receiver.local_addr().unwrap()).await.unwrap();
+            let key = [3; 32];
+            let mut output = AudioOut::new(data, None, key, 101);
+            output.install_navigation_pcm(rate);
+            assert_eq!(output.codec_name(), "PCM");
+            assert_eq!(output.samples_per_packet(), 352);
+            assert_eq!(output.sample_rate(), rate);
+            let mut queue = (0i16..5000).flat_map(|n| [n - 1000, n + 1000]).collect::<VecDeque<_>>();
+            for (seq, slot) in [(0, 0), (1, 1), (2, 2), (3, 6)] {
+                if slot == 6 {
+                    queue.drain(..output.aux_source_frames(3) as usize * 2);
+                    output.skip_aux_packets(3);
+                }
+                let mut frame = output.take_aux_frame(&mut queue);
+                output.send_aux_pcm(&mut frame).await.unwrap();
+                let mut packet = [0; 1024];
+                let n = tokio::time::timeout(Duration::from_secs(1), receiver.recv(&mut packet)).await.unwrap().unwrap();
+                assert_eq!(packet[1] & 127, 101);
+                assert_eq!(packet[1] >> 7, u8::from(slot == 0 || slot == 6));
+                assert_eq!(u32::from_be_bytes(packet[4..8].try_into().unwrap()), slot * 352);
+                let plain = crate::crypto::chacha_open(&key, &nonce64(seq), &packet[12..n-8], &packet[4..12]).unwrap();
+                assert_eq!(plain.len(), 704);
+                for (index, sample) in plain.chunks_exact(2).enumerate() {
+                    let expected = (slot * 352 + index as u32) * 48_000 / rate;
+                    assert_eq!(i16::from_be_bytes(sample.try_into().unwrap()), expected as i16);
+                }
+                assert_eq!(queue.len() / 2, 5000 - ((slot + 1) * 352 * 48_000 / rate) as usize);
+            }
+            let remaining = 147 - 7;
+            assert_eq!(5000 - queue.len() / 2 + output.aux_source_frames(remaining) as usize,
+                147 * 352 * 48_000 / rate as usize);
+            output.skip_aux_packets(remaining);
+            assert_eq!(output.next_rtp_timestamp(), 147 * 352);
+            assert_eq!(output.navigation_pcm_phase, Some(0));
+        }
+    }
+
     #[tokio::test]
     async fn opus_rtp_uses_negotiated_rate_spf_payload_type_aead_and_sync() {
         for (rate,frames,pt) in [(24000,480,100),(48000,960,101)] {
@@ -3896,28 +3975,5 @@ mod ownership_tests {
         assert_eq!(received,payload.len()+12+16+8);
         assert_eq!(audio.payload_bytes_sent(),32);
         assert_eq!(audio.packets_sent(),1);
-    }
-
-    #[test]
-    fn mixed_navigation_balance_scales_nav_only_and_clamps_bounds() {
-        let mut nav = VecDeque::from([10_000i16, -20_000]);
-        let mut speech = VecDeque::from([3_000i16, 4_000]);
-        let mix = MainAudioMix {
-            navigation: &mut nav,
-            speech: Some(&mut speech),
-            media_gain: 1.0,
-            media_splice_gains: &[],
-            navigation_levels: None,
-        };
-        assert_eq!(mix.sample_with_nav_gain(0, 0.45), 4_500 + 3_000);
-        assert_eq!(mix.sample_with_nav_gain(1, 0.45), -9_000 + 4_000);
-        assert_eq!(mix.sample_with_nav_gain(0, 1.0), 10_000 + 3_000);
-
-        assert_eq!(clamp_mixed_navigation_balance(10, 5), (30, 15));
-        assert_eq!(clamp_mixed_navigation_balance(150, 200), (100, 100));
-        assert_eq!(
-            clamp_mixed_navigation_balance(DEFAULT_MIXED_NAV_MEDIA_PCT, DEFAULT_MIXED_NAV_VOICE_PCT),
-            (100, 45),
-        );
     }
 }

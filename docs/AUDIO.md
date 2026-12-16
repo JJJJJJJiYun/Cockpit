@@ -4,6 +4,8 @@
 
 各档案共用 `/info.audioFormats` 的用途匹配规则。先按流类型分别选择表中最靠前、车机有声明的用途，再在这一组记录内检查编码、采样率、收发方向和封包。省略 `audioType` 的记录归入 `compatibility`，空字符串、错误类型和无关用途不参与匹配。
 
+请求的用途优先精确匹配，其次接受仅 ASCII 大小写不同的写法，再按表中顺序回退。SETUP 继续使用标准用途名称。车机将输出延迟 `outputLatencyMicros` 或反馈 `sampleTime` 编为 plist 实数时，只接受范围内的整值，流 ID 的校验规则保持不变。
+
 | 用途 | 流类型 | 声明匹配顺序 | SETUP 发送的用途 |
 |---|---|---|---|
 | 音乐 | 100、102、103 | `media` → `default` → `compatibility` | `media` |
@@ -74,11 +76,11 @@ BMW ID8.5 的 MGU 接收端没有返回通话控制端口时，继续桥接通�
 
 实时主媒体 PCM 的当前包遇到 EAGAIN 或 ENOBUFS 时，在当前节拍内最多等 2 ms，预留 1 ms 给下一拍。等待期间不持有音频归属锁，恢复可写后重新检查期限和归属代次，再尝试一次原密文。仍然受阻时沿用原有单包补发策略。补拍、NBT 归还首包、通话和独立辅助流不走这次等待。`AUDIO-UDP-RETRY` 的 `liveBlocked` 和 `liveRecovered` 分别统计本拍首次受阻和本拍成功补发的包数。
 
-主音频泵使用专用线程 `hypercar-audio`，AAC 编码交给 `hypercar-aac`。编码输入和完成队列各有八项上限，实时 AAC 每个混音节拍最多发一个已完成的 AU。实时 AAC 普通 PCM 输入和 AU 按最早源节拍设 280 ms 的队列时效（BMW 特供版对齐 MGU-77 ~214 ms 缓冲与 ColorOS 切 App 抖动余量；通用基线为 100 ms），type102 补拍窗口对应为 240 ms（`AAC_RECOVERY_DEADLINE`），到期分别在编码前和发送前淘汰。type102 请求 Android 实时编码优先级，配置失败时重试原格式。若已正常出帧的编码器积压不超过六个 AU（`CATCH_UP_MAX_SUBMITTED`）且播放代次一致，允许再提交一次完整输入，取回已完成的输出，过期 AU 仍按原时限淘汰。若旧输入仍未排出，下一次完整输入触发重建，保留新 AU 及剩余半帧的原时间戳。连续三个有效 AU 结束恢复状态。如果编码器已继续输出但连续三个 AU 依然过了实时队列时限，或重建后冷却结束仍持续零输出，且旧输入仍积压，可以在距上次重建至少一秒后用新 AU 再次恢复。恢复期间按实际采样率限制待编码 AU 数量。编码前淘汰和编码后过期都会触发下一轮可混音媒体的 5 ms 淡入。带淡入起点的 AU 被丢弃时，下一次混音重新应用淡入。编码输入队列满时累计 `aac_queue_dropped_frames` 并推进采样时钟，音频资源转交后淘汰上一次授权的输入和结果。测试时可用 `AUDIO-THREAD` 和 `AUDIO-PACING` 的线程 ID 核对混音、发包与编码是否已分开。
+主音频泵使用专用线程 `hypercar-audio`（请求提升至 `nice=-19`，回退梯队 `-19/-16/-12`），AAC 编码交给 `hypercar-aac`（同梯队），核心 Tokio I/O 线程 `hypercar-core` 请求提权至 `nice=-10`（回退梯队 `-10/-6/-4`，实际生效值以 `AUDIO-THREAD`/`AUDIO-SCHED` 回读为准），防止切 App 时 CarLife TCP 读通道被饿死。实时/缓冲 AAC-LC 优先使用进程内纯 Rust `oxideav-aac` 软编（48/44.1 kHz 立体声 1024 采样 256 kbps 裸访问单元，零跨进程 MediaCodec IPC，支持设置页一键回退系统 NDK MediaCodec）。编码输入和完成队列各有 32 项上限（约 235 ms 混音节拍），实时 AAC 每个混音节拍最多发一个已完成的 AU。实时 AAC 普通 PCM 输入和 AU 按最早源节拍设 350 ms 的队列时效，type102 补拍窗口（`AAC_RECOVERY_DEADLINE`）与混音入口时效（`REALTIME_MEDIA_INGRESS_MAX_AGE`）对应对齐为 320 ms；当稳态下 `media_mix` 持续超过 240 ms 满 1.5 秒时，主动收敛回 120 ms 并施加 5 ms 平滑淡入以防止故障后长期多压延迟。type102 使用 MediaCodec 时请求 Android 实时编码优先级，配置失败时重试原格式。若已正常出帧的编码器积压不超过十个 AU（`CATCH_UP_MAX_SUBMITTED`）且播放代次一致，允许再提交一次完整输入，取回已完成的输出，过期 AU 仍按原时限淘汰。若旧输入仍未排出，下一次完整输入触发重建，保留新 AU 及剩余半帧的原时间戳。连续三个有效 AU 结束恢复状态。如果编码器已继续输出但连续三个 AU 依然过了实时队列时限，或重建后冷却结束仍持续零输出，且旧输入仍积压，可以在距上次重建至少一秒后用新 AU 再次恢复。恢复期间按实际采样率限制待编码 AU 数量。编码前淘汰和编码后过期都会触发下一轮可混音媒体的 5 ms 淡入。带淡入起点的 AU 被丢弃时，下一次混音重新应用淡入。编码输入队列满时累计 `aac_queue_dropped_frames` 并推进采样时钟，音频资源转交后淘汰上一次授权的输入和结果。测试时可用 `AUDIO-THREAD`、`AUDIO-SCHED`（同时含 `hypercar-audio` 与 `hypercar-aac`）和 `AUDIO-PACING` 核对调度、队列深度与编码表现。
 
 `AAC-LEVEL` 中的 `maxNormalCallUs` 和 `maxRecoveryCallUs` 分别记录窗口内普通调用、因积压重建编码器的调用的最长耗时，单位为微秒。后者包含重建及首次编码，两个值都包含线程等待时间。
 
-实时 PCM/type100 和 AAC/type102 每次最多追回八个完整的 352 帧块，并为当前拍保留样本。每个补拍块按原定时刻计算 60 ms 截止时间，写入 UDP 前再检查一次。队列不足时优先保留当前块，长停顿后只把短队列中新收到的样本用于恢复。AAC 组帧时裁掉过期的前缀，对夹在有效样本之间的过期区间补静音。已编码的 1024 帧 AU 若包含过期块则整体丢弃，后续 AU 保留各自的 RTP 时间戳。车机可有自己的播放截止时间。`recovered_source_frames` 统计纳入恢复的源帧，`expired_media_frames` 和 `expired_aac_frames` 分别统计淘汰的 PCM 和丢弃的已编码 AAC 帧。
+实时 PCM/type100 和 AAC/type102 每次最多追回八个完整的 352 帧块，并为当前拍保留样本。实时 PCM/type100 每个补拍块按原定时刻计算 60 ms 截止时间，写入 UDP 前再检查一次；实时 AAC/type102 的补拍与入口截止时间对齐为 320 ms（`AAC_RECOVERY_DEADLINE` / `REALTIME_MEDIA_INGRESS_MAX_AGE`），编码队列整体时效为 350 ms（`live_until`）。队列不足时优先保留当前块，长停顿后只把短队列中新收到的样本用于恢复。AAC 组帧时裁掉过期的前缀，对夹在有效样本之间的过期区间补静音；软编 AAC 跟随混音器在 `clear_media_pcm()` 真正清空 `media_mix` 时推进的独立 `media_clear_epoch`（与调试日志解耦，且不受保留旧队列的 `AudioInit` 误触），在过滤过期包且不破坏已有辅助音频半帧尾音的前提下原位重置编码侧 1024 采样 MDCT 重叠窗，且不触发 `AAC-RESTART`。已编码的 1024 帧 AU 若包含过期块则整体丢弃，后续 AU 保留各自的 RTP 时间戳。车机可有自己的播放截止时间。`recovered_source_frames` 统计纳入恢复的源帧，`expired_media_frames` 和 `expired_aac_frames` 分别统计淘汰的 PCM 和丢弃的已编码 AAC 帧。
 
 `AUDIO-PACING` 的 `firstMediaMonoNs` 标记当前流首次有媒体 PCM 在混音队列中的时间。导航独奏的漏拍记入 `nav_only_*`，有语音助手混音、无媒体的漏拍记入 `speech_without_media_*`。其余漏拍按是否已有媒体入队，分别记入 `startup_silence_*` 或 `recoveries`、`skipped_source_frames` 和 `max_late_us`。`wake` 保留整个统计窗口的原始唤醒峰值。
 
@@ -120,7 +122,7 @@ CarWith 的 `CARWITH-CHANNEL` 每 5 秒记录 MEDIA、TTS 及 VR 接收字节、
 
 共用电平窗口同时按音频归属代次、持有状态和暂停状态隔离，即使通话借还复用原发送端，也不携带旧峰值或增益。`media` 只记录通过本轮授权及到达时刻校验的采样；拒绝数据只累加 `rejectedMediaSamples`，源端原始输入另看 `CARWITH-CHANNEL`。这三类电平日志走原有有界异步写盘队列并保留入队时刻，音频线程不等待磁盘锁或 flush。
 
-实时 AAC/type102 另以 `AAC-LEVEL` 记录编码线程完成调用时的实际 PCM 输入电平、AAC 产出 AU/字节、编码错误及队列恢复重启次数，观察值随原有有界输出队列传回，每次编码调用只计一次。窗口按音频归属代次隔离，报告只读取当前代次；`rtpPacketsTotal/rtpPayloadBytesTotal` 是该发送端累计成功写出的计数。输入 PCM 与压缩产出可能因编码器缓冲属于不同 AU，AAC 字节不用于判断电平，也不额外解码。计数不代表车机实际播放，不改编码、补拍、100 ms 队列时限或独立导航时序。
+实时 AAC/type102 另以 `AAC-LEVEL` 记录编码线程完成调用时的实际 PCM 输入电平、AAC 产出 AU/字节、编码错误及队列恢复重启次数，观察值随原有有界输出队列传回，每次编码调用只计一次。窗口按音频归属代次隔离，报告只读取当前代次；`rtpPacketsTotal/rtpPayloadBytesTotal` 是该发送端累计成功写出的计数。输入 PCM 与压缩产出可能因编码器缓冲属于不同 AU，AAC 字节不用于判断电平，也不额外解码。计数不代表车机实际播放，不改编码、补拍、实时队列时限（PCM 60 ms / AAC 320–350 ms）或独立导航时序。
 
 调试日志在实时主媒体建流前已开启时，每约 5 秒追加 `AUDIO-CLOCK`：按 RTSP 会话、流 ID/类型/采样率、SETUP 实例、音频归属代次及源 INIT/STOP 代次隔离，记录源输入帧率、媒体游标推进、实际 RTP 写包、队列变化和 D4 写入失败的窗口增量。未匹配到唯一当前音频流、跨归属、乱序、早于当前窗口发出的或陈旧的 `/feedback` 不参加对账。`feedbackHz` 使用两次本机应答观测的间隔，属于接收端报告的样本计数速率，不代表 DAC 播放或扬声器已出声；缺失时记录原因，不自动调整时钟、缓冲或音量。
 
@@ -128,17 +130,15 @@ CarWith 的 `CARWITH-CHANNEL` 每 5 秒记录 MEDIA、TTS 及 VR 接收字节、
 
 ## 独立助手和导航输出
 
-导航混音只根据本次实际播放的 PCM（含追赶帧）触发音乐降音，连续全零包不会续期。极弱的非零信号仍视为有声。助手的混音规则保持不变。
+通用路径的导航混音只根据本次实际播放的 PCM（含追赶帧）触发音乐降音（目标增益 `0.25`，导航 `1.0`），连续全零包不会续期；BMW 档案混音导航保持音乐原音量 `1.0` 并将分离导航 `tts_mix` 缩放为 `0.45`，避免打断音乐同时防止爆响。极弱的非零信号仍视为有声。助手的混音规则（音乐降音 `0.25`）在所有档案保持不变。
 
 独立导航在第一段非零 PCM 到达后才申请 type 101。首句前仅有 INIT 和全零包时，媒体可以正常执行清理。播报后的全零填充不会挤掉排队的语音。已观察到数字静音时，从最后一个有声包起计 400 毫秒，排空语音和编码尾帧后恢复增益。自绘采集等待的 400 毫秒计入这段时间。只有断供且没有静音证据、也未收到 STOP 时才等 2 秒。恢复音量后同一路线仍可复用原流。
 
 排查音乐无声时先区分自绘 `CARUI-AUDIO` 的媒体电平与 `CARUI-NAV-AUDIO` 的导航电平，再核对 `NAV-VOLUME` 的恢复时序。手机侧主动降音的目标增益为 0.25。媒体输入本身全零或车机未恢复音量时，需要分别排查采集路由或车机回执。
 
-独立导航按本轮 `/info` 能力启用。匹配导航用途的 `type=101` 记录须在 `audioOutputFormats` 中声明 bit30（Opus 48 kHz 单声道）或 bit32（AAC-ELD 48 kHz 单声道）。优先使用 AAC-ELD，使用随 APK 分发的 OxideAV 软件编码器，在降音和 SETUP 前检查实际 AudioSpecificConfig。车机同时声明 Opus 且明确拒绝 AAC-ELD SETUP 时，先确认 type 101 清理，再用新的流 ID 尝试一次 Opus。若 AAC-ELD 编码器在发出 SETUP 前预检失败，也可直接尝试车机声明的 Opus。AAC-ELD 每 10 ms 发送一个 480 采样的原始访问单元，播报最后一个短帧补零，并发出末尾重叠帧后拆流。没有可用的独立编码格式时，将待播导航 PCM 按本轮资源授权退回媒体混音。独立助手/Siri 使用匹配助手用途的 `type=100` 记录。优先使用 `audioOutputFormats` 声明的 24 kHz 单声道 Opus（bit29），仅声明 24 kHz 单声道 PCM16（bit6）时按该格式发送，每包 480 个采样。只有收到对应 PCM 才申请资源并建立独立流。语音经过主音频借用、暂停或关闭、语音流释放、结束资源确认和按原编码及采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
+独立导航按本轮 `/info` 能力启用。按导航用途匹配 `type=101` 的 `audioOutputFormats`，依次选择 AAC-ELD（bit32）、Opus（bit30）、48 kHz PCM16（bit14）、44.1 kHz PCM16（bit10），均为单声道。PCM16 每包 352 个采样，44.1 kHz 转换跨包保留采样相位。AAC-ELD 使用随 APK 分发的 OxideAV 软件编码器，在降音和 SETUP 前检查实际 AudioSpecificConfig。车机同时声明 Opus 且明确拒绝 AAC-ELD SETUP 时，先确认 type 101 清理，再用新的流 ID 尝试一次 Opus。若 AAC-ELD 编码器在发出 SETUP 前预检失败，也可直接尝试车机声明的 Opus。AAC-ELD 每 10 ms 发送一个 480 采样的原始访问单元，播报最后一个短帧补零，并发出末尾重叠帧后拆流。没有可用的独立编码格式时，将待播导航 PCM 按本轮资源授权退回媒体混音。独立助手/Siri 使用匹配助手用途的 `type=100` 记录。优先使用 `audioOutputFormats` 声明的 24 kHz 单声道 Opus（bit29），仅声明 24 kHz 单声道 PCM16（bit6）时按该格式发送，每包 480 个采样。只有收到对应 PCM 才申请资源并建立独立流。语音经过主音频借用、暂停或关闭、语音流释放、结束资源确认和按原编码及采样率恢复媒体。未声明对应输出格式时沿用媒体混音。SETUP 拒绝时确认清理并恢复媒体后只回退一次。清理未完成则保留有界 PCM 等待，资源归属拒绝不绕过。
 
-首句 PCM 到达后先发送 type 101 SETUP。确认回包和音频端口有效后，按本轮主音频归属处理增益。通用路径在手机持有主音频时降低主媒体 PCM 增益；BMW M2 特供版支持 A/B 双路径：
-- **路径 A（独立导航开，默认）**：沿用宝马盒子（`xiap2`）指令时序，在 `SETUP type=101` 前先发车机 `duckAudio`（手机持有 CarPlay 媒体时发 `0.0 dB` 保持本地主媒体 100% 原音量、`skip_local_duck=true`；车机持有原车 FM 时发 `-12.0 dB`），单句播报完结自动 `unduckAudio` → `TEARDOWN type=101` → 100 ms 通话保护补发 `unduckAudio`。播报中途切换 FM/CarPlay 主音频归属时，重新按当前归属应用目标增益；AAC-ELD 失败回退 Opus 清理同样复用通话保护。
-- **路径 B（独立导航关）**：手机侧实时混入 `type=102`，音乐与导航增益百分比打包至单个原子变量支持免重连热调，且语音助手降音（`voice_duck_hold`）优先级高于导航混音比例。
+首句 PCM 到达后先发送 type 101 SETUP。确认回包和音频端口有效后，按本轮主音频归属处理增益。通用路径在手机持有主音频时降低主媒体 PCM 增益；BMW M2 特供版默认关闭独立导航（走标准混音，因 MGU-77 实车验证 `type=101` 与 `type=102` 并发会屏蔽音乐，且 OPPO Car+ 将高德混入 `MEDIA` 使 `TTS` 通道为空，因此同步移除无效的混音比例滑块）；若手动开启「导航独立声道」，仍保留宝马盒子（`xiap2`）指令时序：在 `SETUP type=101` 前先发车机 `duckAudio`（手机持有 CarPlay 媒体时发 `0.0 dB` 保持本地主媒体 100% 原音量、`skip_local_duck=true`；车机持有原车 FM 时发 `-12.0 dB`），单句播报完结自动 `unduckAudio` → `TEARDOWN type=101` → 100 ms 通话保护补发 `unduckAudio`。播报中途切换 FM/CarPlay 主音频归属时，重新按当前归属应用目标增益；AAC-ELD 失败回退 Opus 清理同样复用通话保护。
 
 通用建流路径在降音命令完整写出后最多等待 100 ms 再发送导航 RTP，此后短暂跟踪原 CSeq。BMW 盒子兼容路径等待降音应答。首句和复用流后续播报遇到明确拒绝时，都在清理后将剩余 PCM 退回混音。已写出但应答超时时沿用当前播报。新会话、流或播报阶段使旧回包失效。
 
@@ -155,7 +155,7 @@ MGU22 的 `OnSessionUnDuckAudio` 转交车载音频服务异步恢复音量，`o
 | 媒体MEDIA | 原media type100/102 | 保留用户选定PCM/AAC；当前PCM不改成AAC | 仍受主音频资源门禁 |
 | 共享识别期间的 CarWith VR 回复 | 复用已确认的双向 type100 / speechRecognition | 沿用 16 或 24 kHz 单声道 Opus 或 PCM16，每 20 ms 发送 320 或 480 个采样 | 保持 Recognizing，使用原连接 ID，不再借用主音频 |
 | 独立助手 VR 回复 | type100 / speechRecognition，audioFormat bit29 或 bit6 | 24 kHz 单声道 Opus 或 PCM16，20 ms，每包 480 采样 | Speaking 及临时 mainAudio 借用，结束后重新 SETUP 原媒体 |
-| 导航TTS | type101 / default，audioFormat bit30 或 bit32 | 48 kHz 单声道，Opus 每包 960 帧（20 ms），AAC-ELD 每包 480 帧（10 ms） | 按主音频归属选择手机或车机降音 |
+| 导航TTS | type101 / default，audioFormat bit32、30、14 或 10 | 单声道，48 kHz AAC-ELD 每包 480 帧，48 kHz Opus 每包 960 帧，48 或 44.1 kHz PCM16 每包 352 帧 | 按主音频归属选择手机或车机降音 |
 
 复用 type 101 时，手机侧降音跟随当前播报的 PCM 和尾帧，新播报接续时继续维持增益。只在车机侧有待恢复的降音时发送 `unduckAudio`。通话占用主音频时暂停车机增益写入，通话结束后按会话和音频归属恢复。SETUP 已写出但音频端口不可用时，先清理可能分配的流，再回退混音。写出首字节前复核会话、播报代次、媒体输出权、通话状态及原导航授权。
 
@@ -192,6 +192,8 @@ ID6 的采集以 48 kHz 为基准，媒体协商 44.1 kHz 时使用保留相位�
 申请遵守 take/unborrow 限制，音频关闭时不申请。准备声明不开放 RTP；收到 RTSP 200 且业务响应未拒绝后才提交。业务拒绝、非法响应、超时或新的音频接管都不能开放旧授权。等待期间仅有屏幕事件时，最多用最新完整 modes 再申请一次，不覆盖新屏幕状态，也不因屏幕变化直接恢复旧声明。
 
 车机归还借用（`Unborrow`）、释放接管且手机自动取得播放权（`Untake`），以及手机主动播放并取回授权，共用主媒体恢复流程。BMW 和 BMW ID9 档案在本轮完成 `RECORD` 且车机声明当前实时 AAC 格式时，先暂停旧发送端，确认 type 102 `TEARDOWN` 后再 `SETUP` 新流，复用当前会话的 `RECORD`。采用通用恢复策略的接收端先尝试建立新流，遇到拒绝时按双条件兜底处理。旧授权下的结果不能切换当前流。ID6 / NBT Evo 和奔驰 MBUX 保留单次 `RECORD` 策略，实时 PCM 和缓冲 AAC 保留各自的恢复路径。持续 PCM 和普通播放回调不能自动抢回资源。CarWith 的用户级恢复依赖音乐 App 的状态回调和可用通知监听。
+
+部分拆流时，主媒体、独立导航和普通语音输出优先使用车机在 `SETUP` 成功回执中确认的 `streamConnectionID`。同一类主媒体存在多个已确认的分配时，暂停发送后逐个清理，重试从未确认的 ID 继续。缺少可靠 ID 时沿用按类型拆流。已按 ID 发出的请求失败时，重试仍带原 ID。双向电话按 `telephony` 校验回执，收音和助手尾音仍按 `speechRecognition` 校验。
 
 ## 采集与路由
 

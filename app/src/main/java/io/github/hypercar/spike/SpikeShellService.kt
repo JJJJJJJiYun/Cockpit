@@ -274,6 +274,81 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
+    private fun oplusShellContext(appCtx: Context, callerUid: Int): Context =
+        packageContextForCaller("com.android.shell", callerUid) ?: appCtx
+
+    override fun probeOplusAppSetting(authority: String, key: String): String {
+        val ctx = appContext ?: return "err no_context"
+        val callingUid = android.os.Binder.getCallingUid()
+        if (callingUid != ctx.applicationInfo.uid) return "err caller_uid_mismatch"
+        if (authority != "com.oplus.appplatform.settings" && authority != "com.heytap.appplatform.settings") {
+            return "err disallowed_authority"
+        }
+        if (key != "key_settings_strengthen_service_oaf") return "err disallowed_key"
+        val shellCtx = oplusShellContext(ctx, callingUid)
+        val identity = android.os.Binder.clearCallingIdentity()
+        val startedNs = System.nanoTime()
+        return try {
+            val uri = android.net.Uri.parse("content://$authority/secure")
+            val bundle = shellCtx.contentResolver.call(uri, "GET_secure", key, null)
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+            val state = when {
+                bundle == null -> "empty_bundle"
+                !bundle.containsKey("value") -> "missing_key"
+                else -> {
+                    @Suppress("DEPRECATION")
+                    "value=${bundle.get("value")?.toString() ?: "null"}"
+                }
+            }
+            "ok uid=${Process.myUid()} pkg=${shellCtx.packageName} opPkg=${shellCtx.opPackageName} elapsedMs=$elapsedMs $state"
+        } catch (t: Throwable) {
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+            val msg = t.message?.replace('\n', ' ')?.take(120).orEmpty()
+            "err uid=${Process.myUid()} pkg=${shellCtx.packageName} opPkg=${shellCtx.opPackageName} elapsedMs=$elapsedMs ${t.javaClass.simpleName}:$msg"
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    override fun setOplusAppSetting(authority: String, key: String, value: String): String {
+        val ctx = appContext ?: return "err no_context"
+        val callingUid = android.os.Binder.getCallingUid()
+        if (callingUid != ctx.applicationInfo.uid) return "err caller_uid_mismatch"
+        if (authority != "com.oplus.appplatform.settings" && authority != "com.heytap.appplatform.settings") {
+            return "err disallowed_authority"
+        }
+        if (key != "key_settings_strengthen_service_oaf") return "err disallowed_key"
+        if (value != "0" && value != "1") return "err disallowed_value"
+        val shellCtx = oplusShellContext(ctx, callingUid)
+        val identity = android.os.Binder.clearCallingIdentity()
+        val startedNs = System.nanoTime()
+        return try {
+            val uri = android.net.Uri.parse("content://$authority/secure")
+            val extras = android.os.Bundle().apply { putString("value", value) }
+            shellCtx.contentResolver.call(uri, "PUT_secure", key, extras)
+            val readback = shellCtx.contentResolver.call(uri, "GET_secure", key, null)
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+            @Suppress("DEPRECATION")
+            val rawVal = readback?.takeIf { it.containsKey("value") }?.get("value")?.toString()
+            val norm = when {
+                rawVal == "1" || rawVal.equals("true", ignoreCase = true) -> "1"
+                rawVal == "0" || rawVal.equals("false", ignoreCase = true) -> "0"
+                else -> null
+            }
+            if (norm == value) {
+                "ok uid=${Process.myUid()} pkg=${shellCtx.packageName} opPkg=${shellCtx.opPackageName} elapsedMs=$elapsedMs value=$norm"
+            } else {
+                "mismatch uid=${Process.myUid()} pkg=${shellCtx.packageName} opPkg=${shellCtx.opPackageName} elapsedMs=$elapsedMs got=${rawVal ?: "null"}"
+            }
+        } catch (t: Throwable) {
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+            val msg = t.message?.replace('\n', ' ')?.take(120).orEmpty()
+            "err uid=${Process.myUid()} pkg=${shellCtx.packageName} opPkg=${shellCtx.opPackageName} elapsedMs=$elapsedMs ${t.javaClass.simpleName}:$msg"
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity)
+        }
+    }
+
     override fun renewBluetoothDiscoverable(token: String): String {
         val identity = android.os.Binder.clearCallingIdentity()
         return try { bluetoothDiscovery.renew(token) }

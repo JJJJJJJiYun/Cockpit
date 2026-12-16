@@ -70,4 +70,37 @@ class AudioSchedulingTest {
         assertTrue(unavailable.contains("waitMs=NA"))
         assertNull(samples.observe(pacing(8), 8_000_000_000L) { error("duplicate read") })
     }
+
+    @Test fun samplesAacWorkerThreadSchedstatAndReportsSlowAacCallsImmediately() {
+        val samples = AudioScheduling()
+        fun line(sec: Long, aacMs: Long): String {
+            val end = sec * 1_000_000_000L
+            return "AUDIO-PACING: RTSP#1 streamConnectionID=1 monoNs=$end reason=periodic " +
+                "wake=${end - 4_000_000},$end,95 aac=${end - aacMs * 1_000_000},$end,108 udp=NA"
+        }
+        fun reader(sec: Long): (Int) -> AudioScheduling.Stats = { tid ->
+            if (tid == 108) AudioScheduling.Stats(-19, "foreground", sec * 2_000_000, sec * 5_000_000, "hypercar-aac")
+            else AudioScheduling.Stats(-19, "foreground", sec * 1_000_000, sec * 3_000_000, "hypercar-audio")
+        }
+        val first = samples.observe(line(5, 8), 5_000_000_000L, reader(5))!!
+        assertTrue(first.contains("aacTid=108"))
+        assertTrue(first.contains("aacNice=-19"))
+        assertTrue(first.contains("aacIntervalMs=NA"))
+        assertTrue(first.contains("aacWaitMs=NA"))
+        // Fast AAC call stays throttled inside 30s window.
+        assertNull(samples.observe(line(10, 12), 10_000_000_000L, reader(10)))
+        // Slow AAC call (>= 100ms) emits immediately with independent aacIntervalMs and AAC CPU/wait deltas.
+        val slow = samples.observe(line(15, 145), 15_000_000_000L, reader(15))!!
+        assertTrue(slow, slow.contains("aacTid=108 aacCallMs=145 aacNice=-19 aacGroup=foreground aacIntervalMs=5000 aacCpuMs=10 aacWaitMs=25"))
+        // When an intermediate window has aac=NA, the AAC baseline must reset so the next sample reports NA deltas.
+        val gapLine = "AUDIO-PACING: RTSP#1 streamConnectionID=1 monoNs=20000000000 reason=periodic " +
+            "wake=19996000000,20000000000,95 aac=NA udp=NA"
+        assertNull(samples.observe(gapLine, 20_000_000_000L, reader(20)))
+        val afterGap = samples.observe(line(25, 160), 25_000_000_000L, reader(25))!!
+        assertTrue(afterGap, afterGap.contains("aacTid=108 aacCallMs=160 aacNice=-19 aacGroup=foreground aacIntervalMs=NA aacCpuMs=NA aacWaitMs=NA"))
+        // If the main audio thread read fails on an intermediate sample, lastAac must also reset cleanly.
+        assertNull(samples.observe(line(30, 10), 30_000_000_000L) { null })
+        val afterMainMiss = samples.observe(line(35, 170), 35_000_000_000L, reader(35))!!
+        assertTrue(afterMainMiss, afterMainMiss.contains("aacTid=108 aacCallMs=170 aacNice=-19 aacGroup=foreground aacIntervalMs=NA aacCpuMs=NA aacWaitMs=NA"))
+    }
 }

@@ -895,6 +895,16 @@ impl ScreenSender {
         self.send_video_annexb_from(annexb, pts_us, crate::video_format::FrameOrigin::Live).await
     }
 
+    pub(crate) fn request_config_replay(&mut self) {
+        if self.config_sent {
+            self.replay_config = true;
+        }
+    }
+
+    pub(crate) fn keep_alive_count(&self) -> u64 {
+        self.keep_alive_count
+    }
+
     pub(crate) async fn send_instrument_map_while(&mut self, annexb: &[u8], pts_us: u64,
         check: CheckedWrite<'_>, first_write_budget: Duration) -> std::io::Result<bool> {
         self.send_video_access_unit(annexb, pts_us, FrameOrigin::Live, None, Some(VideoWrite::Instrument { check, first_write_budget })).await

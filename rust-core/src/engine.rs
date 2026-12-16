@@ -107,9 +107,7 @@ pub struct EngineConfig {
     #[serde(default)]
     pub independent_navigation_audio: bool,
     #[serde(default)]
-    pub mixed_nav_media_pct: Option<u32>,
-    #[serde(default)]
-    pub mixed_nav_voice_pct: Option<u32>,
+    pub software_aac_encoder: bool,
     #[serde(default)]
     pub audio_codec: String,
     #[serde(default)]
@@ -172,6 +170,10 @@ pub struct EngineConfig {
     pub hu_model: String,
     #[serde(default)]
     pub carwith_source_owner: u64,
+    #[serde(default)]
+    pub carlife_receiver_theme: bool,
+    #[serde(default)]
+    pub bmw_disable_cluster_probe: bool,
     #[serde(default)]
     pub carwith_cached_canvas: bool,
     #[serde(default)]
@@ -315,7 +317,9 @@ fn session_auxiliary_input(cfg: &EngineConfig) -> crate::aux_audio::Input {
     crate::aux_audio::Input::for_session(
         cfg.carlife_source && !cfg.system_carlife_source,
         bmw_box_navigation,
-    ).with_box_prompt_teardown(bmw_box_navigation)
+    )
+    .with_box_prompt_teardown(bmw_box_navigation)
+    .with_bmw_mixed_nav_balance(cfg.bmw_capabilities)
 }
 
 /// 引擎主入口：control FD → AirPlay 协商 → 双向泵。
@@ -363,6 +367,7 @@ pub async fn run_engine(
     let carwith_media_rate = prepared.as_ref().map(|source|source.media_rate.clone());
     pipeline.lock().source_cadence = prepared.as_ref().and_then(|source| source.cadence.clone());
     let carwith_display = prepared.as_ref().map(|source|source.display.clone());
+    let carlife_theme = prepared.as_ref().and_then(|source| source.theme.clone());
     let microphone_probe = if cfg.carlife_source {
         prepared.as_ref().and_then(|source|source.microphone.clone())
     } else if cfg.self_microphone_asr {
@@ -395,6 +400,7 @@ pub async fn run_engine(
                             CarLifeEvent::SourceReset { .. } => {
                                 let epoch = source_pipeline.lock().invalidate_external_video();
                                 *carwith_touch_size.lock() = (0, 0);
+                                crate::emit_carlife_media("");
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
                                 let _ = voice_keys.send(crate::voice_key::RESET.into());
                                 let _ = vtx.send(SourceEvent::ResetVideoSource(epoch));
@@ -408,7 +414,12 @@ pub async fn run_engine(
                                 let _ = vtx.send(SourceEvent::ResetVideoSource(epoch));
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
-                            CarLifeEvent::NavigationReset => crate::emit_carwith_navigation(navigation_token, None, true, None),
+                            CarLifeEvent::MediaInfo(json) => crate::emit_carlife_media(&json),
+                            CarLifeEvent::NavigationReset => {
+                                // The command connection closed, including retries of the same source.
+                                crate::emit_carlife_media("");
+                                crate::emit_carwith_navigation(navigation_token, None, true, None);
+                            }
                             CarLifeEvent::NavigationAudioReset => { let _ = atx.send(SourceEvent::ResetNavigationAudio); }
                             CarLifeEvent::NavigationReplay(replay) => {
                                 replay.with_current(|update, sampled_at| crate::emit_carwith_navigation(navigation_token, Some(update), false, Some(sampled_at)));
@@ -668,12 +679,7 @@ pub async fn run_engine(
     // 编码画布尺寸：/info 报到车机真实尺寸后写入，编码器回报后覆盖
     let encoder_size: Arc<Mutex<(u32, u32)>> =
         Arc::new(Mutex::new((cfg.width.max(2), cfg.height.max(2))));
-    if cfg.mixed_nav_media_pct.is_some() || cfg.mixed_nav_voice_pct.is_some() {
-        crate::audio_out::set_mixed_navigation_balance(
-            cfg.mixed_nav_media_pct.unwrap_or(crate::audio_out::DEFAULT_MIXED_NAV_MEDIA_PCT),
-            cfg.mixed_nav_voice_pct.unwrap_or(crate::audio_out::DEFAULT_MIXED_NAV_VOICE_PCT),
-        );
-    }
+    crate::aac::set_software_aac_enabled(cfg.software_aac_encoder);
     let call_audio_enabled = cfg.call_audio_enabled();
     let params = AirplayParams {
         car_ip: cfg.car_ip.clone(),
@@ -722,6 +728,8 @@ pub async fn run_engine(
         encoder_size: encoder_size.clone(),
         touch_size: touch_size.clone(),
         carwith_display,
+        carlife_theme,
+        bmw_disable_cluster_probe: cfg.bmw_disable_cluster_probe,
         carwith_media_rate,
         carwith_stretch: cfg.carlife_source && cfg.carwith_stretch,
         system_carlife_source: system_voice_enabled,
@@ -944,24 +952,62 @@ fn refresh_main_pcm_ownership(
 }
 
 /// 实时 CarLink/CarWith 媒体抖动缓冲与欠载防爆音状态机。
-/// 起播或欠载后先蓄水 100ms（最长等待 150ms 不拖慢短提示音），吸收 ColorOS 切 App 时的
-/// Car+ 瞬时音频断档；运行中遇局部欠载时在尾段最多 128 帧施加平滑淡出后重新蓄水，
+/// 起播或欠载后先蓄水 220ms（最长等待 260ms 不拖慢短提示音），吸收 ColorOS 切微信等重型 App 时的
+/// Car+ 瞬时音频断档（实车观测约 214ms）；运行中遇局部欠载时在尾段最多 128 帧施加平滑淡出后重新蓄水，
 /// 避免硬填 (0, 0) 静音造成的阶跃咔哒杂音。
 struct CarLinkJitterCushion {
     priming: bool,
     prime_started: Option<std::time::Instant>,
+    high_backlog_since: Option<std::time::Instant>,
+    clear_epoch: u64,
 }
 
 impl CarLinkJitterCushion {
-    const TARGET_MS: u64 = 100;
-    const MAX_PRIME_MS: u64 = 150;
+    const TARGET_MS: u64 = 220;
+    const MAX_PRIME_MS: u64 = 260;
     const UNDERRUN_FADE_FRAMES: usize = 128;
+    const HIGH_WATER_MS: usize = 360;
+    const CONVERGE_TARGET_MS: usize = 220;
+    const CONVERGE_SUSTAIN: Duration = Duration::from_millis(1500);
 
-    fn new() -> Self { Self { priming: true, prime_started: None } }
+    fn new() -> Self { Self { priming: true, prime_started: None, high_backlog_since: None, clear_epoch: 0 } }
 
     fn reset(&mut self) {
         self.priming = true;
         self.prime_started = None;
+        self.high_backlog_since = None;
+    }
+
+    fn note_media_cleared(&mut self) {
+        self.clear_epoch = self.clear_epoch.wrapping_add(1);
+    }
+
+    fn clear_epoch(&self) -> u64 {
+        self.clear_epoch
+    }
+
+    /// 稳态高水位积压收敛：实时主音频在无漏拍且正常播放时，若 `media_mix` 持续高于 360ms
+    /// 满 1.5s，返回需要裁掉的最旧多余帧数（收敛回 220ms）；条件中断或 `reset()` 时立刻清零计时。
+    fn converge_steady_backlog(
+        &mut self,
+        eligible: bool,
+        ready_media: usize,
+        sample_rate: u32,
+        now: std::time::Instant,
+    ) -> Option<usize> {
+        let high_water_frames = (sample_rate as usize * Self::HIGH_WATER_MS / 1000).max(SPF * 4);
+        let target_frames = (sample_rate as usize * Self::CONVERGE_TARGET_MS / 1000).max(SPF * 2);
+        if eligible && ready_media > high_water_frames {
+            let since = *self.high_backlog_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Self::CONVERGE_SUSTAIN {
+                self.high_backlog_since = None;
+                let excess = ready_media.saturating_sub(target_frames);
+                return (excess > 0).then_some(excess);
+            }
+        } else {
+            self.high_backlog_since = None;
+        }
+        None
     }
 
     /// 返回 `(effective_ready, just_released, underrun_fade, holding_prime)`。
@@ -1025,6 +1071,7 @@ fn clear_media_pcm(
     resampler.clear();
     trace.clear();
     carlink_cushion.reset();
+    carlink_cushion.note_media_cleared();
 }
 
 fn is_current_media_boundary(input: &crate::aux_audio::Input, generation: u64, at: std::time::Instant,
@@ -1655,6 +1702,25 @@ async fn audio_pump(
                         }
                     }
                 }
+                // Converge persistent post-stall media_mix backlog (>360ms sustained >=1.5s) back to 220ms
+                // with a 5ms smoothstep splice fade so a one-off app-switch stall never adds permanent ~450ms lag.
+                let converge_eligible = missed == 0 && realtime && main_owned && !paused && carlink.active();
+                if let Some(excess) = carlink_cushion.converge_steady_backlog(
+                    converge_eligible,
+                    ready_media,
+                    mix_rate,
+                    now.into_std(),
+                ) {
+                    media_mix.drain(..excess * 2);
+                    media_queue_trace.discard_front(excess, None);
+                    media_queue_trace.note_head_splice();
+                    ready_media -= excess;
+                    pacing.expired_media += excess as u64;
+                    emit_log(&format!(
+                        "AUDIO: converged steady media_mix backlog dropped_frames={excess} remaining_ms={}",
+                        ready_media * 1000 / (mix_rate as usize).max(1)
+                    ));
+                }
                 let mix_started = crate::timing::monotonic_nanos();
                 let mix_cpu = crate::audio_pacing::thread_cpu_ns();
                 let navigation_independent = auxiliary.independent(crate::aux_setup::Kind::Navigation);
@@ -1693,12 +1759,15 @@ async fn audio_pump(
                 let navigation_gain = auxiliary.navigation_gain_scope();
                 navigation_levels.select(navigation_gain.map(|scope| (scope, sender_id.map(|id| id.stream_id), generation)));
                 let navigation_duck = main_owned && navigation_gain.is_some_and(|scope| scope.local_duck);
-                let (mixed_nav_media_gain, mixed_nav_voice_gain) = crate::audio_out::mixed_navigation_gains();
                 let ducking = duck_hold > 0 || navigation_duck;
+                // On BMW M2 mixed nav, keep music at 100% (never crush to 25%) and scale separated TTS to 0.45
+                // so a sudden separated CarLife TTS stream never jumps +19 dB over music; voice assistant &
+                // independent local_duck still duck music to 0.25. Generic profiles stay unchanged.
+                let mixed_nav_voice_gain = if auxiliary.bmw_mixed_nav_balance { 0.45f32 } else { 1.0f32 };
                 let target = if voice_duck_hold > 0 || navigation_duck {
                     0.25f32
                 } else if duck_hold > 0 {
-                    mixed_nav_media_gain
+                    if auxiliary.bmw_mixed_nav_balance { 1.0f32 } else { 0.25f32 }
                 } else {
                     1.0f32
                 };
@@ -1770,10 +1839,16 @@ async fn audio_pump(
                         mixed[i * 2] = mix_audio_sample(ml, 0, 0, media_gain);
                         mixed[i * 2 + 1] = mix_audio_sample(mr, 0, 0, media_gain);
                     } else {
-                        let tl = (f32::from(take_or_zero(&mut tts_mix)) * mixed_nav_voice_gain).round()
-                            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-                        let tr = (f32::from(take_or_zero(&mut tts_mix)) * mixed_nav_voice_gain).round()
-                            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                        let raw_tl = take_or_zero(&mut tts_mix);
+                        let raw_tr = take_or_zero(&mut tts_mix);
+                        let (tl, tr) = if (mixed_nav_voice_gain - 1.0).abs() < f32::EPSILON {
+                            (raw_tl, raw_tr)
+                        } else {
+                            (
+                                (f32::from(raw_tl) * mixed_nav_voice_gain).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+                                (f32::from(raw_tr) * mixed_nav_voice_gain).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+                            )
+                        };
                         let (vl, vr) = if defer_voice { (0, 0) } else {
                             (take_or_zero(&mut voice.mix), take_or_zero(&mut voice.mix))
                         };
@@ -1789,6 +1864,7 @@ async fn audio_pump(
                 pacing.costs.observe_mix(mix, cpu_ns);
                 if let Some(a) = out.as_mut() {
                     a.main_playback_generation = playback_generation;
+                    a.main_media_epoch = carlink_cushion.clear_epoch();
                     if a.realtime_flush_enabled && realtime_flush_ack.has_changed().unwrap_or(false) {
                         if let Some(cut) = *realtime_flush_ack.borrow_and_update() {
                             if auxiliary.flush_playback_generation() == Some(cut.playback_generation) { a.confirm_realtime_flush(cut); }
@@ -1847,6 +1923,7 @@ async fn audio_pump(
                     counters.payload_bytes = a.payload_bytes_sent();
                     counters.signal_packets += a.tick_signal_packets(mixed, written);
                 }
+                pacing.media_queue_ms = (media_mix.len() * 1000 / (mix_rate as usize).max(1) / 2) as u32;
                 if let Some(line) = pacing.periodic() {
                     crate::media_log::offer(line);
                     // Ownership may change during a send await. Do not label an old window
@@ -3075,6 +3152,7 @@ struct AudioPumpStat {
 #[derive(Debug, Clone)]
 pub enum CarLifeEvent {
     GoToDesktop,
+    MediaInfo(String),
     Navigation(Option<crate::carlife::navigation::NavigationUpdate>),
     NavigationReplay(crate::carwith_source::NavigationReplay),
     NavigationReset,
@@ -4303,29 +4381,29 @@ mod main_audio_command_tests {
     }
 
     #[test]
-    fn carlink_jitter_cushion_primes_100ms_caps_at_150ms_and_fades_underrun_tail() {
+    fn carlink_jitter_cushion_primes_220ms_caps_at_260ms_and_fades_underrun_tail() {
         let mut cushion = CarLinkJitterCushion::new();
         let t0 = std::time::Instant::now();
-        // Hold partial buffer (< 100ms = 4800 frames @ 48kHz) while priming.
-        assert_eq!(cushion.evaluate(2160, SPF, 48_000, t0), (0, false, false, true));
-        // Once >= 4800 frames arrive, release immediately with splice signal.
-        assert_eq!(cushion.evaluate(4800, SPF, 48_000, t0 + Duration::from_millis(60)), (4800, true, false, false));
+        // Hold partial buffer (< 220ms = 10560 frames @ 48kHz) while priming.
+        assert_eq!(cushion.evaluate(4800, SPF, 48_000, t0), (0, false, false, true));
+        // Once >= 10560 frames arrive, release immediately with splice signal.
+        assert_eq!(cushion.evaluate(10_560, SPF, 48_000, t0 + Duration::from_millis(120)), (10_560, true, false, false));
         // Steady playback passes full blocks without fade.
-        assert_eq!(cushion.evaluate(1024, SPF, 48_000, t0 + Duration::from_millis(68)), (1024, false, false, false));
+        assert_eq!(cushion.evaluate(1024, SPF, 48_000, t0 + Duration::from_millis(128)), (1024, false, false, false));
         // Partial underrun (< SPF) emits tail fade-out and re-arms priming.
         assert_eq!(cushion.evaluate(200, SPF, 48_000, t0 + Duration::from_millis(75)), (200, false, true, false));
         assert!(CarLinkJitterCushion::underrun_fade_gain(0, 200) == 1.0);
         assert!(CarLinkJitterCushion::underrun_fade_gain(199, 200) < 0.02);
-        // Short chime (< 100ms) still releases after 150ms max prime wait.
+        // Short chime (< 220ms) still releases after 260ms max prime wait.
         let t1 = t0 + Duration::from_millis(85);
         assert_eq!(cushion.evaluate(512, SPF, 48_000, t1), (0, false, false, true));
-        assert_eq!(cushion.evaluate(512, SPF, 48_000, t1 + Duration::from_millis(150)), (512, true, false, false));
+        assert_eq!(cushion.evaluate(512, SPF, 48_000, t1 + Duration::from_millis(260)), (512, true, false, false));
 
-        // 150ms timeout release with <1 audio block (<352 frames): fade head + fade tail + re-arm priming.
+        // 260ms timeout release with <1 audio block (<352 frames): fade head + fade tail + re-arm priming.
         let mut short_cushion = CarLinkJitterCushion::new();
         assert_eq!(short_cushion.evaluate(160, SPF, 48_000, t0), (0, false, false, true));
-        assert_eq!(short_cushion.evaluate(160, SPF, 48_000, t0 + Duration::from_millis(150)), (160, true, true, false));
-        assert_eq!(short_cushion.evaluate(160, SPF, 48_000, t0 + Duration::from_millis(158)), (0, false, false, true));
+        assert_eq!(short_cushion.evaluate(160, SPF, 48_000, t0 + Duration::from_millis(260)), (160, true, true, false));
+        assert_eq!(short_cushion.evaluate(160, SPF, 48_000, t0 + Duration::from_millis(268)), (0, false, false, true));
 
         // Verify deferred-mix PCM path (used by realtime AAC worker) actually attenuates media tail
         // while leaving mixed auxiliary navigation samples completely untouched.
@@ -4339,5 +4417,159 @@ mod main_audio_command_tests {
         assert_eq!(mixed_first, 25_000, "pre-fade portion preserves full media + navigation");
         assert!(mixed_last >= 5_000 && mixed_last < 5_400,
             "final underrun frame must decay media near 0 while keeping nav={nav_aux}, got {mixed_last}");
+    }
+
+    #[test]
+    fn carlink_jitter_cushion_steady_backlog_convergence_resets_across_clear_and_track_change() {
+        let mut cushion = CarLinkJitterCushion::new();
+        let t0 = std::time::Instant::now();
+        let backlog_400ms = 48_000 * 400 / 1000;
+        let target_220ms = 48_000 * 220 / 1000;
+
+        // Starts timer at t0, not yet 1500ms at t0 + 1400ms.
+        assert_eq!(cushion.converge_steady_backlog(true, backlog_400ms, 48_000, t0), None);
+        assert_eq!(cushion.converge_steady_backlog(true, backlog_400ms, 48_000, t0 + Duration::from_millis(1400)), None);
+
+        // Track change / clear_media_pcm calls reset(): timer must restart cleanly,
+        // while ordinary reset() (without clear_media_pcm) must NOT advance clear_epoch.
+        let epoch_before = cushion.clear_epoch();
+        cushion.reset();
+        assert_eq!(cushion.clear_epoch(), epoch_before, "ordinary reset() must not advance media clear_epoch");
+        cushion.note_media_cleared();
+        assert_eq!(cushion.clear_epoch(), epoch_before + 1, "clear_media_pcm() must advance media clear_epoch");
+        assert_eq!(cushion.converge_steady_backlog(true, backlog_400ms, 48_000, t0 + Duration::from_millis(1600)), None);
+        assert_eq!(cushion.converge_steady_backlog(true, backlog_400ms, 48_000, t0 + Duration::from_millis(3000)), None);
+        // Full 1500ms sustained after reset triggers convergence back to 220ms.
+        assert_eq!(
+            cushion.converge_steady_backlog(true, backlog_400ms, 48_000, t0 + Duration::from_millis(3100)),
+            Some(backlog_400ms - target_220ms)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bmw_mixed_navigation_keeps_full_music_and_scales_tts_to_45pct() {
+        let (sender, peer, _) = output().await;
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let (events, audio) = mpsc::unbounded_channel();
+        let (_commands, cmd) = mpsc::unbounded_channel();
+        let (claims, mut claimed) = mpsc::channel(4);
+        let aux = Arc::new(crate::aux_audio::Input::default().with_bmw_mixed_nav_balance(true));
+        let task = tokio::spawn(audio_pump(Arc::default(), Arc::default(), claims, rx, audio, cmd,
+            aux, test_pipeline()));
+        assert!(ready.send(sender).is_ok());
+        let mut packet = [0; 4096];
+        peer.recv(&mut packet).await.unwrap();
+
+        events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+        events.send(SourceEvent::AudioData { tts: false, rate: 48_000, channels: 2,
+            data: 10_000i16.to_le_bytes().repeat(SPF * 2 * 4), capture_nanos: None, media_lane: None,
+            received_at: std::time::Instant::now() }).unwrap();
+        events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+        events.send(SourceEvent::AudioData { tts: true, rate: 48_000, channels: 2,
+            data: 10_000i16.to_le_bytes().repeat(SPF * 2 * 4), capture_nanos: None, media_lane: None,
+            received_at: std::time::Instant::now() }).unwrap();
+        claimed.recv().await.unwrap();
+
+        tokio::time::advance(crate::audio_pacing::period(48_000)).await;
+        let n = peer.recv(&mut packet).await.unwrap();
+        let nonce = u64::from_le_bytes(packet[n-8..n].try_into().unwrap());
+        let pcm = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+            &packet[12..n-8], &packet[4..12]).unwrap();
+        let first = i16::from_be_bytes([pcm[0], pcm[1]]);
+        // Music stays at 100% (10_000) and separated TTS scales to 45% (4_500) -> 14_500.
+        assert_eq!(first, 14_500, "BMW mixed nav must keep music 100% and scale TTS to 45%");
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn software_aac_media_epoch_advances_without_debug_log_and_only_after_boundary_applied() {
+        crate::aac::set_software_aac_enabled(true);
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        data.connect(peer.local_addr().unwrap()).await.unwrap();
+        let encoder = crate::aac::AacEncoder::realtime(48_000).unwrap();
+        assert!(encoder.is_software());
+        let owner = crate::buffered_ownership::BufferedOwnership::default();
+        owner.publish(true);
+        let mut sender = AudioOut::new_aac(data, None, [7; 32], encoder);
+        sender.track_rtp_ownership(&owner);
+        sender.offload_aac(&owner).unwrap();
+        assert!(!sender.realtime_flush_enabled, "test must run with debug log / realtime_flush OFF");
+
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let (events, audio) = mpsc::unbounded_channel();
+        let (_commands, cmd) = mpsc::unbounded_channel();
+        let (claims, _claimed) = mpsc::channel(8);
+        let aux = Arc::new(crate::aux_audio::Input::default());
+        let task = tokio::spawn(audio_pump(Arc::default(), Arc::default(), claims, rx, audio, cmd,
+            aux.clone(), test_pipeline()));
+        assert!(ready.send(sender).is_ok());
+
+        async fn recv_aac_aus(peer: &UdpSocket, min_count: usize, out: &mut Vec<Vec<u8>>) {
+            let mut packet = [0u8; 4096];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while out.len() < min_count {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let Ok(Ok(n)) = tokio::time::timeout(rem, peer.recv(&mut packet)).await else { break; };
+                if n > 20 && (packet[1] & 0x7f) == 102 {
+                    let nonce = u64::from_le_bytes(packet[n - 8..n].try_into().unwrap());
+                    let au = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+                        &packet[12..n - 8], &packet[4..12]).unwrap();
+                    out.push(au);
+                }
+            }
+        }
+
+        // Track 1: loud 1 kHz stereo sine (6144 frames ~= 128ms -> ~6 AAC AUs).
+        let mut loud = Vec::with_capacity(6144 * 4);
+        for i in 0..6144usize {
+            let s = ((std::f64::consts::TAU * 1000.0 * i as f64 / 48_000.0).sin() * 20_000.0) as i16;
+            loud.extend_from_slice(&s.to_le_bytes());
+            loud.extend_from_slice(&s.to_le_bytes());
+        }
+        events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+        events.send(SourceEvent::AudioData {
+            tts: false, rate: 48_000, channels: 2, data: loud,
+            capture_nanos: None, media_lane: None, received_at: std::time::Instant::now(),
+        }).unwrap();
+        let mut aac_aus: Vec<Vec<u8>> = Vec::new();
+        recv_aac_aus(&peer, 2, &mut aac_aus).await;
+        // Mid-track AudioInit (which preserves queued media_mix) must NOT disrupt playback or clear queued audio.
+        events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+        recv_aac_aus(&peer, 4, &mut aac_aus).await;
+        let track1_count = aac_aus.len();
+        assert!(track1_count >= 4, "expected >=4 Track-1 AAC AUs across mid-track AudioInit, got {track1_count}");
+
+        // Simulate producer calling aux.playback_boundary(cut_at) BEFORE audio_pump processes MediaBoundary:
+        // a real mixer tick runs in between; it must still tag old PCM with the old clock_source_epoch.
+        let cut_at = std::time::Instant::now();
+        let cut_gen = aux.playback_boundary(cut_at).unwrap();
+        tokio::time::sleep(Duration::from_millis(16)).await;
+
+        // Now deliver MediaBoundary + silence Track 2 (with debug log / realtime_flush OFF).
+        events.send(SourceEvent::MediaBoundary { generation: cut_gen, at: cut_at }).unwrap();
+        let silence = vec![0u8; 6144 * 4];
+        events.send(SourceEvent::AudioData {
+            tts: false, rate: 48_000, channels: 2, data: silence,
+            capture_nanos: None, media_lane: None, received_at: std::time::Instant::now(),
+        }).unwrap();
+        recv_aac_aus(&peer, track1_count + 5, &mut aac_aus).await;
+        assert!(aac_aus.len() >= track1_count + 5,
+            "expected >=5 Track-2 AAC AUs after boundary, total={} track1={}", aac_aus.len(), track1_count);
+
+        // Decode entire stream continuously: Track-1 is loud, Track-2 settles cleanly to silence.
+        let mut dec = oxideav_aac::decode::StreamDecoder::new();
+        let mut decoded_peaks = Vec::new();
+        for au in &aac_aus {
+            let pcm = dec.decode_raw_data_block(2, 3, 48_000, 2, 1, au).unwrap().pcm;
+            decoded_peaks.push(pcm.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0));
+        }
+        assert!(decoded_peaks[..track1_count].iter().any(|&p| p > 5_000),
+            "Track-1 decoded AUs must contain loud tone: {decoded_peaks:?}");
+        assert!(decoded_peaks.last().copied().unwrap_or(i32::MAX) <= 2,
+            "Track-2 post-boundary decoded AUs must settle to silence: {decoded_peaks:?}");
+        task.abort();
+        let _ = task.await;
     }
 }

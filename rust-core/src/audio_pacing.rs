@@ -240,6 +240,7 @@ pub(crate) struct PacingTrace {
     pub expired_media: u64,
     pub expired_aac: u64,
     pub aac_input_overflow: u64,
+    pub media_queue_ms: u32,
     pub costs: WindowCosts,
     pub dropped: DroppedFrames,
     expired_ingress_fragment: Option<(ExpiredIngressScope, usize)>,
@@ -502,7 +503,7 @@ impl PacingTrace {
         Self { stream_id: None, rtsp: None, first_media_mono_ns: None,
             startup: MissedTicks::default(), playback: MissedTicks::default(),
             navigation_only: MissedTicks::default(), speech_without_media: MissedTicks::default(),
-            recovered: 0, expired_media: 0, expired_aac: 0, aac_input_overflow: 0,
+            recovered: 0, expired_media: 0, expired_aac: 0, aac_input_overflow: 0, media_queue_ms: 0,
             costs: WindowCosts::default(), dropped: Default::default(), expired_ingress_fragment: None, previous: Default::default(),
             last_report: Instant::now(), window_start_ns: crate::timing::monotonic_nanos() }
     }
@@ -522,6 +523,7 @@ impl PacingTrace {
         self.expired_media = 0;
         self.expired_aac = 0;
         self.aac_input_overflow = 0;
+        self.media_queue_ms = 0;
         self.costs = WindowCosts::default();
         self.dropped = DroppedFrames::default();
         self.expired_ingress_fragment = None;
@@ -593,7 +595,7 @@ impl PacingTrace {
             "startup_silence_recoveries={} startup_silence_skipped_frames={} startup_max_late_us={} firstMediaMonoNs={} ",
             "nav_only_recoveries={} nav_only_skipped_frames={} nav_only_max_late_us={} ",
             "speech_without_media_recoveries={} speech_without_media_skipped_frames={} speech_without_media_max_late_us={} ",
-            "clockAnchorMonoBootNs={} wake={} pcmDispatch={} pcmEnqueue={} mix={} aac={} udp={} peakMixCpuUs={}"),
+            "mediaQueueMs={} clockAnchorMonoBootNs={} wake={} pcmDispatch={} pcmEnqueue={} mix={} aac={} udp={} peakMixCpuUs={}"),
             label, now, start, reason, self.playback.recoveries, self.playback.skipped, self.dropped.media, self.dropped.tts_overflow,
             self.dropped.voice_overflow, self.recovered, self.expired_media, self.expired_aac,
             self.aac_input_overflow, self.playback.max_late_us, media_delta,
@@ -604,7 +606,7 @@ impl PacingTrace {
             self.startup.max_late_us, first_media,
             self.navigation_only.recoveries, self.navigation_only.skipped, self.navigation_only.max_late_us,
             self.speech_without_media.recoveries, self.speech_without_media.skipped, self.speech_without_media.max_late_us,
-            anchor, costs.wake, costs.pcm_dispatch, costs.pcm_enqueue, costs.mix, costs.aac, costs.udp,
+            self.media_queue_ms, anchor, costs.wake, costs.pcm_dispatch, costs.pcm_enqueue, costs.mix, costs.aac, costs.udp,
             costs.mix_cpu_us.map_or_else(|| "NA".into(), |n| n.to_string()))
     }
 }
@@ -618,10 +620,11 @@ impl Drop for PacingTrace {
 pub(crate) fn period(rate: u32) -> Duration { Duration::from_nanos(352 * 1_000_000_000 / u64::from(rate)) }
 
 /// 提升音频实时线程调度优先级（对齐 Android THREAD_PRIORITY_URGENT_AUDIO=-19 / AUDIO=-16），
+/// 回退梯队 [-19, -16, -12] 严格高于 hypercar-core（[-10, -6, -4]），
 /// 避免在 ColorOS 等系统后台被压到省电核导致 7.33ms 节拍抖动与 AAC 过期丢帧。
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn elevate_audio_thread_priority(role: &str) -> Option<i32> {
-    for target in [-19, -16, -10] {
+    for target in [-19, -16, -12] {
         if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, target) } == 0 {
             crate::emit_log(&format!("AUDIO-THREAD: elevated {role} tid={} nice={target}", thread_id()));
             return Some(target);
@@ -636,6 +639,26 @@ pub(crate) fn elevate_audio_thread_priority(_role: &str) -> Option<i32> {
     None
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn elevate_worker_thread_priority(role: &str) -> Option<i32> {
+    // Keep Tokio I/O workers (CarLife TCP audio reader / AirPlay control) above default nice=0
+    // so ColorOS app switches do not starve socket reads for 400ms+, while staying strictly below
+    // dedicated hypercar-audio / hypercar-aac threads ([-19, -16, -12]).
+    for target in [-10, -6, -4] {
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, target) } == 0 {
+            crate::emit_log(&format!("AUDIO-THREAD: elevated {role} tid={} nice={target}", thread_id()));
+            return Some(target);
+        }
+    }
+    crate::emit_log(&format!("AUDIO-THREAD: {role} tid={} kept default nice (setpriority denied)", thread_id()));
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn elevate_worker_thread_priority(_role: &str) -> Option<i32> {
+    None
+}
+
 pub(crate) fn current_pcm_due(scheduled: Instant, missed_frames: u64, rate: u32) -> Instant {
     let missed_slots = missed_frames / crate::audio_out::SAMPLES_PER_PACKET as u64;
     let slot_ns = period(rate).as_nanos() as u64;
@@ -643,14 +666,12 @@ pub(crate) fn current_pcm_due(scheduled: Instant, missed_frames: u64, rate: u32)
 }
 
 pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_millis(60);
-// Realtime AAC (type=102) carries a 280ms live_until budget to cover BMW MGU-77's ~214ms buffer
-// and ColorOS app-switch wake/MediaCodec jitter; keep catch-up recovery aligned inside that budget
-// so AacTiming::deadline() = min(live_until, recover_until) does not shrink it back down to 60ms.
-pub(crate) const AAC_RECOVERY_DEADLINE: Duration = Duration::from_millis(240);
-// Time spent waiting for the mixer to accept a realtime media event.
-// Align with AAC_RECOVERY_DEADLINE (240ms) so ColorOS 100-200ms app-switch dispatch stalls
-// do not reject fresh buffered PCM upstream and starve the mixer into zero-fill silence.
-pub(crate) const REALTIME_MEDIA_INGRESS_MAX_AGE: Duration = Duration::from_millis(240);
+// Realtime AAC (type=102) carries a 350ms live_until budget; keep catch-up recovery aligned
+// inside that budget so AacTiming::deadline() = min(live_until, recover_until) preserves
+// headroom without letting stale audio build long-lived end-to-end latency.
+pub(crate) const AAC_RECOVERY_DEADLINE: Duration = Duration::from_millis(320);
+// Time spent waiting for the mixer to accept a realtime media event, aligned with AAC_RECOVERY_DEADLINE.
+pub(crate) const REALTIME_MEDIA_INGRESS_MAX_AGE: Duration = Duration::from_millis(320);
 pub(crate) const MAX_RECOVERY_BLOCKS: usize = 8;
 
 pub(crate) fn media_fade_frames(rate: u32) -> u32 {
@@ -1234,10 +1255,10 @@ mod tests {
     fn aac_100ms_app_switch_stall_keeps_fresh_100ms_cushion_when_missed_exceeds_max_blocks() {
         let rate = 48_000;
         let spf = crate::audio_out::SAMPLES_PER_PACKET;
-        // Verify exact production boundary: 8 missed slots (< 240ms) needs no scan; 9th slot (> MAX_RECOVERY_BLOCKS) MUST scan.
+        // Verify exact production boundary: 8 missed slots (< 320ms) needs no scan; 9th slot (> MAX_RECOVERY_BLOCKS) MUST scan.
         assert!(!needs_recent_recovery_scan(Duration::from_millis(60), 8 * spf as u64, AAC_RECOVERY_DEADLINE));
         assert!(needs_recent_recovery_scan(Duration::from_millis(66), 9 * spf as u64, AAC_RECOVERY_DEADLINE));
-        assert!(needs_recent_recovery_scan(Duration::from_millis(240), 0, AAC_RECOVERY_DEADLINE));
+        assert!(needs_recent_recovery_scan(Duration::from_millis(320), 0, AAC_RECOVERY_DEADLINE));
 
         let now = Instant::now();
         // 100ms ColorOS app-switch stall: 13 missed slots (> MAX_RECOVERY_BLOCKS=8), while late < 240ms.
@@ -1260,9 +1281,9 @@ mod tests {
     #[test]
     fn realtime_media_ingress_max_age_covers_coloros_app_switch_dispatch_stall() {
         let now = Instant::now();
-        // 143.6ms ColorOS app-switch pcmDispatch pause must stay fresh instead of triggering zeroFill.
-        assert!(!realtime_media_expired(now, now - Duration::from_millis(150)));
-        assert!(!realtime_media_expired(now, now - Duration::from_millis(239)));
-        assert!(realtime_media_expired(now, now - Duration::from_millis(240)));
+        // ColorOS 17 app-switch dispatch stalls up to 319ms stay fresh while older stale backlog expires at 320ms.
+        assert!(!realtime_media_expired(now, now - Duration::from_millis(250)));
+        assert!(!realtime_media_expired(now, now - Duration::from_millis(319)));
+        assert!(realtime_media_expired(now, now - Duration::from_millis(320)));
     }
 }

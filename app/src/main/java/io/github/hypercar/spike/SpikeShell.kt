@@ -70,6 +70,8 @@ object SpikeShell {
     @OptIn(ExperimentalCoroutinesApi::class)
     private val wifiProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     @OptIn(ExperimentalCoroutinesApi::class)
+    private val oplusProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    @OptIn(ExperimentalCoroutinesApi::class)
     private val callAudioProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     @OptIn(ExperimentalCoroutinesApi::class)
     private val hfpIdentityProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
@@ -203,6 +205,20 @@ object SpikeShell {
 
     suspend fun isWifiSelectionAwaitingChoice(token: String): Boolean =
         readWifiState(200L) { it.isWifiSelectionAwaitingChoice(token) } == true
+
+    suspend fun probeOplusAppSetting(authority: String, key: String): String {
+        val bound = service ?: return "unbound"
+        val read = oplusProbeScope.async { runCatching { bound.probeOplusAppSetting(authority, key) }.getOrElse { "err ${it.javaClass.simpleName}" } }
+        return try { withTimeoutOrNull(2_000L) { read.await() } ?: "timeout" }
+        finally { read.cancel() }
+    }
+
+    suspend fun setOplusAppSetting(authority: String, key: String, value: String): String {
+        val bound = service ?: return "unbound"
+        val write = oplusProbeScope.async { runCatching { bound.setOplusAppSetting(authority, key, value) }.getOrElse { "err ${it.javaClass.simpleName}" } }
+        return try { withTimeoutOrNull(2_000L) { write.await() } ?: "timeout" }
+        finally { write.cancel() }
+    }
 
     private suspend fun readWifiState(waitMs: Long, query: (ISpikeShell) -> Boolean): Boolean? {
         val bound = service ?: return null

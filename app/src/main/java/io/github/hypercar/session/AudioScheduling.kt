@@ -22,9 +22,10 @@ internal class AudioScheduling {
     data class Stats(val nice: Int?, val group: String, val cpuNs: Long?, val waitNs: Long?, val comm: String = "hypercar-audio")
     private data class Sample(val stream: String, val tid: Int, val at: Long, val stats: Stats)
     private var last: Sample? = null
+    private var lastAac: Sample? = null
     private var reportedAt = 0L
 
-    fun observe(line: String, now: Long, read: (Int) -> Stats? = ::readThread): String? {
+    fun observe(line: String, now: Long, read: ((Int) -> Stats?)? = null): String? {
         if (!line.startsWith("AUDIO-PACING: ") || " reason=periodic " !in line) return null
         fun field(key: String) = line.substringAfter(" $key=", "").substringBefore(' ')
         val at = field("monoNs").toLongOrNull() ?: return null
@@ -36,28 +37,74 @@ internal class AudioScheduling {
         val end = wake[1].toLongOrNull() ?: return null
         val tid = wake[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
         if (start <= 0 || end !in start..at) return null
-        val current = read(tid) ?: return null
+        val current = if (read != null) read(tid) else readThread(tid, isAac = false)
+        if (current == null) {
+            lastAac = null
+            return null
+        }
         val previous = last?.takeIf { it.stream == stream && it.tid == tid && now - it.at <= 10_000_000_000L }
         last = Sample(stream, tid, at, current)
+
+        // Also sample dedicated hypercar-aac thread when AUDIO-PACING carries a valid `aac=start,end,tid`.
+        // Reset the AAC baseline whenever `aac` is absent/invalid or its thread disappears so deltas stay exact.
+        val aacField = field("aac").split(',')
+        var aacTid: Int? = null
+        var aacCallMs: Long? = null
+        var aacCurrent: Stats? = null
+        var aacPrevious: Sample? = null
+        if (aacField.size == 3) {
+            val aStart = aacField[0].toLongOrNull()
+            val aEnd = aacField[1].toLongOrNull()
+            val aTid = aacField[2].toIntOrNull()?.takeIf { it > 0 }
+            if (aStart != null && aEnd != null && aTid != null && aStart > 0 && aEnd in aStart..at) {
+                aacTid = aTid
+                aacCallMs = (aEnd - aStart) / 1_000_000
+                aacCurrent = if (read != null) read(aTid) else readThread(aTid, isAac = true)
+                if (aacCurrent != null) {
+                    aacPrevious = lastAac?.takeIf { it.stream == stream && it.tid == aTid && now - it.at <= 10_000_000_000L }
+                    lastAac = Sample(stream, aTid, at, aacCurrent)
+                } else {
+                    lastAac = null
+                }
+            } else {
+                lastAac = null
+            }
+        } else {
+            lastAac = null
+        }
+
         val lateMs = (end - start) / 1_000_000
-        if (previous != null && lateMs < 100 && previous.stats.nice == current.nice &&
-            previous.stats.group == current.group && at - reportedAt < 30_000_000_000L) return null
+        val aacSlow = aacCallMs != null && aacCallMs >= 100
+        val aacChanged = aacCurrent != null && aacPrevious != null &&
+            (aacPrevious.stats.nice != aacCurrent.nice || aacPrevious.stats.group != aacCurrent.group)
+        if (previous != null && lateMs < 100 && !aacSlow && !aacChanged &&
+            previous.stats.nice == current.nice && previous.stats.group == current.group &&
+            at - reportedAt < 30_000_000_000L) return null
         reportedAt = at
         fun delta(value: Long?, old: Long?) =
             if (value != null && old != null && value >= old) ((value - old) / 1_000_000).toString() else "NA"
+        val aacSuffix = if (aacTid != null && aacCurrent != null) {
+            " aacTid=$aacTid aacCallMs=${aacCallMs ?: "NA"} aacNice=${aacCurrent.nice ?: "NA"} " +
+                "aacGroup=${aacCurrent.group} aacIntervalMs=${delta(at, aacPrevious?.at)} " +
+                "aacCpuMs=${delta(aacCurrent.cpuNs, aacPrevious?.stats?.cpuNs)} " +
+                "aacWaitMs=${delta(aacCurrent.waitNs, aacPrevious?.stats?.waitNs)}"
+        } else {
+            ""
+        }
         return "AUDIO-SCHED: streamConnectionID=$stream tid=$tid comm=${current.comm} monoNs=$at wakeLateMs=$lateMs " +
             "nice=${current.nice ?: "NA"} group=${current.group} intervalMs=${delta(at, previous?.at)} " +
-            "cpuMs=${delta(current.cpuNs, previous?.stats?.cpuNs)} waitMs=${delta(current.waitNs, previous?.stats?.waitNs)}"
+            "cpuMs=${delta(current.cpuNs, previous?.stats?.cpuNs)} waitMs=${delta(current.waitNs, previous?.stats?.waitNs)}$aacSuffix"
     }
 
-    private fun readThread(tid: Int): Stats? {
+    private fun readThread(tid: Int, isAac: Boolean): Stats? {
         val task = File("/proc/self/task/$tid")
         if (!task.isDirectory) return null
         fun read(name: String) = runCatching { File(task, name).readText().trim() }.getOrNull()
-        // ART renames JNI-attached native daemon threads to "Thread-N"; accept both the original
-        // name and ART's attached daemon name while still rejecting unrelated recycled threads.
+        // ART renames JNI-attached native daemon threads to "Thread-N"; verify the exact expected
+        // audio vs AAC role name so hypercar-audio and hypercar-aac never cross-match recycled TIDs.
         val comm = read("comm") ?: return null
-        if (comm != "hypercar-audio" && !comm.startsWith("Thread-")) return null
+        val expected = if (isAac) "hypercar-aac" else "hypercar-audio"
+        if (comm != expected && !comm.startsWith("Thread-")) return null
         val stat = read("schedstat")?.split(' ')
         val cpuset = read("cpuset") ?: read("cgroup")?.lineSequence()?.firstOrNull { ":cpuset:" in it }
         val group = cpuset?.substringAfterLast('/')?.takeIf { it in groups } ?: "NA"

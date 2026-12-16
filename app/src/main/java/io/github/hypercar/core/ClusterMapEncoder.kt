@@ -155,7 +155,7 @@ class ClusterMapEncoder private constructor(
         }
 
         internal fun open(w: Int, h: Int, x: Int, y: Int, sw: Int, sh: Int, fps: Int, round: Long, cardGeneration: Long): ClusterMapEncoder? {
-            if (round != ClusterMapVideoState.MAP_ROUND || fps !in 1..4 || !available(w, h) ||
+            if (round != ClusterMapVideoState.MAP_ROUND || fps !in 1..5 || !available(w, h) ||
                 sw < 64 || sh < 48 || x < 0 || y < 0 || x + sw > w || y + sh > h) return null
             val source = currentMap()?.takeIf { it.generation == cardGeneration } ?: return null
             val card = if (source is CarWithMap) source.forEncoder() ?: return null else source
@@ -180,7 +180,8 @@ class ClusterMapEncoder private constructor(
     @Volatile private var card = card
     private var layout = ClusterMapLayout(initialSafe, initialSafe)
     private data class CaptureLog(val card: Long, val view: DisplayRect, val safe: DisplayRect,
-                                  val width: Int, val height: Int, val nativeCrop: Boolean, val cropLeft: Int)
+                                  val width: Int, val height: Int, val nativeCrop: Boolean, val cropLeft: Int,
+                                  val routeActive: Boolean)
     private var lastCaptureLog: CaptureLog? = null
     private var lastDropLogAt = 0L
     private var lastDropReason: String? = null
@@ -190,6 +191,7 @@ class ClusterMapEncoder private constructor(
     private var lastProgressAt = 0L
     private var captureMisses = 0L
     private var codecTimeouts = 0L
+    private var loggedFirstEncoded = false
 
     private var uiNight: Boolean? = null
     private var mapNight = false
@@ -311,14 +313,14 @@ class ClusterMapEncoder private constructor(
                 Rect(it.x, it.y, it.right, it.bottom)
             }
             val capture = CaptureLog(source.generation, layout.view, layout.safe, map.width, map.height,
-                native != null, crop?.left ?: plan.left)
+                native != null, crop?.left ?: plan.left, before.routeActive)
             val luma = observeGrid(map, crop, lastCaptureLog != capture)
             if (lastCaptureLog != capture) {
                 lastCaptureLog = capture
                 HyperCarRepo.log("CLUSTER: map sample card=${capture.card} area=${areaWidth}x$areaHeight " +
                     "sample=${map.width}x${map.height} nativeCrop=${capture.nativeCrop} " +
                     "source=${source.width}x${source.height} crop=(${plan.left},${plan.top},${plan.width},${plan.height}) " +
-                    "fallbackCrop=${crop?.toShortString() ?: "none"} fullscreenGuidance=$fullscreenGuidance " +
+                    "fallbackCrop=${crop?.toShortString() ?: "none"} fullscreenGuidance=$fullscreenGuidance routeActive=${before.routeActive} " +
                     "bannerTop=${layout.bannerTop.toInt()} bannerHeight=${layout.bannerHeight.toInt()} " +
                     "nonBlackPct=${luma.nonBlackPct}% avgLuma=${luma.avgLuma} maxLuma=${luma.maxLuma} alphaMin=${luma.alphaMin} " +
                     "elapsed=${SystemClock.elapsedRealtime() - beganAt}ms")
@@ -449,8 +451,32 @@ class ClusterMapEncoder private constructor(
         } finally { next.map.recycle() }
         val bytes = samples.await(timeout) ?: run { codecTimeouts++; return null }
         if (mapSample(next.source)?.revision != next.guidance) return null
+        if (!loggedFirstEncoded) {
+            loggedFirstEncoded = true
+            HyperCarRepo.log("CLUSTER: first encoded sample card=${card.generation} sync=$sync idr=${containsIdrNal(bytes)} bytes=${bytes.size} guidance=${next.guidance}")
+        }
         lastSampleGuidance = next.guidance
         return bytes
+    }
+
+    private fun containsIdrNal(bytes: ByteArray): Boolean {
+        var i = 0
+        while (i + 3 < bytes.size) {
+            if (bytes[i] == 0.toByte() && bytes[i + 1] == 0.toByte()) {
+                val nalStart = when {
+                    bytes[i + 2] == 1.toByte() -> i + 3
+                    i + 4 < bytes.size && bytes[i + 2] == 0.toByte() && bytes[i + 3] == 1.toByte() -> i + 4
+                    else -> -1
+                }
+                if (nalStart in bytes.indices) {
+                    if ((bytes[nalStart].toInt() and 0x1F) == 5) return true
+                    i = nalStart + 1
+                    continue
+                }
+            }
+            i++
+        }
+        return false
     }
 
     override fun close() {

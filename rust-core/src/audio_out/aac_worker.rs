@@ -3,13 +3,14 @@ use crate::{aac::AacEncoder, audio_pacing::StageSpan, buffered_ownership::Owners
 use std::{collections::VecDeque, io, sync::{Arc, atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}}, time::{Duration, Instant}};
 use tokio::sync::watch;
 
-// A 352-frame mixer block represents about 7–8 ms at the supported rates.
-pub(super) const QUEUED_BLOCKS: usize = 8;
+// A 352-frame mixer block represents ~7.33 ms at 48 kHz. 32 blocks (~235 ms) gives ample
+// headroom for app-switch jitter without allowing long-lived output backlog buildup.
+pub(super) const QUEUED_BLOCKS: usize = 32;
 const CHANNELS: usize = crate::audio_out::CHANNELS;
 const AU_SAMPLES: usize = crate::aac::FRAMES * CHANNELS;
 const RECOVERY_GOOD_UNITS: u8 = 3;
 const RECOVERY_EXPIRED_UNITS: u8 = 3;
-const CATCH_UP_MAX_SUBMITTED: usize = 6;
+const CATCH_UP_MAX_SUBMITTED: usize = 10;
 const RECOVERY_RESTART_INTERVAL: Duration = Duration::from_secs(1);
 const RECOVERY_ZERO_OUTPUT_STALL: Duration = Duration::from_secs(1);
 const NO_INPUT_DROP: u64 = u64::MAX;
@@ -31,6 +32,7 @@ struct Input {
     pcm: Box<[i16]>,
     timing: AacTiming,
     mix: Option<MediaMix>,
+    media_epoch: Option<u64>,
 }
 
 pub(super) struct MediaMix {
@@ -170,6 +172,10 @@ impl AacInput {
         self.partial_mix.clear();
         self.partial_pieces.clear();
         self.timing = None;
+    }
+
+    fn has_partial_auxiliary(&self) -> bool {
+        !self.partial.is_empty() && self.timing.is_some_and(|t| t.auxiliary != AuxiliaryPcm::None)
     }
 
     fn trim_partial_recovery(&mut self, now: Instant) -> bool {
@@ -363,19 +369,37 @@ pub(super) struct AacWorker {
     fade_retry: watch::Sender<Option<FadeTag>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EncoderReset {
+    None,
+    FullRestart,
+    SoftwareOverlap,
+}
+
 impl AacWorker {
     pub fn start(encoder: AacEncoder, ownership: watch::Receiver<Ownership>, realtime: bool) -> io::Result<Self> {
         let rate = encoder.sample_rate();
+        let software_backend = encoder.is_software();
         let mut encoder = Some(encoder);
         let mut previous = ownership.borrow().losses;
-        Self::spawn_resettable(ownership, rate, move |generation, restart, pcm| {
-            // Thread priority (-19/-16/-10) is already elevated once on hypercar-aac startup.
-            if generation != previous || restart {
+        Self::spawn_with_reset(ownership, rate, software_backend, move |generation, reset, pcm| {
+            // Thread priority (-19/-16/-12) is already elevated once on hypercar-aac startup.
+            if generation != previous || reset == EncoderReset::FullRestart {
                 encoder.take();
                 previous = generation;
             }
             if encoder.is_none() {
                 encoder = Some(if realtime { AacEncoder::realtime(rate)? } else { AacEncoder::at_rate(rate)? });
+            } else if reset == EncoderReset::SoftwareOverlap {
+                if let Some(enc) = encoder.as_mut() {
+                    if let Err(err) = enc.reset_software_overlap() {
+                        crate::emit_log(&format!(
+                            "AAC-ENC: software overlap reset failed ({err}); recreating encoder"
+                        ));
+                        encoder.take();
+                        encoder = Some(if realtime { AacEncoder::realtime(rate)? } else { AacEncoder::at_rate(rate)? });
+                    }
+                }
             }
             let result = encoder.as_mut().unwrap().encode(pcm);
             if result.is_err() { encoder.take(); }
@@ -391,10 +415,22 @@ impl AacWorker {
         Self::spawn_resettable(ownership, 48_000, move |generation, _, pcm| encode(generation, pcm))
     }
 
+    #[cfg(test)]
     fn spawn_resettable(
         ownership: watch::Receiver<Ownership>,
         rate: u32,
-        encode: impl FnMut(u64, bool, &[i16]) -> io::Result<Vec<Vec<u8>>> + Send + 'static,
+        mut encode: impl FnMut(u64, bool, &[i16]) -> io::Result<Vec<Vec<u8>>> + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn_with_reset(ownership, rate, false, move |generation, reset, pcm| {
+            encode(generation, reset == EncoderReset::FullRestart, pcm)
+        })
+    }
+
+    fn spawn_with_reset(
+        ownership: watch::Receiver<Ownership>,
+        rate: u32,
+        software_backend: bool,
+        encode: impl FnMut(u64, EncoderReset, &[i16]) -> io::Result<Vec<Vec<u8>>> + Send + 'static,
     ) -> io::Result<Self> {
         let (input, jobs) = mpsc::sync_channel::<Input>(QUEUED_BLOCKS);
         let (results, output) = mpsc::sync_channel(QUEUED_BLOCKS);
@@ -417,6 +453,8 @@ impl AacWorker {
             crate::audio_pacing::elevate_audio_thread_priority("hypercar-aac");
             let mut encode = encode;
             let mut generation = None;
+            let mut last_media_epoch: Option<u64> = None;
+            let mut pending_software_overlap_reset = false;
             let mut pcm = AacInput::default();
             let mut ready = Vec::new();
             let mut recovery: Option<CodecRecovery> = None;
@@ -429,6 +467,8 @@ impl AacWorker {
                 let now = Instant::now();
                 if generation != Some(job.generation) {
                     generation = Some(job.generation);
+                    last_media_epoch = None;
+                    pending_software_overlap_reset = false;
                     pcm = AacInput { fade_frames, fade_position: fade_frames, ..AacInput::default() };
                     recovery = None;
                     last_restart_at = None;
@@ -441,10 +481,22 @@ impl AacWorker {
                     ownership_generation: job.generation, playback_generation: job.timing.playback_generation });
                 if scope.is_some() && pcm.splice_at_next_input != scope { pcm.splice_at_next_input = None; }
                 let mix = job.mix.as_ref().map_or(&[][..], |mix| &mix.frames);
+                // Filter expired jobs BEFORE advancing media_epoch so an expired mixed/only
+                // packet can never swallow a track-change overlap reset for the next live media job.
                 if job.timing.live_expired(now) {
                     if mix.iter().any(|frame| frame.splice) { pcm.splice_at_next_input = scope; }
                     input_drops.store(job.generation, Ordering::Release);
                     continue;
+                }
+                if let Some(epoch) = job.media_epoch {
+                    let epoch_changed = last_media_epoch.is_some_and(|prev| prev != epoch);
+                    last_media_epoch = Some(epoch);
+                    if software_backend && epoch_changed && job.timing.auxiliary == AuxiliaryPcm::None
+                        && !pcm.has_partial_auxiliary()
+                    {
+                        pcm.clear_partial();
+                        pending_software_overlap_reset = true;
+                    }
                 }
                 if pcm.trim_partial_recovery(now) {
                     input_drops.store(job.generation, Ordering::Release);
@@ -522,8 +574,16 @@ impl AacWorker {
                         no_output_since: Some(now),
                     });
                 }
+                let reset = if restart {
+                    pending_software_overlap_reset = false;
+                    EncoderReset::FullRestart
+                } else if std::mem::take(&mut pending_software_overlap_reset) {
+                    EncoderReset::SoftwareOverlap
+                } else {
+                    EncoderReset::None
+                };
                 let started = crate::timing::monotonic_nanos();
-                let frames = encode(job.generation, restart, &ready);
+                let frames = encode(job.generation, reset, &ready);
                 if frames.is_err() {
                     can_catch_up = false;
                     pcm.retire_partial_splice();
@@ -605,12 +665,12 @@ impl AacWorker {
 
     #[cfg(test)]
     pub fn submit(&self, generation: u64, pcm: &[i16], timing: AacTiming) -> io::Result<bool> {
-        self.submit_mixed(generation, pcm, timing, None)
+        self.submit_mixed(generation, pcm, timing, None, None)
     }
 
     pub fn submit_mixed(&self, generation: u64, pcm: &[i16], timing: AacTiming,
-        mix: Option<MediaMix>) -> io::Result<bool> {
-        match self.input.try_send(Input { generation, pcm: pcm.into(), timing, mix }) {
+        mix: Option<MediaMix>, media_epoch: Option<u64>) -> io::Result<bool> {
+        match self.input.try_send(Input { generation, pcm: pcm.into(), timing, mix, media_epoch }) {
             Ok(()) => Ok(true),
             Err(TrySendError::Full(_)) => Ok(false),
             Err(TrySendError::Disconnected(_)) => Err(io::Error::other("AAC worker stopped")),
@@ -658,10 +718,10 @@ mod tests {
         assert!(worker.submit(0, &[1000; AU_SAMPLES], timing(0)).unwrap());
         started.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(worker.submit_mixed(0, &[1000; BLOCK_SAMPLES], timing(au),
-            mix(BLOCK_SAMPLES, worker.fade_epoch(), true)).unwrap());
+            mix(BLOCK_SAMPLES, worker.fade_epoch(), true), None).unwrap());
         worker.clear_splice();
         let tail = AU_SAMPLES - BLOCK_SAMPLES;
-        assert!(worker.submit_mixed(0, &vec![1000; tail], timing(au + block), mix(tail, worker.fade_epoch(), false)).unwrap());
+        assert!(worker.submit_mixed(0, &vec![1000; tail], timing(au + block), mix(tail, worker.fade_epoch(), false), None).unwrap());
         release.send(()).unwrap();
         worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
         worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -669,7 +729,7 @@ mod tests {
         let samples = |values: [i16; 3]| values.into_iter().flat_map(i16::to_be_bytes).collect::<Vec<u8>>();
         assert_eq!(preserved.payload.unwrap().unwrap(), samples([0, 500, 1000]));
         worker.retry_splice(preserved.timing.unwrap().media_fade.unwrap(), None);
-        assert!(worker.submit_mixed(0, &[1000; AU_SAMPLES], timing(2 * au), mix(AU_SAMPLES, worker.fade_epoch(), false)).unwrap());
+        assert!(worker.submit_mixed(0, &[1000; AU_SAMPLES], timing(2 * au), mix(AU_SAMPLES, worker.fade_epoch(), false), None).unwrap());
         let next = worker.output.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(next.payload.unwrap().unwrap(), samples([1000; 3]));
     }
@@ -1502,5 +1562,58 @@ mod tests {
         let out = worker.output.recv_timeout(timeout).unwrap();
         assert_eq!(out.payload.unwrap(), Some(vec![42]));
         assert_eq!(restarts.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn software_backend_resets_overlap_on_media_epoch_change_without_debug_flush_or_restart() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let (tx, rx) = mpsc::channel();
+        let worker = AacWorker::spawn_with_reset(owner.subscribe(), 48_000, true, move |_gen, reset, pcm| {
+            tx.send((reset, pcm.len(), pcm.first().copied())).unwrap();
+            let count = pcm.len() / AU_SAMPLES;
+            Ok((0..count).map(|i| vec![pcm[i * AU_SAMPLES] as u8]).collect())
+        }).unwrap();
+        let timeout = Duration::from_secs(1);
+        // Note playback_generation=None (simulating debug log OFF / realtime_flush_enabled=false).
+        let mk = |ts, aux, live_until| AacTiming {
+            ts, recover_until: None, live_until: Some(live_until),
+            schedule: None, rtp_generation: Some(0), playback_generation: None,
+            auxiliary: aux, media_fade: None,
+        };
+        let live = || Instant::now() + Duration::from_secs(2);
+        let expired = || Instant::now() - Duration::from_millis(5);
+
+        // 1) Track A (epoch=1): 1 full AU + 1 leftover partial block.
+        assert!(worker.submit_mixed(0, &[10; AU_SAMPLES], mk(0, AuxiliaryPcm::None, live()), None, Some(1)).unwrap());
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), (EncoderReset::None, AU_SAMPLES, Some(10)));
+        assert_eq!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap(), Some(vec![10]));
+
+        assert!(worker.submit_mixed(0, &[11; BLOCK_SAMPLES], mk(1024, AuxiliaryPcm::None, live()), None, Some(1)).unwrap());
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), (EncoderReset::None, 0, None));
+        assert_eq!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap(), None);
+
+        // 2) Expired Mixed(epoch=2) must NOT advance last_media_epoch or swallow the reset for live None(epoch=2).
+        assert!(worker.submit_mixed(0, &[19; AU_SAMPLES], mk(2048, AuxiliaryPcm::Mixed, expired()), None, Some(2)).unwrap());
+
+        // 3) Live pure-media Track B (epoch=2): must discard track A pure-media partial & trigger SoftwareOverlap (not FullRestart).
+        assert!(worker.submit_mixed(0, &[20; AU_SAMPLES], mk(3072, AuxiliaryPcm::None, live()), None, Some(2)).unwrap());
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), (EncoderReset::SoftwareOverlap, AU_SAMPLES, Some(20)));
+        let out = worker.output.recv_timeout(timeout).unwrap();
+        assert_eq!(out.payload.unwrap(), Some(vec![20]));
+        let mut levels = crate::audio_levels::AacLevelWindow::default();
+        levels.observe(0, out.observation.unwrap(), out.encode_span.duration_ns());
+        let report = levels.take_report(0);
+        assert!(report.contains("queueRecoveryRestarts=0"), "SoftwareOverlap must not count as AAC-RESTART: {report}");
+
+        // 4) Auxiliary-only tail sitting in pcm.partial across epoch 2 -> 3 must NOT be wiped when pure-media Track C arrives.
+        assert!(worker.submit_mixed(0, &[77; BLOCK_SAMPLES], mk(4096, AuxiliaryPcm::Only, live()), None, Some(2)).unwrap());
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), (EncoderReset::None, 0, None));
+        assert_eq!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap(), None);
+
+        assert!(worker.submit_mixed(0, &[30; AU_SAMPLES], mk(4096 + (BLOCK_SAMPLES / CHANNELS) as u32, AuxiliaryPcm::None, live()), None, Some(3)).unwrap());
+        // The completed AU must start with sample 77 (preserved auxiliary tail), and no overlap reset interrupts it.
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), (EncoderReset::None, AU_SAMPLES, Some(77)));
+        assert_eq!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap(), Some(vec![77]));
     }
 }
