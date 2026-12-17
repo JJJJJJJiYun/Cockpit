@@ -46,6 +46,9 @@ import io.github.hypercar.core.VideoOutputMode
 import io.github.hypercar.core.VideoStats
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.shizuku.ShellBrokerHub
+import io.github.hypercar.shizuku.ShellBrokerKind
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hypercar.ui.theme.AmberWarning
 import io.github.hypercar.ui.theme.LocalAppPalette
 import io.github.hypercar.ui.theme.MintGreen
@@ -416,12 +419,15 @@ private fun ShizukuQuickConnectStrip(
         label = "shizuku-strip-press",
     )
 
+    val brokerKind by ShellBrokerHub.activeKind.collectAsStateWithLifecycle()
+    val engineName = if (brokerKind == ShellBrokerKind.BuiltIn) "内置引擎" else "Shizuku"
     val statusText = when {
-        ready && quickConnectSuppressed -> "Shizuku 已就绪 · 快连已避让"
-        ready && quickConnectEnabled -> "Shizuku 已就绪 · 快连守卫就绪"
+        ready && quickConnectSuppressed -> "$engineName 已就绪 · 快连已避让"
+        ready && quickConnectEnabled -> "$engineName 已就绪 · 快连守卫就绪"
+        ready && brokerKind == ShellBrokerKind.BuiltIn -> "内置引擎已就绪"
         ready -> stringResource(R.string.phone_shizuku_enhanced_mode)
         !degradedHint.isNullOrBlank() -> degradedHint
-        else -> stringResource(R.string.phone_off_tap_to_set_up)
+        else -> "未启动内置增强引擎 · 点此设置"
     }
     val rightBadge = if (ready) "›" else "去设置 ›"
     val dotColor = if (ready) MintGreen else AmberWarning

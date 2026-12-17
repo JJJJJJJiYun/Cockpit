@@ -11,6 +11,7 @@ import android.provider.Settings
 import android.view.Surface
 import android.view.MotionEvent
 import io.github.hypercar.BuildConfig
+import io.github.hypercar.shizuku.ShellBrokerHub
 import io.github.hypercar.carui.AmapEntry
 import io.github.hypercar.carui.MapPresentation
 import io.github.hypercar.core.CarWithMapIdentity
@@ -93,67 +94,139 @@ object SpikeShell {
         val bound = service ?: return null
         val broker = serviceBroker ?: return null
         val binder = bound.asBinder()
-        if (serviceDeath?.first != binder || !binder.isBinderAlive || !broker.isBinderAlive || broker != Shizuku.getBinder())
+        if (serviceDeath?.first != binder || !binder.isBinderAlive || !broker.isBinderAlive || broker != ShellBrokerHub.activeBinder())
             return null
         ConnectedBinding(ticket, bound, broker)
     }
+
+    @Volatile private var lastAppContext: Context? = null
+
+    init {
+        ShellBrokerHub.addChangeListener {
+            val activeBroker = ShellBrokerHub.activeBinder()
+            val migration = synchronized(bindingState) {
+                val oldBroker = serviceBroker
+                if (oldBroker != null && oldBroker !== activeBroker) {
+                    val oldService = service
+                    binding?.close()
+                    binding = null
+                    clearServiceDeath()
+                    service = null
+                    serviceBroker = null
+                    outputJournalDelivery?.close()
+                    outputJournalDelivery = null
+                    oldBroker to oldService
+                } else null
+            }
+            if (migration != null) {
+                val (oldBroker, oldService) = migration
+                val appCtx = lastAppContext
+                SpikeReport.add("SHELL", "代理切换，退役旧 UserService 释放恢复锁与显示资源")
+                outputJournalScope.launch {
+                    val retired = bindMutex.withLock {
+                        retireMigratedUserService(appCtx, oldBroker, oldService)
+                        val oldBinder = oldService?.asBinder()
+                        val deadline = android.os.SystemClock.elapsedRealtime() + 850L
+                        while (oldBinder != null && oldBinder.isBinderAlive &&
+                            android.os.SystemClock.elapsedRealtime() < deadline
+                        ) {
+                            delay(50L)
+                        }
+                        oldBinder == null || !oldBinder.isBinderAlive
+                    }
+                    SpikeReport.add("SHELL", "旧代理退役完成 retired=$retired")
+                    if (appCtx != null && activeBroker != null && activeBroker.isBinderAlive &&
+                        ShellBrokerHub.activeBinder() === activeBroker
+                    ) {
+                        runCatching { connect(appCtx) }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 仅在代理跨通道热迁移时调用：显式向旧代理下发 `USER_SERVICE_ARG_REMOVE=true`，
+     * 促发旧 `SpikeShellService` 执行 `stopForServiceExit` 释放 `call-output-recovery` OFD 文件锁、
+     * 虚拟屏和音频采集句柄，避免新代理接管通话恢复日志失败。
+     */
+    private fun retireMigratedUserService(context: Context?, oldBroker: IBinder, oldService: ISpikeShell?) {
+        runCatching { oldService?.stopAudioCapture() }
+        runCatching { oldService?.releaseDisplay() }
+        if (context != null && oldBroker.isBinderAlive) {
+            runCatching {
+                val remote = IShizukuService.Stub.asInterface(oldBroker)
+                val component = ComponentName(context.packageName, SpikeShellService::class.java.name)
+                val removeBundle = Bundle().apply {
+                    putParcelable(ShizukuApiConstants.USER_SERVICE_ARG_COMPONENT, component)
+                    userServiceTag(Process.myUid())?.let { putString(ShizukuApiConstants.USER_SERVICE_ARG_TAG, it) }
+                    putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_REMOVE, true)
+                }
+                remote.removeUserService(null, removeBundle)
+            }.onFailure {
+                SpikeReport.add("SHELL", "旧代理退役 removeUserService 异常: ${it.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun liveService(): ISpikeShell? = currentBinding()?.service
 
     @Volatile internal var onServiceReady: (() -> Unit)? = null
     internal val userServiceBinder: IBinder? get() = currentBinding()?.service?.asBinder()
 
     fun isConnected(): Boolean = userServiceBinder != null
 
-    fun startAudioCapture(owner: IBinder): android.os.ParcelFileDescriptor? = service?.startAudioCapture(owner)
+    fun startAudioCapture(owner: IBinder): android.os.ParcelFileDescriptor? = liveService()?.startAudioCapture(owner)
     fun startSplitAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
-        service?.startSplitAudioCapture(owner, navigationUid)
+        liveService()?.startSplitAudioCapture(owner, navigationUid)
     fun startTimedAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
-        service?.startTimedAudioCapture(owner, navigationUid)
+        liveService()?.startTimedAudioCapture(owner, navigationUid)
     internal fun startWechatSplitCapture(owner: IBinder, navUid: Int, wxUid: Int, offer: IWechatAudioOffer) =
         requestOutputJournal()?.startWechatSplitCapture(owner, navUid, wxUid, offer)
     internal fun findWechatVoiceWindow(caller: String): Boolean =
-        currentBinding()?.service?.findWechatVoiceWindow(caller) == true
+        liveService()?.findWechatVoiceWindow(caller) == true
 
     internal fun clickWechatVoiceButton(caller: String, answer: Boolean, guard: IWechatClickGuard) =
-        currentBinding()?.service?.clickWechatVoiceButton(caller, answer, guard) == true
+        liveService()?.clickWechatVoiceButton(caller, answer, guard) == true
 
     internal fun setWechatIncoming(owner: IBinder, incoming: Boolean) {
-        service?.setWechatIncoming(owner, incoming)
+        liveService()?.setWechatIncoming(owner, incoming)
     }
-    fun stopAudioCapture() { service?.stopAudioCapture() }
+    fun stopAudioCapture() { liveService()?.stopAudioCapture() }
     fun requestPlaybackMediaRefresh(owner: IBinder, admission: IPlaybackMediaRefreshAdmission): Boolean =
-        service?.requestPlaybackMediaRefresh(owner, admission) == true
+        liveService()?.requestPlaybackMediaRefresh(owner, admission) == true
     internal fun pollCallAudioIdentity(verify: Boolean, log: (String) -> Unit): CallAudioBridgeIdentity? {
-        val bound = (if (verify) requestOutputJournal() else service) ?: return null
+        val bound = (if (verify) requestOutputJournal() else liveService()) ?: return null
         return pollCallAudioIdentity(bound, verify, log)
     }
 
     internal fun probeHfpCallIdentity(stillOnHfp: () -> Boolean, log: (String) -> Unit): Deferred<String?>? {
-        val bound = currentBinding()?.service ?: return null
+        val bound = liveService() ?: return null
         return hfpIdentityProbeScope.async {
-            if (service !== bound || !stillOnHfp()) return@async null
+            if (liveService() !== bound || !stillOnHfp()) return@async null
             val call = runCatching { pollCallAudioIdentity(bound, verify = true, log) }.getOrNull()
-            call?.retryKey?.takeIf { service === bound && stillOnHfp() }
+            call?.retryKey?.takeIf { liveService() === bound && stillOnHfp() }
         }
     }
 
     private fun pollCallAudioIdentity(bound: ISpikeShell, verify: Boolean, log: (String) -> Unit): CallAudioBridgeIdentity? {
         val delivery = synchronized(callDiagnosticBindingLock) {
-            if (service !== bound) return null
+            if (liveService() !== bound) return null
             val binder = bound.asBinder()
             val current = callDiagnosticBinding?.takeIf { it.binder == binder }
                 ?: CallDiagnosticBinding(binder, CallAudioDiagnosticDelivery()).also { callDiagnosticBinding = it }
             current.delivery
         }
         val snapshot = bound.pollCallAudioIdentity(verify, delivery.publishedThrough) ?: return null
-        if (service !== bound || snapshot.size < 3) return null
+        if (liveService() !== bound || snapshot.size < 3) return null
         val firstSequence = snapshot[2].toLongOrNull()?.takeIf { it > 0 } ?: return null
         delivery.publish(CallAudioDiagnosticBatch(firstSequence, snapshot.drop(3))) { log("CALL-AUDIO: $it") }
-        if (service !== bound || snapshot[0].isEmpty() || snapshot[1].isEmpty()) return null
+        if (liveService() !== bound || snapshot[0].isEmpty() || snapshot[1].isEmpty()) return null
         return CallAudioBridgeIdentity(snapshot[0], snapshot[1])
     }
 
     internal suspend fun flushCallAudioDiagnosticsForExport(log: (String) -> Unit) {
-        val bound = service ?: return
+        val bound = liveService() ?: return
         val read = callAudioProbeScope.async {
             runCatching { pollCallAudioIdentity(bound, verify = false, log) }
         }
@@ -161,12 +234,12 @@ object SpikeShell {
         finally { read.cancel() }
     }
 
-    fun callAudioStatus(): String? = service?.callAudioStatus()
+    fun callAudioStatus(): String? = liveService()?.callAudioStatus()
     suspend fun awaitCallAudioOfferStatus(token: Long, offer: Long): String? {
-        val bound = service ?: return null
+        val bound = liveService() ?: return null
         // Await the result separately so an uninterruptible Binder call cannot extend the deadline.
         val read = callAudioProbeScope.async {
-            while (service === bound) {
+            while (liveService() === bound) {
                 val status = runCatching { bound.callAudioOfferStatus(token, offer) }.getOrElse { return@async null }
                 if (status != null) return@async status
                 delay(100L)
@@ -183,9 +256,9 @@ object SpikeShell {
     fun openCallAudio(owner: IBinder, token: Long, offer: Long, callId: String, rate: Int,
                       route: ICallAudioRoute): android.os.ParcelFileDescriptor? =
         requestOutputJournal()?.openCallAudio(owner, token, offer, callId, rate, route)
-    fun closeCallAudio(token: Long) { service?.closeCallAudio(token) }
-    fun revokeCallAudio(token: Long, offer: Long) { service?.revokeCallAudio(token, offer) }
-    fun audioCaptureStatus(): String = service?.audioCaptureStatus() ?: "shell disconnected"
+    fun closeCallAudio(token: Long) { liveService()?.closeCallAudio(token) }
+    fun revokeCallAudio(token: Long, offer: Long) { liveService()?.revokeCallAudio(token, offer) }
+    fun audioCaptureStatus(): String = liveService()?.audioCaptureStatus() ?: "shell disconnected"
     fun startBluetoothDiscoverable(owner: IBinder, token: String, seconds: Int): String =
         call("startBluetoothDiscoverable") { it.startBluetoothDiscoverable(owner, token, seconds) }
     fun stopBluetoothDiscoverable(token: String): String =
@@ -208,21 +281,27 @@ object SpikeShell {
         readWifiState(200L) { it.isWifiSelectionAwaitingChoice(token) } == true
 
     suspend fun probeOplusAppSetting(authority: String, key: String): String {
-        val bound = service ?: return "unbound"
-        val read = oplusProbeScope.async { runCatching { bound.probeOplusAppSetting(authority, key) }.getOrElse { "err ${it.javaClass.simpleName}" } }
+        val bound = liveService() ?: return "unbound"
+        val read = oplusProbeScope.async {
+            if (liveService() !== bound) return@async "unbound"
+            runCatching { bound.probeOplusAppSetting(authority, key) }.getOrElse { "err ${it.javaClass.simpleName}" }
+        }
         return try { withTimeoutOrNull(2_000L) { read.await() } ?: "timeout" }
         finally { read.cancel() }
     }
 
     suspend fun setOplusAppSetting(authority: String, key: String, value: String): String {
-        val bound = service ?: return "unbound"
-        val write = oplusProbeScope.async { runCatching { bound.setOplusAppSetting(authority, key, value) }.getOrElse { "err ${it.javaClass.simpleName}" } }
+        val bound = liveService() ?: return "unbound"
+        val write = oplusProbeScope.async {
+            if (liveService() !== bound) return@async "unbound"
+            runCatching { bound.setOplusAppSetting(authority, key, value) }.getOrElse { "err ${it.javaClass.simpleName}" }
+        }
         return try { withTimeoutOrNull(2_000L) { write.await() } ?: "timeout" }
         finally { write.cancel() }
     }
 
     private suspend fun readWifiState(waitMs: Long, query: (ISpikeShell) -> Boolean): Boolean? {
-        val bound = service ?: return null
+        val bound = liveService() ?: return null
         if (waitMs <= 0) return null
         // Binder reads cannot be interrupted. A stalled read must not hold up a new endpoint.
         val read = wifiProbeScope.async { runCatching { query(bound) }.getOrNull() }
@@ -250,7 +329,7 @@ object SpikeShell {
         call("prepareProjection") { it.prepareProjection(retainedMapName) }
 
     internal fun captureInstrumentMap(id: Int, w: Int, h: Int, plan: InstrumentMapCapture): android.graphics.Bitmap? {
-        val shell = service ?: return null
+        val shell = liveService() ?: return null
         return readMapPixels(plan) { memory ->
             shell.captureInstrumentMap(displayOwner, id, w, h, plan.areaWidth, plan.areaHeight,
                 plan.fillBackground, plan.left, memory)
@@ -321,6 +400,7 @@ object SpikeShell {
 
     /** 绑定（幂等）。返回人话结果，写进 spike 报告。 */
     suspend fun connect(context: Context, mapOnly: Boolean = false, current: () -> Boolean = { true }): String {
+        lastAppContext = context.applicationContext
         return bindMutex.withLock {
             if (!current()) return@withLock "expired"
             if (confirmCurrentHost(::currentBinding) { confirmHost(it.service, 750) }) {
@@ -360,7 +440,7 @@ object SpikeShell {
     }
 
     private suspend fun connectUnlocked(context: Context, mapOnly: Boolean): String {
-        val broker = Shizuku.getBinder()?.takeIf { it.isBinderAlive } ?: return "Shizuku 未运行"
+        val broker = ShellBrokerHub.activeBinder()?.takeIf { it.isBinderAlive } ?: return "特权 Shell 未运行"
         val deferred = CompletableDeferred<String>()
         val attempt = UserServiceBinding()
         val started = android.os.SystemClock.elapsedRealtime()
@@ -376,7 +456,7 @@ object SpikeShell {
                     if (binding !== attempt) return
                     attempt.callbackReceived.complete(Unit)
                     clearServiceDeath()
-                    if (!broker.isBinderAlive || broker != Shizuku.getBinder()) {
+                    if (!broker.isBinderAlive || broker != ShellBrokerHub.activeBinder()) {
                         died()
                         return
                     }
@@ -396,7 +476,7 @@ object SpikeShell {
                     withContext(Dispatchers.Main.immediate) {
                         synchronized(bindingState) {
                             if (binding !== attempt || callbackVersion != version) return@withContext
-                            if (!attached || !binder.isBinderAlive || !broker.isBinderAlive || broker != Shizuku.getBinder()) {
+                            if (!attached || !binder.isBinderAlive || !broker.isBinderAlive || broker != ShellBrokerHub.activeBinder()) {
                                 deferred.complete(HOST_UNAVAILABLE)
                                 return@withContext
                             }
@@ -468,13 +548,18 @@ object SpikeShell {
         val rpcs = if (isolated) mapRpcs else bindingRpcs
         rpcs.start(broker, attempt, bind = {
             runCatching {
-                if (Shizuku.getBinder() != broker) return@runCatching false
-                val version = Shizuku.getVersion()
-                // Match the pinned 13.1.5 SDK's unbind(false) gate. Earlier servers
-                // do not support detaching just this callback.
-                @android.annotation.SuppressLint("RestrictedApi")
-                val supportsDetach = version >= 14 || (version == 13 && Shizuku.getServerPatchVersion() >= 4)
-                if (attempt.closed.isCompleted || Shizuku.getBinder() != broker) return@runCatching false
+                if (ShellBrokerHub.activeBinder() != broker) return@runCatching false
+                val supportsDetach = if (ShellBrokerHub.isBuiltInActive()) {
+                    true
+                } else {
+                    val version = Shizuku.getVersion()
+                    // Match the pinned 13.1.5 SDK's unbind(false) gate. Earlier servers
+                    // do not support detaching just this callback.
+                    @android.annotation.SuppressLint("RestrictedApi")
+                    val externalDetach = version >= 14 || (version == 13 && Shizuku.getServerPatchVersion() >= 4)
+                    externalDetach
+                }
+                if (attempt.closed.isCompleted || ShellBrokerHub.activeBinder() != broker) return@runCatching false
                 if (isolated && !supportsDetach) return@runCatching false
                 canDetach = supportsDetach
                 remote.addUserService(conn, options)
@@ -502,7 +587,7 @@ object SpikeShell {
     internal val mapServiceBinder: IBinder? get() = mapService()?.asBinder()
 
     internal suspend fun bindIsolatedMap(context: Context, expected: Any, current: () -> Boolean): String {
-        val broker = Shizuku.getBinder()?.takeIf { it === expected && it.isBinderAlive } ?: return "expired"
+        val broker = ShellBrokerHub.activeBinder()?.takeIf { it === expected && it.isBinderAlive } ?: return "expired"
         if (!current() || isConnected()) return "expired"
         val attempt = UserServiceBinding()
         val callback = CompletableDeferred<IBinder?>()
@@ -514,7 +599,7 @@ object SpikeShell {
             }
         }
         fun eligible() = !attempt.closed.isCompleted && broker.isBinderAlive &&
-            Shizuku.getBinder() === broker && current() && !isConnected()
+            ShellBrokerHub.activeBinder() === broker && current() && !isConnected()
         var retained = false
         try {
             register(context, broker, attempt, conn, isolated = true)
@@ -541,8 +626,9 @@ object SpikeShell {
     }
 
     private fun requestOutputJournal(): ISpikeShell? = synchronized(bindingState) {
+        val bound = currentBinding()?.service ?: return null
         outputJournalDelivery?.request()
-        service
+        bound
     }
 
     private fun newOutputJournalDelivery(context: Context, bound: ISpikeShell, broker: IBinder): OutputJournalDelivery {
@@ -580,17 +666,17 @@ object SpikeShell {
         flags: Int = 0,
         name: String = "hypercar-d2",
     ): String = runCatching {
-        service?.createDisplay(displayOwner, surface, width, height, dpi, flags, name) ?: "ERR 未连接"
+        liveService()?.createDisplay(displayOwner, surface, width, height, dpi, flags, name) ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
 
     fun releaseDisplay(): String = runCatching {
-        service?.releaseDisplay() ?: "ERR 未连接"
+        liveService()?.releaseDisplay() ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
 
     internal data class MediaCardDisplay(val id: Int, val owner: ISpikeShell)
 
     internal fun createMediaCardDisplay(surface: Surface, width: Int, height: Int, dpi: Int) = runCatching {
-        val owner = checkNotNull(service) { "shell disconnected" }
+        val owner = checkNotNull(liveService()) { "shell disconnected" }
         val result = owner.createDisplay(displayOwner, surface, width, height, dpi, 0, MEDIA_CARD_DISPLAY_NAME)
         val id = result.removePrefix("OK id=").substringBefore(' ').toIntOrNull()
         check(id != null && id > 0) { result }
@@ -599,16 +685,16 @@ object SpikeShell {
 
     /** P2：只释放指定副屏（D1/D2 并存）。 */
     fun releaseDisplay(displayId: Int): String = runCatching {
-        service?.releaseDisplayById(displayId) ?: "ERR 未连接"
+        liveService()?.releaseDisplayById(displayId) ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
 
     fun status(): String = runCatching {
-        service?.status() ?: "ERR 未连接"
+        liveService()?.status() ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
 
     /** 真息屏：物理面板断电（系统保持唤醒），false=断电，true=点亮。 */
     fun setPhysicalScreenPower(on: Boolean): Boolean = runCatching {
-        service?.setPhysicalScreenPower(on) ?: false
+        liveService()?.setPhysicalScreenPower(on) ?: false
     }.getOrDefault(false)
 
     fun motion(displayId: Int, action: Int, x: Int, y: Int, downTimeMs: Long): String =
@@ -631,7 +717,7 @@ object SpikeShell {
         call("consoleKey") { it.consoleKey(displayId, keyCode, metaState) }
 
     private inline fun call(name: String, block: (ISpikeShell) -> String): String =
-        runCatching { service?.let(block) ?: "ERR 未连接" }.getOrElse {
+        runCatching { liveService()?.let(block) ?: "ERR 未连接" }.getOrElse {
             "ERR $name ${it.javaClass.simpleName}: ${it.message}"
         }
 

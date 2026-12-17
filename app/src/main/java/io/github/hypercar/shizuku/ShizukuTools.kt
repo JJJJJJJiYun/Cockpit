@@ -75,7 +75,7 @@ object ShizukuTools {
         java.util.concurrent.ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS,
             java.util.concurrent.ArrayBlockingQueue(1), java.util.concurrent.ThreadFactory { Thread(it, "Shizuku-grant") }
         ).apply { allowCoreThreadTimeOut(true) },
-        { Shizuku.getBinder()?.takeIf { it.isBinderAlive } },
+        { ShellBrokerHub.activeBinder()?.takeIf { it.isBinderAlive } },
         { IShizukuService.Stub.asInterface(it as IBinder).checkSelfPermission() },
     )
     val status = authorization.state
@@ -88,9 +88,17 @@ object ShizukuTools {
         Shizuku.addRequestPermissionResultListener { code, _ ->
             if (authorization.finishRequest(code)) refresh(app)
         }
-        Shizuku.addBinderReceivedListenerSticky { refresh(app) }
+        Shizuku.addBinderReceivedListenerSticky {
+            ShellBrokerHub.syncState()
+            refresh(app)
+        }
         Shizuku.addBinderDeadListener {
+            ShellBrokerHub.syncState()
             if (authorization.syncBroker()) refresh(app)
+        }
+        ShellBrokerHub.addChangeListener {
+            authorization.syncBroker()
+            refresh(app)
         }
         refresh(app)
     }
@@ -98,7 +106,8 @@ object ShizukuTools {
     fun refresh(context: Context) {
         val app = context.applicationContext
         scope.launch {
-            if (Shizuku.getBinder()?.isBinderAlive != true) {
+            ShellBrokerHub.syncState()
+            if (ShellBrokerHub.activeBinder()?.isBinderAlive != true) {
                 authorization.recordInstallation(isInstalled(app))
                 return@launch
             }
@@ -219,47 +228,75 @@ object ShizukuTools {
     }
 
     private fun doExec(command: String, timeoutMs: Long, canStart: (() -> Boolean)? = null): ExecResult {
-        val binder = rikka.shizuku.Shizuku.getBinder()
-            ?: return ExecResult(-1, "", "Shizuku 未连接")
+        val binder = ShellBrokerHub.activeBinder()
+            ?: return ExecResult(-1, "", "特权 Shell 未连接")
         return try {
             val service = IShizukuService.Stub.asInterface(binder)
             if (canStart?.invoke() == false) return ExecResult(-1, "", "启动请求已失效")
             val process = service.newProcess(arrayOf("sh", "-c", command), null, null)
-            // stderr 独立线程排空：否则 stderr 填满管道会让进程阻塞在写端、stdout 永远读不完
-            val errRef = AtomicReference<ByteArray?>(null)
-            val errThread = Thread {
-                try {
-                    process.errorStream.use { pfd ->
-                        errRef.set(FileInputStream(pfd.fileDescriptor).readBytes())
-                    }
-                } catch (_: Throwable) {
-                }
-            }.apply {
-                isDaemon = true
-                start()
-            }
-            val out = try {
-                process.inputStream.use { pfd ->
-                    FileInputStream(pfd.fileDescriptor).readBytes().decodeToString().trim()
-                }
-            } catch (_: Throwable) {
-                ""
-            }
-            val finished = try {
-                process.waitForTimeout(timeoutMs, TimeUnit.MILLISECONDS.toString())
-            } catch (_: Throwable) {
-                false
-            }
-            if (!finished) runCatching { process.destroy() }
-            runCatching { errThread.join(1_000) }
-            val code = try {
-                process.exitValue()
-            } catch (_: Throwable) {
-                -1
-            }
-            ExecResult(code, out, errRef.get()?.decodeToString()?.trim() ?: "")
+            runBoundedProcessIO(
+                timeoutMs = timeoutMs,
+                readStdout = {
+                    process.inputStream?.use { pfd -> FileInputStream(pfd.fileDescriptor).readBytes() } ?: ByteArray(0)
+                },
+                readStderr = {
+                    process.errorStream?.use { pfd -> FileInputStream(pfd.fileDescriptor).readBytes() } ?: ByteArray(0)
+                },
+                waitForTimeout = { ms -> process.waitForTimeout(ms, TimeUnit.MILLISECONDS.toString()) },
+                destroy = { process.destroy() },
+                exitValue = { process.exitValue() },
+            )
         } catch (t: Throwable) {
             ExecResult(-1, "", "命令执行失败：${t.message ?: t.javaClass.simpleName}")
         }
+    }
+
+    /**
+     * 并行排空 stdout / stderr，同时在调用线程按 [timeoutMs] 独立等待进程退出；
+     * 超时立即强杀进程打破管道阻塞，杜绝挂起命令导致永不返回。
+     */
+    internal fun runBoundedProcessIO(
+        timeoutMs: Long,
+        readStdout: () -> ByteArray,
+        readStderr: () -> ByteArray,
+        waitForTimeout: (Long) -> Boolean,
+        destroy: () -> Unit,
+        exitValue: () -> Int,
+    ): ExecResult {
+        val outRef = AtomicReference<ByteArray?>(null)
+        val errRef = AtomicReference<ByteArray?>(null)
+        val outThread = Thread({
+            runCatching { outRef.set(readStdout()) }
+        }, "cockpit-exec-out").apply {
+            isDaemon = true
+            start()
+        }
+        val errThread = Thread({
+            runCatching { errRef.set(readStderr()) }
+        }, "cockpit-exec-err").apply {
+            isDaemon = true
+            start()
+        }
+        val finished = runCatching { waitForTimeout(timeoutMs) }.getOrDefault(false)
+        if (!finished) {
+            runCatching { destroy() }
+        }
+        runCatching { outThread.join(500) }
+        runCatching { errThread.join(500) }
+        val pipeTimedOut = outThread.isAlive || errThread.isAlive
+        if (pipeTimedOut) {
+            runCatching { destroy() }
+            runCatching { outThread.interrupt() }
+            runCatching { errThread.interrupt() }
+        }
+        val code = if (finished && !pipeTimedOut) runCatching { exitValue() }.getOrDefault(-1) else -1
+        val out = outRef.get()?.decodeToString()?.trim().orEmpty()
+        val errRaw = errRef.get()?.decodeToString()?.trim().orEmpty()
+        val err = when {
+            !finished && errRaw.isEmpty() -> "命令执行超时 (${timeoutMs}ms)"
+            pipeTimedOut && errRaw.isEmpty() -> "输出管道读取超时"
+            else -> errRaw
+        }
+        return ExecResult(code, out, err)
     }
 }

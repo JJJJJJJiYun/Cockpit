@@ -440,14 +440,19 @@ internal fun StartupReadiness.radioSettingsEntries(): List<Pair<Int, String>> = 
 }
 
 @Composable
-private fun degradedChipHint(snapshot: SessionSnapshot, startup: StartupReadiness): String? = when {
-    snapshot.shizukuReady -> null
-    io.github.hypercar.settings.SettingsStore.systemCarLifeMode -> stringResource(R.string.phone_carlife_projection_works_without_shizuku)
-    io.github.hypercar.settings.SettingsStore.carWithMode || !io.github.hypercar.settings.SettingsStore.carSourceSelected ->
-        startup.carWithSourceProvider?.let {
-            stringResource(R.string.phone_carwith_works_without_shizuku, it.label)
-        } ?: stringResource(R.string.phone_hypercar_requires_shizuku)
-    else -> stringResource(R.string.phone_hypercar_requires_shizuku)
+private fun degradedChipHint(snapshot: SessionSnapshot, startup: StartupReadiness): String? {
+    if (snapshot.shizukuReady) return null
+    val paired = remember(SettingsRevision.value) {
+        io.github.hypercar.settings.SettingsStore.internalAdbPaired
+    }
+    return when {
+        paired -> "内置增强引擎待启动 · 点此一键启用"
+        io.github.hypercar.settings.SettingsStore.systemCarLifeMode ||
+            ((io.github.hypercar.settings.SettingsStore.carWithMode || !io.github.hypercar.settings.SettingsStore.carSourceSelected) &&
+                startup.carWithSourceProvider != null) ->
+            "未启用内置增强引擎 · 点此无线配对（支持仪表地图与快连避让）"
+        else -> "需先启动内置增强引擎 · 点此无线配对"
+    }
 }
 
 

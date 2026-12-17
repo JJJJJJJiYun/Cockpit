@@ -190,6 +190,14 @@ object SettingsStore {
         get() = p().getBoolean(KEY_AUTO_CONNECT, true)
         set(v) = p().edit().putBoolean(KEY_AUTO_CONNECT, v).apply()
 
+    /** 是否已通过 Cockpit 内置无线调试完成一次本机 6 位配对码互信。 */
+    var internalAdbPaired: Boolean
+        get() = p().getBoolean("internal_adb_paired", false)
+        set(v) {
+            p().edit().putBoolean("internal_adb_paired", v).apply()
+            SettingsRevision.bump()
+        }
+
     internal fun compatibilityCaffEnabled(mac: String?): Boolean =
         io.github.hypercar.session.PairingEvidence.receiverKey(mac)?.let {
             p().getBoolean(KEY_COMPATIBILITY_CAFF + it, false)

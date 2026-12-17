@@ -102,8 +102,14 @@ import io.github.hypercar.settings.PhoneMacSource
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.settings.ProjectionTarget
+import io.github.hypercar.shizuku.ShellBrokerHub
+import io.github.hypercar.shizuku.ShellBrokerKind
 import io.github.hypercar.shizuku.ShizukuState
 import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.shizuku.adb.InternalShellPhase
+import io.github.hypercar.shizuku.adb.LocalAdbManager
+import io.github.hypercar.shizuku.adb.PairingServiceStartResult
+import io.github.hypercar.shizuku.adb.WirelessPairingService
 import io.github.hypercar.ui.components.AdaptiveChoiceGroup
 import io.github.hypercar.ui.components.CarBrandBadge
 import io.github.hypercar.ui.components.CapsuleButton
@@ -315,22 +321,30 @@ private fun SettingsMenuItem(title: String, description: String? = null, onClick
     }
 }
 
-/* ---------- Shizuku ---------- */
+/* ---------- 内置无线调试 / Shizuku ---------- */
 
 /**
- * Shizuku 入口。
- *
- * 之前只有一个**只读**状态芯片（`StatChips.ShizukuChip`），而 `requestPermissionIfNeeded`
- * 从未被调用——用户看到"未启用 Shizuku"却没有任何地方可以授权。这里按四种状态给出
- * 对应的下一步动作：安装 → 打开 → 授权 → 已就绪。
+ * 增强权限引擎入口（内置无线调试优先，外部 Shizuku 兼容兜底）。
  */
 @Composable
 private fun ShizukuSection() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val state by ShizukuTools.status.collectAsStateWithLifecycle()
+    val brokerKind by ShellBrokerHub.activeKind.collectAsStateWithLifecycle()
+    val builtInPid by ShellBrokerHub.builtInPid.collectAsStateWithLifecycle()
+    val adbProgress by LocalAdbManager.progress.collectAsStateWithLifecycle()
+    val rev = SettingsRevision.value
+    val paired = remember(rev) { SettingsStore.internalAdbPaired }
+
     var resumeTick by remember { mutableIntStateOf(0) }
     val isOplus = remember { io.github.hypercar.session.OplusDeviceBrand.isOplus() }
     var oplusShellCheckFailed by remember { mutableStateOf(false) }
+    var actionFeedback by remember { mutableStateOf<String?>(null) }
+    var showManualDialog by remember { mutableStateOf(false) }
+    var showExternalFallback by remember { mutableStateOf(false) }
+
+    val busy = adbProgress.phase == InternalShellPhase.Pairing || adbProgress.phase == InternalShellPhase.Starting
 
     LaunchedEffect(resumeTick, state, isOplus) {
         oplusShellCheckFailed = if (isOplus && state == ShizukuState.Ready) {
@@ -343,21 +357,62 @@ private fun ShizukuSection() {
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) resumeTick++
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumeTick++
+                ShizukuTools.refresh(context)
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val (statusText, statusColor) = when (state) {
-        ShizukuState.Ready -> stringResource(R.string.phone_shizuku_ready) to MintGreen
-        ShizukuState.NotGranted -> stringResource(R.string.phone_running_authorization_required) to AmberWarning
-        ShizukuState.NotRunning -> stringResource(R.string.phone_installed_stopped) to AmberWarning
-        ShizukuState.NotInstalled -> stringResource(R.string.phone_not_installed) to TextSecondary
+    val (headline, statusText, statusColor) = when {
+        state == ShizukuState.Ready && brokerKind == ShellBrokerKind.BuiltIn -> Triple(
+            if (builtInPid != null) "内置 Shell 引擎（PID $builtInPid）" else "内置 Shell 引擎",
+            "已就绪",
+            MintGreen,
+        )
+        state == ShizukuState.Ready -> Triple(
+            "外部 Shizuku 兼容模式",
+            stringResource(R.string.phone_shizuku_ready),
+            MintGreen,
+        )
+        busy -> Triple(
+            "内置无线调试处理中",
+            "进行中",
+            ElectricCyan,
+        )
+        state == ShizukuState.NotGranted -> Triple(
+            state.label(),
+            stringResource(R.string.phone_running_authorization_required),
+            AmberWarning,
+        )
+        paired -> Triple(
+            "内置无线调试已配对",
+            "待启动",
+            AmberWarning,
+        )
+        else -> Triple(
+            "增强权限引擎未启动",
+            "未启动",
+            AmberWarning,
+        )
+    }
+
+    val summaryHint = when {
+        adbProgress.message != null && busy -> adbProgress.message!!
+        state == ShizukuState.Ready && brokerKind == ShellBrokerKind.BuiltIn ->
+            "已脱离第三方 Shizuku 运行（仪表抠层、OPPO 快连避让与 5GHz 热点直连均就绪）。现在可关闭无线调试；只要系统未清理后台守护且未重启手机即可保持生效。"
+        state == ShizukuState.Ready ->
+            "当前通过外部 Shizuku 提供特权通道；如需脱离第三方 Shizuku，可直接点下方按钮切换至内置无线调试。"
+        paired ->
+            "手机重启后，连接任意 Wi-Fi 并开启开发者选项「无线调试」，点下方「一键启动」即可免输配对码拉起。"
+        else ->
+            "无需安装 Shizuku App：首次在开发者选项开启「无线调试」并完成 6 位配对码配对，之后每次重启只需一键启动。"
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(text = stringResource(R.string.phone_shizuku_authorization))
+        SectionLabel(text = "增强权限引擎（内置无线调试 / Shizuku）")
         GlassPanel(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         ) {
@@ -370,7 +425,7 @@ private fun ShizukuSection() {
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
-                    text = state.label(),
+                    text = headline,
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextPrimary,
                     modifier = Modifier.weight(1f),
@@ -383,12 +438,21 @@ private fun ShizukuSection() {
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = state.hint(),
+                text = summaryHint,
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
-                maxLines = 3,
+                maxLines = 4,
                 overflow = TextOverflow.Ellipsis,
             )
+            val feedback = adbProgress.message.takeIf { adbProgress.phase == InternalShellPhase.Error } ?: actionFeedback
+            if (!feedback.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = feedback,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AmberWarning,
+                )
+            }
             if (oplusShellCheckFailed) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
@@ -406,47 +470,280 @@ private fun ShizukuSection() {
             }
             Spacer(modifier = Modifier.height(12.dp))
 
-            when (state) {
-                ShizukuState.NotInstalled -> CapsuleButton(
-                    text = stringResource(R.string.phone_install_shizuku),
-                    onClick = { ShizukuTools.openShizukuSite(context) },
-                    modifier = Modifier.fillMaxWidth(),
-                    filled = true,
-                )
+            val isBuiltInReady = state == ShizukuState.Ready && brokerKind == ShellBrokerKind.BuiltIn
 
-                ShizukuState.NotRunning -> CapsuleButton(
-                    text = stringResource(R.string.phone_start_shizuku_service),
-                    onClick = {
-                        if (!ShizukuTools.openShizukuApp(context)) {
-                            ShizukuTools.openShizukuSite(context)
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    filled = true,
-                )
-
-                ShizukuState.NotGranted -> CapsuleButton(
-                    text = stringResource(R.string.phone_request_authorization),
-                    onClick = {
-                        ShizukuTools.requestPermissionIfNeeded()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    filled = true,
-                )
-
-                ShizukuState.Ready -> CapsuleButton(
-                    text = stringResource(R.string.phone_refresh),
-                    onClick = {
-                        ShizukuTools.refresh(context)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    filled = false,
-                )
+            fun launchNotificationPairing() {
+                when (WirelessPairingService.start(context)) {
+                    PairingServiceStartResult.Started -> {
+                        actionFeedback = "已开启通知栏配对监听：请在「无线调试」中点「使用配对码配对设备」"
+                        openDeveloperOptions(context)
+                    }
+                    PairingServiceStartResult.NotificationsUnavailable -> {
+                        actionFeedback = "未授予通知权限或通知渠道已关闭，请直接用下方手动输入完成配对"
+                        showManualDialog = true
+                    }
+                    PairingServiceStartResult.ServiceStartFailed -> {
+                        actionFeedback = "通知栏监听启动受限，请直接用下方手动输入完成配对"
+                        showManualDialog = true
+                    }
+                }
             }
 
+            if (isBuiltInReady) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CapsuleButton(
+                        text = stringResource(R.string.phone_refresh),
+                        onClick = { ShizukuTools.refresh(context) },
+                        modifier = Modifier.weight(1f),
+                        filled = false,
+                    )
+                    CapsuleButton(
+                        text = "停止内置守护",
+                        onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                val stopped = ShellBrokerHub.stopBuiltInServer()
+                                ShizukuTools.refresh(context)
+                                withContext(Dispatchers.Main) {
+                                    actionFeedback = if (stopped) "已发送停止指令，内置守护正在退出" else "未检测到活体内置守护或停止失败"
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        filled = false,
+                        contentColor = CoralError,
+                        borderColor = CoralError.copy(alpha = 0.45f),
+                    )
+                }
+            } else {
+                // 未就绪 或 仅外部 Shizuku 就绪时，均提供内置无线调试配对/一键切换入口（支持老用户平滑迁移）。
+                val migratingFromExternal = state == ShizukuState.Ready && brokerKind == ShellBrokerKind.ExternalShizuku
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CapsuleButton(
+                        text = when {
+                            paired && migratingFromExternal -> "切至内置 Shell"
+                            paired -> "一键启动内置 Shell"
+                            else -> "无线调试配对"
+                        },
+                        onClick = {
+                            if (paired) {
+                                actionFeedback = null
+                                scope.launch {
+                                    val res = LocalAdbManager.startInternalShellServer(context)
+                                    actionFeedback = res.message
+                                }
+                            } else {
+                                launchNotificationPairing()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        enabled = !busy,
+                        filled = !migratingFromExternal,
+                    )
+                    CapsuleButton(
+                        text = if (paired) "重新配对" else if (migratingFromExternal) "直接切内置" else "一键启动",
+                        onClick = {
+                            if (paired) {
+                                launchNotificationPairing()
+                            } else {
+                                actionFeedback = null
+                                scope.launch {
+                                    val res = LocalAdbManager.startInternalShellServer(context)
+                                    actionFeedback = res.message
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        enabled = !busy,
+                        filled = false,
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CapsuleButton(
+                        text = "手动输端口/配对码",
+                        onClick = { showManualDialog = true },
+                        modifier = Modifier.weight(1f),
+                        enabled = !busy,
+                        filled = false,
+                    )
+                    if (migratingFromExternal) {
+                        CapsuleButton(
+                            text = stringResource(R.string.phone_refresh),
+                            onClick = { ShizukuTools.refresh(context) },
+                            modifier = Modifier.weight(1f),
+                            filled = false,
+                        )
+                    } else {
+                        CapsuleButton(
+                            text = if (showExternalFallback) "收起外部 Shizuku" else "外部 Shizuku 兜底",
+                            onClick = { showExternalFallback = !showExternalFallback },
+                            modifier = Modifier.weight(1f),
+                            filled = false,
+                        )
+                    }
+                }
+                if (!migratingFromExternal && (showExternalFallback || state == ShizukuState.NotGranted)) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    when (state) {
+                        ShizukuState.NotInstalled -> CapsuleButton(
+                            text = stringResource(R.string.phone_install_shizuku),
+                            onClick = { ShizukuTools.openShizukuSite(context) },
+                            modifier = Modifier.fillMaxWidth(),
+                            filled = false,
+                        )
 
+                        ShizukuState.NotRunning -> CapsuleButton(
+                            text = stringResource(R.string.phone_start_shizuku_service),
+                            onClick = {
+                                if (!ShizukuTools.openShizukuApp(context)) {
+                                    ShizukuTools.openShizukuSite(context)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            filled = false,
+                        )
+
+                        ShizukuState.NotGranted -> CapsuleButton(
+                            text = stringResource(R.string.phone_request_authorization),
+                            onClick = { ShizukuTools.requestPermissionIfNeeded() },
+                            modifier = Modifier.fillMaxWidth(),
+                            filled = true,
+                        )
+
+                        ShizukuState.Ready -> Unit
+                    }
+                }
+            }
         }
     }
+
+    if (showManualDialog) {
+        ManualWirelessAdbDialog(
+            onDismiss = { showManualDialog = false },
+            onPair = { port, code ->
+                showManualDialog = false
+                actionFeedback = null
+                scope.launch {
+                    val (pairRes, startRes) = LocalAdbManager.pairAndStart(context, "127.0.0.1", port, code)
+                    actionFeedback = if (pairRes.ok) (startRes?.message ?: pairRes.message) else pairRes.message
+                }
+            },
+            onConnect = { port ->
+                showManualDialog = false
+                actionFeedback = null
+                scope.launch {
+                    val startRes = LocalAdbManager.startInternalShellServer(context, manualPort = port)
+                    actionFeedback = startRes.message
+                }
+            },
+        )
+    }
+}
+
+private fun openDeveloperOptions(context: android.content.Context) {
+    val intents = listOf(
+        android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS),
+        android.content.Intent(android.provider.Settings.ACTION_SETTINGS),
+    )
+    for (intent in intents) {
+        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        val launched = runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        if (launched) return
+    }
+}
+
+@Composable
+private fun ManualWirelessAdbDialog(
+    onDismiss: () -> Unit,
+    onPair: (port: Int, code: String) -> Unit,
+    onConnect: (port: Int) -> Unit,
+) {
+    var pairMode by remember { mutableStateOf(true) }
+    var portText by remember { mutableStateOf("") }
+    var codeText by remember { mutableStateOf("") }
+    val valid = portText.toIntOrNull()?.let { it in 1..65535 } == true &&
+        (!pairMode || codeText.filter { it.isDigit() }.length == 6)
+
+    GlassDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("手动无线调试") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CapsuleButton(
+                        text = "首次配对",
+                        onClick = { pairMode = true },
+                        modifier = Modifier.weight(1f),
+                        filled = pairMode,
+                    )
+                    CapsuleButton(
+                        text = "连接端口",
+                        onClick = { pairMode = false },
+                        modifier = Modifier.weight(1f),
+                        filled = !pairMode,
+                    )
+                }
+                Text(
+                    text = if (pairMode) {
+                        "填「使用配对码配对设备」弹窗里的 5 位端口与 6 位配对码。"
+                    } else {
+                        "填「无线调试」主界面「IP 地址和端口」冒号后面的 5 位连接端口。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                )
+                androidx.compose.material3.OutlinedTextField(
+                    value = portText,
+                    onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
+                    label = { Text("端口号（如 37845）") },
+                    singleLine = true,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (pairMode) {
+                    androidx.compose.material3.OutlinedTextField(
+                        value = codeText,
+                        onValueChange = { codeText = it.filter { ch -> ch.isDigit() }.take(6) },
+                        label = { Text("6 位配对码") },
+                        singleLine = true,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            androidx.compose.material3.TextButton(
+                enabled = valid,
+                onClick = {
+                    val port = portText.toIntOrNull() ?: return@TextButton
+                    if (pairMode) onPair(port, codeText) else onConnect(port)
+                },
+            ) {
+                Text(if (pairMode) "配对并启动" else "连接并启动")
+            }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
 }
 
 @Composable

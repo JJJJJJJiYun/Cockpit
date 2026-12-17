@@ -127,10 +127,19 @@
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_paths" />
         </provider>
 
-        <!-- Shizuku binder 接收器（缺它 Shizuku 无法初始化，isReady 恒 false） -->
+        <!-- Shizuku binder 接收器（外部 Shizuku 兜底通道） -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <!-- 内置 UID 2000 Shell Binder 接收器（权限 + call() 双重限制仅放行 UID 2000 shell / UID 0 root） -->
+        <provider
+            android:name=".shizuku.InternalShellProvider"
+            android:authorities="${applicationId}.internal_shell"
             android:multiprocess="false"
             android:enabled="true"
             android:exported="true"
@@ -189,6 +198,10 @@
             android:foregroundServiceType="connectedDevice|mediaPlayback|microphone" />
         <service
             android:name=".yadea.YadeaProjectionService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+        <service
+            android:name=".shizuku.adb.WirelessPairingService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 

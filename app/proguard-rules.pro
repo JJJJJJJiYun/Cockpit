@@ -25,9 +25,16 @@
 # ---- P1：自绘车机首页 / 音乐通知监听（manifest 组件 + Compose） ----
 -keep class io.github.hypercar.carui.** { *; }
 
-# ---- Shizuku（binder 反射 + provider）----
+# ---- Shizuku（binder 反射 + provider）与内置 UID 2000 Shell / 无线 ADB ----
 -keep class dev.rikka.shizuku.** { *; }
+-keep class rikka.shizuku.** { *; }
 -keep class moe.shizuku.** { *; }
+-keep class io.github.hypercar.shizuku.server.** { *; }
+-keep class io.github.hypercar.shizuku.InternalShellProvider { *; }
+-keep class io.github.muntashirakon.** { *; }
+-keep class org.conscrypt.** { *; }
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
 
 # ---- Kotlin / 注解 ----
 -dontwarn org.jetbrains.annotations.**
