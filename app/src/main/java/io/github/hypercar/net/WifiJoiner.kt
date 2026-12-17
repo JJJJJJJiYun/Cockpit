@@ -290,7 +290,11 @@ class WifiJoiner(
                 } else null,
                 allowFullScanFallback = {
                     !suppressEarly2g || CarWifiJoinPolicy.frequency(latestDeclaredChannel()) != null
-                }) { target, budget ->
+                },
+                // 扫描重扫后仍未发现目标 5GHz AP 且无定向 BSSID 时，4.5s 提前复核（仍须 STA IDLE 才回退全频），避免白等 12s
+                earlyProtocolCheckMs = if (prefer5Ghz && hint == null && firstTarget.bssid == null && firstTarget.frequency != null) {
+                    4_500L
+                } else null) { target, budget ->
                 val allowShellSelection = !budget.repeatedFullScan &&
                     (firstAttempt || !preferSuccessfulAp || target.ap != null || target.frequency != null)
                 val submit: (() -> Unit) -> Boolean = when {
@@ -584,12 +588,17 @@ class WifiJoiner(
                     val station = trace.station()
                     awaitingVisibility = scopedHint && station == WifiJoinDiagnostics.StationProgress.UNKNOWN
                     val seen = association.network() != null || sawAssociation || station == WifiJoinDiagnostics.StationProgress.ACTIVE
-                    val keep = if (budget.guardedFullScan && scopedHint) {
+                    val strictGuard = budget.guardedFullScan || budget.strictEarlyProtocolGuard
+                    val keep = if (strictGuard && scopedHint) {
                         // A public station snapshot on multi-STA may describe a different Wi-Fi.
                         // A registered shell picker that has yet to select this AP can corroborate idleness.
                         val awaitingChoice = !seen && shellArmed &&
                             io.github.hypercar.spike.SpikeShell.isWifiSelectionAwaitingChoice(trace.id)
-                        val canDetach = CarWifiJoinPolicy.canReleaseDirectedRequest(station, shellArmed, awaitingChoice)
+                        val canDetach = if (budget.strictEarlyProtocolGuard) {
+                            CarWifiJoinPolicy.canReleaseEarlyProtocolRequest(station, shellArmed, awaitingChoice)
+                        } else {
+                            CarWifiJoinPolicy.canReleaseDirectedRequest(station, shellArmed, awaitingChoice)
+                        }
                         seen || !canDetach ||
                             withTimeoutOrNull((callbackDeadline - SystemClock.uptimeMillis()).coerceIn(0L, 500L)) {
                                 associationInProgress()
@@ -603,8 +612,8 @@ class WifiJoiner(
                     val check = if (target.protocolFrequency == null) "historical_ap_check" else "iap2_channel_check"
                     trace.log("$check station=$station observed_association=$sawAssociation keep_request=$keep")
                     keep
-                }, lateDeliveryGraceMs = { if (awaitingVisibility || budget.guardedFullScan) 650L else 0L },
-                recheckHintOnExpiry = budget.guardedFullScan,
+                }, lateDeliveryGraceMs = { if (awaitingVisibility || budget.guardedFullScan || budget.strictEarlyProtocolGuard) 650L else 0L },
+                recheckHintOnExpiry = budget.guardedFullScan || budget.strictEarlyProtocolGuard,
                 useVerifiedSystemNetwork = probe@{
                     if (SystemClock.elapsedRealtime() < nextSample) return@probe false
                     nextSample = SystemClock.elapsedRealtime() + 2_000

@@ -157,8 +157,16 @@ fun SettingsScreen(
     onRefreshSetup: () -> Unit,
     modifier: Modifier = Modifier,
     linkConnected: Boolean = false,
+    openPermissionsSeq: Int = 0,
+    onConsumeOpenPermissions: () -> Unit = {},
 ) {
     var pageName by rememberSaveable { mutableStateOf(SettingsPage.Main.name) }
+    LaunchedEffect(openPermissionsSeq) {
+        if (openPermissionsSeq > 0) {
+            pageName = SettingsPage.Permissions.name
+            onConsumeOpenPermissions()
+        }
+    }
     var electricProfile by rememberSaveable { mutableStateOf(ElectricVehicleProfile.Yadea.name) }
     val pickerState = rememberSaveableStateHolder()
     val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }

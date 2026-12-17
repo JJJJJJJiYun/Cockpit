@@ -65,8 +65,11 @@ import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.PairingEvidence
 import io.github.hypercar.session.StartupReadiness
+import io.github.hypercar.session.TripHealthRecord
+import io.github.hypercar.ui.components.EngineWakeBanner
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.CapsuleButton
+import io.github.hypercar.ui.components.LatestTripStrip
 import io.github.hypercar.ui.components.PermissionChecklistCard
 import io.github.hypercar.ui.components.StatGrid
 import io.github.hypercar.ui.components.StatusHeroCard
@@ -102,6 +105,10 @@ fun HomeScreen(
     onAutostart: () -> Unit,
     onOpenShizukuSettings: () -> Unit,
     onExportLogs: (() -> Unit)? = null,
+    latestTrip: TripHealthRecord? = null,
+    onOpenTripHealth: () -> Unit = {},
+    quickWakeBusy: Boolean = false,
+    onQuickWakeEngine: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -129,6 +136,11 @@ fun HomeScreen(
     val autoConnect = remember(io.github.hypercar.settings.SettingsRevision.value) {
         io.github.hypercar.settings.SettingsStore.autoConnect
     }
+    val internalAdbPaired = remember(io.github.hypercar.settings.SettingsRevision.value) {
+        io.github.hypercar.settings.SettingsStore.internalAdbPaired
+    }
+    val showWakeBanner = internalAdbPaired && !snapshot.shizukuReady
+    val latestTripToShow = latestTrip?.takeIf { snapshot.link is LinkState.Idle || snapshot.link is LinkState.Failed }
     val selection = io.github.hypercar.headunit.HeadUnitProfiles.selection()
     LocalConfiguration.current
     val profileLabel = selection.displayLabel(context)
@@ -210,6 +222,16 @@ fun HomeScreen(
                         onOpenShizuku = onOpenShizukuSettings,
                         degradedHint = degradedChipHint(snapshot, startup),
                     )
+                    if (showWakeBanner) {
+                        EngineWakeBanner(
+                            busy = quickWakeBusy,
+                            onQuickWake = onQuickWakeEngine,
+                            onOpenSettings = onOpenShizukuSettings,
+                        )
+                    }
+                    latestTripToShow?.let { record ->
+                        LatestTripStrip(record = record, onClick = onOpenTripHealth)
+                    }
                     Spacer(modifier = Modifier.height(LocalFloatingNavBarClearance.current))
                 }
                 Column(
@@ -269,6 +291,16 @@ fun HomeScreen(
                     onOpenShizuku = onOpenShizukuSettings,
                     degradedHint = degradedChipHint(snapshot, startup),
                 )
+                if (showWakeBanner) {
+                    EngineWakeBanner(
+                        busy = quickWakeBusy,
+                        onQuickWake = onQuickWakeEngine,
+                        onOpenSettings = onOpenShizukuSettings,
+                    )
+                }
+                latestTripToShow?.let { record ->
+                    LatestTripStrip(record = record, onClick = onOpenTripHealth)
+                }
                 if (snapshot.link is io.github.hypercar.core.LinkState.Connected) {
                     ConnectionStageCard(activePipeline ?: io.github.hypercar.core.PipelineDiagnostics())
                 }

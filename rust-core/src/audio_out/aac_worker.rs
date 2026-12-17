@@ -254,6 +254,20 @@ impl AacInput {
         ready.clear();
         let partial_len = self.partial_len_for(timing, trimmed_recovery);
         if partial_len == 0 {
+            if !self.partial.is_empty() {
+                let discarded_frames = self.partial.len() / CHANNELS;
+                if let Some(start) = self.timing {
+                    let expected = start.ts.wrapping_add(discarded_frames as u32);
+                    let gap_frames = timing.ts.wrapping_sub(expected) as i32;
+                    if gap_frames != 0 {
+                        crate::emit_log(&format!(
+                            "AAC-PARTIAL-DISCARD: discardedFrames={discarded_frames} gapFrames={gap_frames} sameGen={} samePlayback={}",
+                            start.rtp_generation == timing.rtp_generation,
+                            start.playback_generation == timing.playback_generation,
+                        ));
+                    }
+                }
+            }
             self.retire_partial_splice();
             self.clear_partial();
         } else if partial_len > self.partial.len() {

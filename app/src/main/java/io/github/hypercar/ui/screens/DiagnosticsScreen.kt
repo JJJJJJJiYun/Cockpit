@@ -5,7 +5,16 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import io.github.hypercar.session.TripHealthRecord
+import io.github.hypercar.ui.components.TripHealthHistoryList
+import io.github.hypercar.ui.theme.LocalAppPalette
+import io.github.hypercar.ui.theme.StrokeGlass
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -66,6 +75,10 @@ fun DiagnosticsScreen(
     onToggleRecording: (Boolean) -> Unit,
     onClearLogs: () -> Unit,
     onExport: () -> Unit,
+    tripHistory: List<TripHealthRecord> = emptyList(),
+    showTripHealth: Boolean = false,
+    onShowTripHealthChange: (Boolean) -> Unit = {},
+    onClearTripHistory: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -84,14 +97,11 @@ fun DiagnosticsScreen(
             .padding(start = 16.dp, end = 16.dp, top = 8.dp + LocalFloatingTopBarClearance.current, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Header(
-            count = logs.size,
-            recording = recording,
-            onToggleRecording = onToggleRecording,
-            onClearLogs = onClearLogs,
-            onCopy = { toast = context.getString(R.string.phone_copied_log_lines, logs.size) },
-            onExport = onExport,
-            logs = logs,
+        DiagnosticsModeSwitcher(
+            showTripHealth = showTripHealth,
+            tripCount = tripHistory.size,
+            logCount = logs.size,
+            onSelectTripHealth = onShowTripHealthChange,
         )
         AnimatedVisibility(
             visible = toast != null,
@@ -104,14 +114,82 @@ fun DiagnosticsScreen(
                 color = MintGreen,
             )
         }
-        ExportPathHint(path = lastExportPath, onCopyPath = { toast = context.getString(R.string.phone_path_copied) })
-        LogList(
-            logs = logs,
-            lastLogId = lastLogId,
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-        )
+        if (showTripHealth) {
+            TripHealthHistoryList(
+                records = tripHistory,
+                onCopiedReport = { toast = "已复制单趟行程体检报告" },
+                onClearHistory = {
+                    onClearTripHistory()
+                    toast = "已清空行程体检记录"
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            )
+        } else {
+            Header(
+                count = logs.size,
+                recording = recording,
+                onToggleRecording = onToggleRecording,
+                onClearLogs = onClearLogs,
+                onCopy = { toast = context.getString(R.string.phone_copied_log_lines, logs.size) },
+                onExport = onExport,
+                logs = logs,
+            )
+            ExportPathHint(path = lastExportPath, onCopyPath = { toast = context.getString(R.string.phone_path_copied) })
+            LogList(
+                logs = logs,
+                lastLogId = lastLogId,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticsModeSwitcher(
+    showTripHealth: Boolean,
+    tripCount: Int,
+    logCount: Int,
+    onSelectTripHealth: (Boolean) -> Unit,
+) {
+    val palette = LocalAppPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color.White.copy(alpha = if (palette.dark) 0.06f else 0.72f))
+            .border(1.dp, StrokeGlass, RoundedCornerShape(999.dp))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        @Composable
+        fun Pill(label: String, selected: Boolean, onClick: () -> Unit) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (selected) ElectricCyan.copy(alpha = if (palette.dark) 0.24f else 0.16f) else Color.Transparent)
+                    .clickable(onClick = onClick)
+                    .padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    ),
+                    color = if (selected) ElectricCyan else TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Pill(label = "原始日志 ($logCount)", selected = !showTripHealth) { onSelectTripHealth(false) }
+        Pill(label = "行程健康卡 ($tripCount)", selected = showTripHealth) { onSelectTripHealth(true) }
     }
 }
 

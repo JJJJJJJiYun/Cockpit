@@ -68,6 +68,13 @@ class CarBluetoothReceiver : BroadcastReceiver() {
             Log.i(TAG, "忽略非车机蓝牙 $name（$address）")
             return
         }
+        if (connected) {
+            runCatching {
+                io.github.hypercar.shizuku.adb.EngineWakeReminder.onCarBluetoothConnected(app, name)
+            }.onFailure { t ->
+                Log.w(TAG, "引擎待唤醒提醒异常（已隔离，不阻断上车连接）：${t.javaClass.simpleName}")
+            }
+        }
         // iAP2 的「只配对、不连接」会主动断车机音频配置文件（个别 ROM 退到设备级断开），
         // 系统随即广播 ACL 断开——那不是下车，是**我们自己干的**。放行会立刻拆掉刚建的
         // 会话，并与前台服务的 ACTION_STOP 串成刷屏回环（历史故障）。

@@ -15,6 +15,15 @@ internal object CarWifiJoinPolicy {
         station != WifiJoinDiagnostics.StationProgress.ACTIVE &&
             if (shellArmed) awaitingChoice else station == WifiJoinDiagnostics.StationProgress.IDLE
 
+    /** 4.5s 提前复核仅在明确 `IDLE`（禁止 `UNKNOWN`）且满足定向撤回守卫时允许释放定频请求。 */
+    fun canReleaseEarlyProtocolRequest(
+        station: WifiJoinDiagnostics.StationProgress,
+        shellArmed: Boolean,
+        awaitingChoice: Boolean,
+    ): Boolean =
+        station == WifiJoinDiagnostics.StationProgress.IDLE &&
+            canReleaseDirectedRequest(station, shellArmed, awaitingChoice)
+
     fun security(declared: Int?, password: String): Security? = when {
         declared == 1 || declared != null && declared !in 0..4 -> null // WEP/unknown
         password.isEmpty() -> if (declared == null || declared == 0) Security.OPEN else null

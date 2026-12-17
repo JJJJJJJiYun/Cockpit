@@ -708,4 +708,58 @@ class WifiApRetryTest {
         assertNull(result)
         assertEquals(listOf("successful_ap"), requests.map { it.source })
     }
+
+    @Test fun earlyProtocolCheckShortensUnseen5GhzWaitTo4500MsWithStrictAssociationGuard() = runTest {
+        val now = { testScheduler.currentTime }
+        val checks = mutableListOf<Long?>()
+        val strictFlags = mutableListOf<Boolean>()
+        val freqs = mutableListOf<Int?>()
+        val result = WifiApRetry.join(
+            hint = null,
+            normalWaitMs = 60_000,
+            current = { true },
+            associated = { false },
+            protocolFrequency = 5785,
+            preferSuccessfulAp = true,
+            successfulAp = null,
+            now = now,
+            associationInProgress = { false },
+            earlyProtocolCheckMs = 4_500L,
+        ) { target, budget ->
+            freqs += target.frequency
+            checks += budget.hintCheckMillis
+            strictFlags += budget.strictEarlyProtocolGuard
+            if (target.frequency != null) {
+                delay(4_500L)
+                null
+            } else {
+                "full-scan-connected"
+            }
+        }
+        assertEquals("full-scan-connected", result)
+        assertEquals(listOf(5785, null), freqs)
+        assertEquals(4_500L, checks.first())
+        assertEquals(listOf(true, false), strictFlags)
+
+        // 若关联探测返回 true（或超时），严格守卫禁止退回全频扫描
+        val blockedFreqs = mutableListOf<Int?>()
+        val blocked = WifiApRetry.join<String>(
+            hint = null,
+            normalWaitMs = 60_000,
+            current = { true },
+            associated = { false },
+            protocolFrequency = 5785,
+            preferSuccessfulAp = true,
+            successfulAp = null,
+            now = now,
+            associationInProgress = { true },
+            earlyProtocolCheckMs = 4_500L,
+        ) { target, _ ->
+            blockedFreqs += target.frequency
+            delay(4_500L)
+            null
+        }
+        assertNull(blocked)
+        assertEquals(listOf(5785), blockedFreqs)
+    }
 }

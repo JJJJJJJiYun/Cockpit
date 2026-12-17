@@ -298,7 +298,8 @@ mod tests {
 
 /// Publish exact acceptance boundaries immediately; a peer can close before the next heartbeat.
 pub(crate) fn activation(pipeline: &std::sync::Arc<parking_lot::Mutex<Pipeline>>, stage: &str) {
-    let Some(snapshot) = pipeline.lock().activation_snapshot(stage) else { return };
+    let Some(mut snapshot) = pipeline.lock().activation_snapshot(stage) else { return };
+    snapshot.wifi_iap2 = crate::wifi_iap2::phase(snapshot.wifi_id);
     if let Ok(json) = serde_json::to_string(&snapshot) { crate::emit_pipeline(&json); }
     crate::emit_state("activation", stage);
 }

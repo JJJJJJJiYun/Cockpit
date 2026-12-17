@@ -468,6 +468,10 @@ impl StagePeak {
     pub fn merge(&mut self, other: Self) {
         if let Some(span) = other.0 { self.observe(span); }
     }
+
+    pub fn duration_ns(&self) -> u64 {
+        self.0.map_or(0, StageSpan::duration_ns)
+    }
 }
 
 impl std::fmt::Display for StagePeak {
@@ -701,6 +705,10 @@ pub(crate) const AAC_RECOVERY_DEADLINE: Duration = Duration::from_millis(320);
 // Time spent waiting for the mixer to accept a realtime media event, aligned with AAC_RECOVERY_DEADLINE.
 pub(crate) const REALTIME_MEDIA_INGRESS_MAX_AGE: Duration = Duration::from_millis(320);
 pub(crate) const MAX_RECOVERY_BLOCKS: usize = 8;
+/// Real-time AAC (type=102) catch-up block cap: 32 × 7.33ms ≈ 234.7ms, matching `aac_worker::QUEUED_BLOCKS`
+/// and staying safely inside `AAC_RECOVERY_DEADLINE` (320ms) so ColorOS 17 app-switch stalls (60–230ms)
+/// no longer slice live music or emit RTP gaps.
+pub(crate) const AAC_MAX_RECOVERY_BLOCKS: usize = 32;
 
 pub(crate) fn media_fade_frames(rate: u32) -> u32 {
     rate * 5 / 1000
@@ -745,12 +753,33 @@ pub(crate) fn plan_recovery(scheduled: Instant, now: Instant, rate: u32, queued:
 }
 
 pub(crate) fn needs_recent_recovery_scan(late: Duration, missed_frames: u64, recovery_window: Duration) -> bool {
+    needs_recent_recovery_scan_for(late, missed_frames, recovery_window, MAX_RECOVERY_BLOCKS)
+}
+
+pub(crate) fn needs_recent_recovery_scan_for(
+    late: Duration,
+    missed_frames: u64,
+    recovery_window: Duration,
+    max_blocks: usize,
+) -> bool {
     let missed_slots = missed_frames / crate::audio_out::SAMPLES_PER_PACKET as u64;
-    late >= recovery_window || missed_slots > MAX_RECOVERY_BLOCKS as u64
+    late >= recovery_window || missed_slots > max_blocks as u64
 }
 
 pub(crate) fn plan_recovery_with_deadline(scheduled: Instant, now: Instant, rate: u32, queued: usize,
                                           recent: usize, deadline: Duration) -> RecoveryPlan {
+    plan_recovery_for_stream(scheduled, now, rate, queued, recent, deadline, MAX_RECOVERY_BLOCKS)
+}
+
+pub(crate) fn plan_recovery_for_stream(
+    scheduled: Instant,
+    now: Instant,
+    rate: u32,
+    queued: usize,
+    recent: usize,
+    deadline: Duration,
+    max_blocks: usize,
+) -> RecoveryPlan {
     let spf = crate::audio_out::SAMPLES_PER_PACKET;
     let slot = period(rate);
     let late = now.saturating_duration_since(scheduled);
@@ -758,7 +787,7 @@ pub(crate) fn plan_recovery_with_deadline(scheduled: Instant, now: Instant, rate
     let current_due = current_pcm_due(scheduled, missed * spf as u64, rate);
     let current_age = now.saturating_duration_since(current_due);
     let eligible = (deadline.saturating_sub(current_age).as_nanos().saturating_sub(1)
-        / slot.as_nanos()).min(missed as u128).min(MAX_RECOVERY_BLOCKS as u128) as usize;
+        / slot.as_nanos()).min(missed as u128).min(max_blocks as u128) as usize;
 
     let complete = (queued / spf) as u64 > missed;
     let available = if complete || missed == eligible as u64 { queued } else { recent.min(queued) };
@@ -1313,5 +1342,60 @@ mod tests {
         assert!(!realtime_media_expired(now, now - Duration::from_millis(250)));
         assert!(!realtime_media_expired(now, now - Duration::from_millis(319)));
         assert!(realtime_media_expired(now, now - Duration::from_millis(320)));
+    }
+
+    #[test]
+    fn aac_32_block_recovery_eliminates_skips_for_observed_coloros_app_switch_stalls() {
+        let rate = 48_000;
+        let spf = crate::audio_out::SAMPLES_PER_PACKET;
+        let now = Instant::now();
+        // 实车 0.1.0.704 日志观测到的 3 次切 App 停顿：69.908ms、141.253ms、155.315ms
+        // 在 220ms 活跃缓冲（~10,560 帧）下必须 0 跳过、0 丢帧
+        let queued_220ms = 30 * spf;
+        for (late_us, expected_missed_slots) in [
+            (69_908u64, 9usize),
+            (141_253u64, 19usize),
+            (155_315u64, 21usize),
+        ] {
+            let scheduled = now - Duration::from_micros(late_us);
+            let plan = plan_recovery_for_stream(
+                scheduled,
+                now,
+                rate,
+                queued_220ms,
+                queued_220ms,
+                AAC_RECOVERY_DEADLINE,
+                AAC_MAX_RECOVERY_BLOCKS,
+            );
+            assert_eq!(plan.recovered, expected_missed_slots * spf, "late_us={late_us}");
+            assert_eq!(plan.skipped, 0, "late_us={late_us} must not slice live audio");
+            assert_eq!(plan.discard, 0, "late_us={late_us} must not discard fresh media");
+            assert!(plan.first_due + AAC_RECOVERY_DEADLINE > now, "first_due stays within 320ms deadline");
+        }
+
+        // 32 块上限边界：32 槽不触发 scan；第 33 槽触发 scan 且最多补拍 32 块
+        assert!(!needs_recent_recovery_scan_for(
+            Duration::from_millis(235),
+            AAC_MAX_RECOVERY_BLOCKS as u64 * spf as u64,
+            AAC_RECOVERY_DEADLINE,
+            AAC_MAX_RECOVERY_BLOCKS,
+        ));
+        assert!(needs_recent_recovery_scan_for(
+            Duration::from_millis(245),
+            (AAC_MAX_RECOVERY_BLOCKS as u64 + 1) * spf as u64,
+            AAC_RECOVERY_DEADLINE,
+            AAC_MAX_RECOVERY_BLOCKS,
+        ));
+        let over_cap = plan_recovery_for_stream(
+            now - Duration::from_millis(245),
+            now,
+            rate,
+            40 * spf,
+            40 * spf,
+            AAC_RECOVERY_DEADLINE,
+            AAC_MAX_RECOVERY_BLOCKS,
+        );
+        assert_eq!(over_cap.recovered, AAC_MAX_RECOVERY_BLOCKS * spf);
+        assert_eq!(over_cap.skipped, spf as u64);
     }
 }

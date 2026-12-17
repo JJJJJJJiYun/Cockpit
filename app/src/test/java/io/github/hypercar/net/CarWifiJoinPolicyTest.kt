@@ -14,6 +14,20 @@ class CarWifiJoinPolicyTest {
         assertTrue(CarWifiJoinPolicy.canReleaseDirectedRequest(WifiJoinDiagnostics.StationProgress.IDLE,
             shellArmed = false, awaitingChoice = false))
     }
+
+    @Test fun strictEarlyProtocolGuardRequiresExplicitIdleAndBlocksUnknownEvenWhenShellAwaitingChoice() {
+        val unknown = WifiJoinDiagnostics.StationProgress.UNKNOWN
+        assertFalse(CarWifiJoinPolicy.canReleaseEarlyProtocolRequest(unknown, shellArmed = true, awaitingChoice = true))
+        assertFalse(CarWifiJoinPolicy.canReleaseEarlyProtocolRequest(unknown, shellArmed = false, awaitingChoice = false))
+        assertFalse(CarWifiJoinPolicy.canReleaseEarlyProtocolRequest(WifiJoinDiagnostics.StationProgress.ACTIVE,
+            shellArmed = true, awaitingChoice = true))
+        assertFalse(CarWifiJoinPolicy.canReleaseEarlyProtocolRequest(WifiJoinDiagnostics.StationProgress.IDLE,
+            shellArmed = true, awaitingChoice = false))
+        assertTrue(CarWifiJoinPolicy.canReleaseEarlyProtocolRequest(WifiJoinDiagnostics.StationProgress.IDLE,
+            shellArmed = true, awaitingChoice = true))
+        assertTrue(CarWifiJoinPolicy.canReleaseEarlyProtocolRequest(WifiJoinDiagnostics.StationProgress.IDLE,
+            shellArmed = false, awaitingChoice = false))
+    }
     @Test fun earlyUnavailableMayRetryOnlyAnUndeliveredHintWithoutAnExplicitFailure() {
         assertTrue(CarWifiJoinPolicy.canRetryHint(null, timedOut = false, hintUnavailable = true))
         assertTrue(CarWifiJoinPolicy.canRetryHint("unknown", timedOut = false, hintUnavailable = true))

@@ -1244,9 +1244,9 @@ async fn audio_pump(
     let mut audio_errors: u64 = 0;
     let mut mixed_generation = None;
     let mut rate_mark = std::time::Instant::now();
-    const MAX_TICK_SAMPLES: usize = SPF * 2 * (1 + crate::audio_pacing::MAX_RECOVERY_BLOCKS);
-    let mut mixed = [0i16; MAX_TICK_SAMPLES];
-    let mut media_splice_gains = [1.0; MAX_TICK_SAMPLES / 2];
+    const MAX_TICK_SAMPLES: usize = SPF * 2 * (1 + crate::audio_pacing::AAC_MAX_RECOVERY_BLOCKS);
+    let mut mixed = vec![0i16; MAX_TICK_SAMPLES];
+    let mut media_splice_gains = vec![1.0f32; MAX_TICK_SAMPLES / 2];
     let mut pacing = crate::audio_pacing::PacingTrace::new();
     let mut carlink = crate::audio_pacing::CarLinkContinuity::default();
     let mut media_queue_trace = crate::audio_pacing::MediaQueueTrace::default();
@@ -1766,10 +1766,10 @@ async fn audio_pump(
                 let current_due = crate::audio_pacing::current_pcm_due(scheduled.into_std(), missed, mix_rate);
                 let nbt_handover_gap = ownership.and_then(|state| out.as_ref()?.nbt_regained_at(state))
                     .is_some_and(|regained| scheduled.into_std() < regained);
-                let recovery_window = if out.as_ref().is_some_and(|a| a.stream_type() == 102) {
-                    crate::audio_pacing::AAC_RECOVERY_DEADLINE
+                let (recovery_window, recovery_max_blocks) = if out.as_ref().is_some_and(|a| a.stream_type() == 102) {
+                    (crate::audio_pacing::AAC_RECOVERY_DEADLINE, crate::audio_pacing::AAC_MAX_RECOVERY_BLOCKS)
                 } else {
-                    crate::audio_pacing::RECOVERY_DEADLINE
+                    (crate::audio_pacing::RECOVERY_DEADLINE, crate::audio_pacing::MAX_RECOVERY_BLOCKS)
                 };
                 let (recovered, skipped, discard, first_due) = if missed > 0 && nbt_handover_gap {
                     // The fresh queue belongs to the new grant. Skip the old slots
@@ -1777,11 +1777,11 @@ async fn audio_pump(
                     (0, missed, ready_media.saturating_sub(SPF), current_due)
                 } else if missed > 0 &&
                     out.as_ref().is_some_and(|audio| audio.supports_main_recovery() && audio.owns_audio()) {
-                    let recent = if crate::audio_pacing::needs_recent_recovery_scan(late, missed, recovery_window) {
+                    let recent = if crate::audio_pacing::needs_recent_recovery_scan_for(late, missed, recovery_window, recovery_max_blocks) {
                         media_queue_trace.recent_frames_within(ready_media, now.into_std(), recovery_window)
                     } else { 0 };
-                    let plan = crate::audio_pacing::plan_recovery_with_deadline(
-                        scheduled.into_std(), now.into_std(), mix_rate, ready_media, recent, recovery_window);
+                    let plan = crate::audio_pacing::plan_recovery_for_stream(
+                        scheduled.into_std(), now.into_std(), mix_rate, ready_media, recent, recovery_window, recovery_max_blocks);
                     (plan.recovered, plan.skipped, plan.discard, plan.first_due)
                 } else { (0, missed, missed.min(ready_media as u64) as usize, current_due) };
                 let recovery_deadline = (recovered != 0).then(|| first_due + recovery_window);
@@ -1789,10 +1789,15 @@ async fn audio_pump(
                     wake_ns, late.as_nanos(), crate::audio_pacing::thread_id()));
                 pacing.recovered += recovered as u64;
                 let mut dropped_media = false;
+                let is_realtime_aac = out.as_ref().is_some_and(|a| a.stream_type() == 102);
                 if skipped>0 {
                     if realtime {
                         media_mix.drain(..discard * 2);
                         media_queue_trace.discard_front(discard, None);
+                        // 仅对实时 AAC 路径补队头 5ms 淡入；type=100 PCM 保留自有 50ms 防重复淡入保护
+                        if discard > 0 && is_realtime_aac {
+                            media_queue_trace.note_head_splice();
+                        }
                         ready_media -= discard;
                         pacing.expired_media += discard as u64;
                         dropped_media = discard != 0;
@@ -2037,8 +2042,20 @@ async fn audio_pump(
                             auxiliary.realtime_flush.send_replace(Some(cut));
                         }
                     }
-                    pacing.costs.send_us = pacing.costs.send_us.max(send_started.elapsed().as_micros());
+                    let send_elapsed_us = send_started.elapsed().as_micros();
+                    pacing.costs.send_us = pacing.costs.send_us.max(send_elapsed_us);
                     if let Some(costs) = a.io_costs.take() {
+                        if send_elapsed_us >= 40_000 {
+                            emit_log(&format!(
+                                "AUDIO-SEND-SLOW: type={} elapsedUs={send_elapsed_us} aacUs={} udpUs={} recovered={} skipped={} mediaMs={}",
+                                a.stream_type(),
+                                costs.aac.duration_ns() / 1_000,
+                                costs.udp.duration_ns() / 1_000,
+                                recovered,
+                                skipped,
+                                media_mix.len() / 2 * 1_000 / (mix_rate as usize).max(1),
+                            ));
+                        }
                         pacing.costs.aac.merge(costs.aac);
                         pacing.costs.udp.merge(costs.udp);
                     }

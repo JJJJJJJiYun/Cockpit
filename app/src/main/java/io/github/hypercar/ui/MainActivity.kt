@@ -120,13 +120,18 @@ import io.github.hypercar.ui.theme.TextSecondary
 class MainActivity : ComponentActivity() {
     internal companion object {
         const val ACTION_SHOW_PROJECTION = "io.github.hypercar.SHOW_PROJECTION"
+        const val ACTION_OPEN_ENGINE_SETTINGS = "io.github.hypercar.OPEN_ENGINE_SETTINGS"
     }
 
     private val projectionHomeRequest = mutableIntStateOf(0)
+    private val engineSettingsRequest = mutableIntStateOf(0)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == ACTION_SHOW_PROJECTION) projectionHomeRequest.intValue++
+        when (intent.action) {
+            ACTION_SHOW_PROJECTION -> projectionHomeRequest.intValue++
+            ACTION_OPEN_ENGINE_SETTINGS -> engineSettingsRequest.intValue++
+        }
     }
 
     private enum class DiscoverabilityPhase { PERMISSION, READY, DIALOG }
@@ -210,7 +215,12 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent.action == ACTION_SHOW_PROJECTION && savedInstanceState == null) projectionHomeRequest.intValue++
+        if (savedInstanceState == null) {
+            when (intent.action) {
+                ACTION_SHOW_PROJECTION -> projectionHomeRequest.intValue++
+                ACTION_OPEN_ENGINE_SETTINGS -> engineSettingsRequest.intValue++
+            }
+        }
         // ActivityResultRegistry restores the in-flight result with these same launchers.
         pendingDiscoverability = lastCustomNonConfigurationInstance as? DiscoverabilityRequest
         pendingDiscoverability?.takeIf { it.phase == DiscoverabilityPhase.READY }?.let(::launchDiscoverabilityWhenResumed)
@@ -242,6 +252,7 @@ class MainActivity : ComponentActivity() {
                 }
                 MainContent(
                     projectionHomeRequest = projectionHomeRequest.intValue,
+                    engineSettingsRequest = engineSettingsRequest.intValue,
                     onStart = { HyperCarRepo.connect(applicationContext, systemPrompt) },
                     systemPrompt = systemPrompt,
                 )
@@ -258,10 +269,17 @@ private enum class AppTab(@androidx.annotation.StringRes val title: Int, val ico
 }
 
 @Composable
-private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemPrompt: SystemDiscoverabilityPrompt) {
+private fun MainContent(
+    projectionHomeRequest: Int,
+    engineSettingsRequest: Int,
+    onStart: () -> Unit,
+    systemPrompt: SystemDiscoverabilityPrompt,
+) {
     val context = LocalContext.current
     LocalConfiguration.current // The activity handles locale changes without recreation.
     val session by HyperCarRepo.snapshots.collectAsStateWithLifecycle()
+    val tripHistory by io.github.hypercar.session.TripHealthStore.history.collectAsStateWithLifecycle()
+    val quickWakeBusy by io.github.hypercar.shizuku.adb.EngineWakeReminder.quickWakeBusy.collectAsStateWithLifecycle()
     val connected = session.link as? LinkState.Connected
     val profileId = connected?.fallbackProfileId
     val nameProfile = remember(profileId, SettingsRevision.value) {
@@ -278,8 +296,16 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         currentLink is LinkState.Stopping
     val visibleConnectionAttempt = snapshot.connectionAttemptId
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
+    var diagnosticsShowTripHealth by rememberSaveable { mutableStateOf(false) }
+    var settingsPermissionsSeq by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(projectionHomeRequest) {
         if (projectionHomeRequest > 0) tabIndex = AppTab.Home.ordinal
+    }
+    LaunchedEffect(engineSettingsRequest) {
+        if (engineSettingsRequest > 0) {
+            settingsPermissionsSeq++
+            tabIndex = AppTab.Settings.ordinal
+        }
     }
     val tabs = AppTab.entries
     val current = tabs[tabIndex.coerceIn(tabs.indices)]
@@ -440,7 +466,10 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                                                 AppPermissions.openAppDetails(context)
                                             }
                                         },
-                                        onOpenShizukuSettings = { tabIndex = AppTab.Settings.ordinal },
+                                        onOpenShizukuSettings = {
+                                            settingsPermissionsSeq++
+                                            tabIndex = AppTab.Settings.ordinal
+                                        },
                                         onExportLogs = {
                                             HyperCarRepo.exportLogs()
                                             android.widget.Toast.makeText(
@@ -449,12 +478,31 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                                                 android.widget.Toast.LENGTH_SHORT,
                                             ).show()
                                         },
+                                        latestTrip = tripHistory.firstOrNull(),
+                                        onOpenTripHealth = {
+                                            diagnosticsShowTripHealth = true
+                                            tabIndex = AppTab.Diagnostics.ordinal
+                                        },
+                                        quickWakeBusy = quickWakeBusy,
+                                        onQuickWakeEngine = {
+                                            io.github.hypercar.shizuku.adb.EngineWakeReminder.triggerQuickWake(context) { res ->
+                                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                                    android.widget.Toast.makeText(
+                                                        context,
+                                                        if (res.ok) "内置引擎已就绪" else res.message,
+                                                        android.widget.Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                }
+                                            }
+                                        },
                                     )
 
                                     AppTab.Settings -> SettingsScreen(
                                         startup = startup,
                                         onRefreshSetup = { permVersion++ },
                                         linkConnected = projectionBusy,
+                                        openPermissionsSeq = settingsPermissionsSeq,
+                                        onConsumeOpenPermissions = { settingsPermissionsSeq = 0 },
                                     )
 
                                     AppTab.Diagnostics -> DiagnosticsScreen(
@@ -465,6 +513,10 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                                         onToggleRecording = { HyperCarRepo.setLogRecording(it) },
                                         onClearLogs = { HyperCarRepo.clearLogs() },
                                         onExport = { HyperCarRepo.exportLogs() },
+                                        tripHistory = tripHistory,
+                                        showTripHealth = diagnosticsShowTripHealth,
+                                        onShowTripHealthChange = { diagnosticsShowTripHealth = it },
+                                        onClearTripHistory = { io.github.hypercar.session.TripHealthStore.clear() },
                                     )
 
                                     AppTab.About -> AboutScreen()

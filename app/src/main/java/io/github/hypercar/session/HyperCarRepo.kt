@@ -842,6 +842,21 @@ object HyperCarRepo {
             initialized = true
             val app = context.applicationContext
             appCtx = app
+            TripHealthStore.init(app)
+            scope.launch {
+                snapshots.collect { snap ->
+                    val effectiveBroker = if (ShizukuTools.isReady) {
+                        io.github.hypercar.shizuku.ShellBrokerHub.activeKind.value
+                    } else {
+                        io.github.hypercar.shizuku.ShellBrokerKind.None
+                    }
+                    TripHealthStore.onSnapshot(
+                        snapshot = snap,
+                        brokerKind = effectiveBroker,
+                        profileId = SettingsStore.headUnitProfileId,
+                    )
+                }
+            }
             scope.launch {
                 ShizukuTools.status.collect { state ->
                     refreshSystemState()
@@ -1704,10 +1719,10 @@ object HyperCarRepo {
             kotlinx.coroutines.coroutineScope {
                 if (OplusDeviceBrand.isOplus() && carWithProvider == CarWithSourceProvider.Oppo) {
                     if (SettingsStore.oppoAutoPauseQuickConnect) {
-                        // Trigger SpikeShell bind on the repo-level scope so pre-connect polling
-                        // timeout NEVER cancels SpikeShell.connect() (which would disconnect a
-                        // freshly bound UserService needed for both quick-connect and cluster map).
-                        if (ShizukuTools.isReady && !io.github.hypercar.spike.SpikeShell.isConnected()) {
+                        // Trigger SpikeShell bind on the repo-level scope so pre-connect timeout
+                        // NEVER cancels SpikeShell.connect() (which would disconnect a freshly
+                        // bound UserService needed for both quick-connect and cluster map).
+                        val shellBindJob = if (ShizukuTools.isReady && !io.github.hypercar.spike.SpikeShell.isConnected()) {
                             val appCtx = context.applicationContext
                             scope.launch {
                                 try {
@@ -1717,19 +1732,16 @@ object HyperCarRepo {
                                 } catch (_: Throwable) {
                                 }
                             }
-                        }
+                        } else null
                         // Pause Quick Connect BEFORE runConnect starts CarPlay/iAP2 handshake:
-                        // Poll up to 1.0s for SpikeShell to finish binding (without cancelling it),
-                        // then run fast UserService (<30ms) or shell fallback; cap total pre-connect
-                        // wait at 2.0s and let slow shell finish in the background.
+                        // Event-wait up to 1.6s for SpikeShell bind completion (cold bind takes ~1.18s)
+                        // so fast <30ms UserService hits within the 2.0s pre-connect budget without
+                        // falling back to slow shell exec; never cancels shellBindJob on timeout.
                         val qcJob = launch {
                             try {
-                                if (ShizukuTools.isReady && !io.github.hypercar.spike.SpikeShell.isConnected()) {
-                                    val waitStart = SystemClock.elapsedRealtime()
-                                    while (!io.github.hypercar.spike.SpikeShell.isConnected() &&
-                                        SystemClock.elapsedRealtime() - waitStart < 1_000L
-                                    ) {
-                                        delay(50L)
+                                if (shellBindJob != null && !io.github.hypercar.spike.SpikeShell.isConnected()) {
+                                    kotlinx.coroutines.withTimeoutOrNull(1_600L) {
+                                        shellBindJob.join()
                                     }
                                 }
                                 oppoQuickConnectGuard.suspendIfEnabled(attempt, true, ::log)
@@ -8955,6 +8967,7 @@ object HyperCarRepo {
             }
         }
         if (overBudget) return
+        TripHealthStore.onLogLine(line)
         android.util.Log.i("HyperCar", line)
         if (!logRecording) return // 记录开关关闭：丢弃（logcat 仍写，adb 可查）
         val stamp = logTimeFormat.get()?.format(java.util.Date(eventWallMs ?: System.currentTimeMillis())) ?: ""
