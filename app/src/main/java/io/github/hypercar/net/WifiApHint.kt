@@ -31,7 +31,10 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
         /** Privacy-safe per-band summary for on-car 2.4GHz/5GHz/6GHz verification (omits BSSIDs). */
         internal fun summarizeMatches(text: String, ssid: String): String {
             val matches = parseMatches(text, ssid)
-            if (matches.isEmpty()) return "matches=0"
+            if (matches.isEmpty()) {
+                val rawLines = text.lineSequence().count { it.isNotBlank() }
+                return "matches=0 rawLines=$rawLines"
+            }
             val distinct = matches.groupBy { it.bssid to it.frequency }.values.map { it.minBy { r -> r.ageSeconds } }
             val count6g = distinct.count { it.frequency > 5925 }
             val count5g = distinct.count { it.frequency in 5000..5925 }

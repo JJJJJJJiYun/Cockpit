@@ -639,6 +639,10 @@ pub(crate) fn elevate_audio_thread_priority(_role: &str) -> Option<i32> {
     None
 }
 
+thread_local! {
+    static WORKER_ELEVATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn elevate_worker_thread_priority(role: &str) -> Option<i32> {
     // Keep Tokio I/O workers (CarLife TCP audio reader / AirPlay control) above default nice=0
@@ -657,6 +661,30 @@ pub(crate) fn elevate_worker_thread_priority(role: &str) -> Option<i32> {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) fn elevate_worker_thread_priority(_role: &str) -> Option<i32> {
     None
+}
+
+/// 幂等确保当前持有 Tokio 调度核心的 worker 线程处于 nice=-10（零稳态系统调用开销）。
+/// 在 `on_thread_start`（仅核心 worker）与 `on_thread_unpark`（仅调度核心调用，不含 spawn_blocking）触发。
+pub(crate) fn ensure_worker_thread_elevated() {
+    WORKER_ELEVATED.with(|flag| {
+        if !flag.get() {
+            flag.set(true);
+            let current = std::thread::current();
+            let role = current.name().unwrap_or("hypercar-w");
+            let _ = elevate_worker_thread_priority(role);
+        }
+    });
+}
+
+/// 调用 `tokio::task::block_in_place` 前降回 nice=0，防止核心迁移后原 nice=-10 线程滞留阻塞池抢占音频。
+pub(crate) fn demote_thread_for_blocking() {
+    let was_elevated = WORKER_ELEVATED.with(|flag| flag.replace(false));
+    if was_elevated {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 0);
+        }
+    }
 }
 
 pub(crate) fn current_pcm_due(scheduled: Instant, missed_frames: u64, rate: u32) -> Instant {

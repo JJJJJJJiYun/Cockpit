@@ -895,6 +895,7 @@ impl ScreenSender {
         self.send_video_annexb_from(annexb, pts_us, crate::video_format::FrameOrigin::Live).await
     }
 
+    #[allow(dead_code)]
     pub(crate) fn request_config_replay(&mut self) {
         if self.config_sent {
             self.replay_config = true;

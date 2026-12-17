@@ -286,6 +286,7 @@ pub struct RtspChannel {
     pub(crate) id9_trace: std::sync::OnceLock<String>,
     idc23_trace: std::sync::OnceLock<Arc<idc23_trace::Queue>>,
     first_screen_cseq: std::sync::OnceLock<i32>,
+    feedback_retrying: AtomicBool,
 }
 
 const UNCLAIMED_HUD_GRANT: u64 = 1 << 62;
@@ -1049,6 +1050,7 @@ impl RtspChannel {
             id9_trace: std::sync::OnceLock::new(),
             idc23_trace: Default::default(),
             first_screen_cseq: std::sync::OnceLock::new(),
+            feedback_retrying: AtomicBool::new(false),
         });
         (this, inbound)
     }
@@ -1153,6 +1155,14 @@ impl RtspChannel {
         });
         self.request_resolved("POST", "/feedback", &[], "application/octet-stream", &[],
             Duration::from_secs(3), None, purpose, None).await
+    }
+
+    pub(crate) fn set_feedback_retrying(&self, retrying: bool) {
+        self.feedback_retrying.store(retrying, Ordering::Release);
+    }
+
+    pub(crate) fn is_feedback_retrying(&self) -> bool {
+        self.feedback_retrying.load(Ordering::Acquire)
     }
 
     pub(crate) async fn request_metrics(&self) -> Result<RtspMessage, RequestError> {

@@ -955,10 +955,21 @@ fn refresh_main_pcm_ownership(
 /// 起播或欠载后先蓄水 220ms（最长等待 260ms 不拖慢短提示音），吸收 ColorOS 切微信等重型 App 时的
 /// Car+ 瞬时音频断档（实车观测约 214ms）；运行中遇局部欠载时在尾段最多 128 帧施加平滑淡出后重新蓄水，
 /// 避免硬填 (0, 0) 静音造成的阶跃咔哒杂音。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BacklogAction {
+    None,
+    SmoothResample,
+    HardDrop(usize),
+}
+
 struct CarLinkJitterCushion {
     priming: bool,
     prime_started: Option<std::time::Instant>,
     high_backlog_since: Option<std::time::Instant>,
+    extreme_backlog_since: Option<std::time::Instant>,
+    converging: bool,
+    converge_phase: f64,
+    converge_absorbed_frames: u64,
     clear_epoch: u64,
 }
 
@@ -966,16 +977,36 @@ impl CarLinkJitterCushion {
     const TARGET_MS: u64 = 220;
     const MAX_PRIME_MS: u64 = 260;
     const UNDERRUN_FADE_FRAMES: usize = 128;
-    const HIGH_WATER_MS: usize = 360;
+    /// 稳态持续超过 320ms 满 1.5s 启动 +1.5% 线性微变速平滑消化回 220ms（无硬切破音）。
+    const SMOOTH_HIGH_WATER_MS: usize = 320;
     const CONVERGE_TARGET_MS: usize = 220;
+    /// 仅极端积压（>800ms 持续 1.5s）保留硬切安全阀。
+    const HARD_DROP_WATER_MS: usize = 800;
     const CONVERGE_SUSTAIN: Duration = Duration::from_millis(1500);
+    const SMOOTH_STEP: f64 = 1.015;
+    const SMOOTH_EXIT_PHASE_EPS: f64 = 0.05;
 
-    fn new() -> Self { Self { priming: true, prime_started: None, high_backlog_since: None, clear_epoch: 0 } }
+    fn new() -> Self {
+        Self {
+            priming: true,
+            prime_started: None,
+            high_backlog_since: None,
+            extreme_backlog_since: None,
+            converging: false,
+            converge_phase: 0.0,
+            converge_absorbed_frames: 0,
+            clear_epoch: 0,
+        }
+    }
 
     fn reset(&mut self) {
         self.priming = true;
         self.prime_started = None;
         self.high_backlog_since = None;
+        self.extreme_backlog_since = None;
+        self.converging = false;
+        self.converge_phase = 0.0;
+        self.converge_absorbed_frames = 0;
     }
 
     fn note_media_cleared(&mut self) {
@@ -986,28 +1017,104 @@ impl CarLinkJitterCushion {
         self.clear_epoch
     }
 
-    /// 稳态高水位积压收敛：实时主音频在无漏拍且正常播放时，若 `media_mix` 持续高于 360ms
-    /// 满 1.5s，返回需要裁掉的最旧多余帧数（收敛回 220ms）；条件中断或 `reset()` 时立刻清零计时。
-    fn converge_steady_backlog(
+    /// 稳态高水位积压收敛状态机：
+    /// - 极端积压（>800ms 持续 1.5s）：返回 `HardDrop` 安全阀；
+    /// - 常规积压（>320ms 持续 1.5s）：切入 `SmoothResample`（+1.5% 线性微变速平滑抽帧），
+    ///   直到队列降至 <=220ms 且相位 <0.05 样本时无痕退出。
+    fn update_backlog_convergence(
         &mut self,
         eligible: bool,
         ready_media: usize,
         sample_rate: u32,
         now: std::time::Instant,
-    ) -> Option<usize> {
-        let high_water_frames = (sample_rate as usize * Self::HIGH_WATER_MS / 1000).max(SPF * 4);
+    ) -> (BacklogAction, Option<u64>, bool) {
+        let smooth_high_frames = (sample_rate as usize * Self::SMOOTH_HIGH_WATER_MS / 1000).max(SPF * 4);
+        let hard_drop_frames = (sample_rate as usize * Self::HARD_DROP_WATER_MS / 1000).max(SPF * 8);
         let target_frames = (sample_rate as usize * Self::CONVERGE_TARGET_MS / 1000).max(SPF * 2);
-        if eligible && ready_media > high_water_frames {
+
+        if !eligible {
+            self.high_backlog_since = None;
+            self.extreme_backlog_since = None;
+            let finished = if self.converging {
+                self.converging = false;
+                self.converge_phase = 0.0;
+                Some(std::mem::take(&mut self.converge_absorbed_frames))
+            } else {
+                None
+            };
+            return (BacklogAction::None, finished, false);
+        }
+
+        if ready_media > hard_drop_frames {
+            let since = *self.extreme_backlog_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Self::CONVERGE_SUSTAIN {
+                self.extreme_backlog_since = None;
+                self.high_backlog_since = None;
+                self.converging = false;
+                self.converge_phase = 0.0;
+                self.converge_absorbed_frames = 0;
+                let excess = ready_media.saturating_sub(target_frames);
+                if excess > 0 {
+                    return (BacklogAction::HardDrop(excess), None, false);
+                }
+            }
+        } else {
+            self.extreme_backlog_since = None;
+        }
+
+        if self.converging {
+            if ready_media <= target_frames && self.converge_phase < Self::SMOOTH_EXIT_PHASE_EPS {
+                self.converging = false;
+                self.converge_phase = 0.0;
+                self.high_backlog_since = None;
+                let absorbed = std::mem::take(&mut self.converge_absorbed_frames);
+                return (BacklogAction::None, Some(absorbed), false);
+            }
+            return (BacklogAction::SmoothResample, None, false);
+        }
+
+        if ready_media > smooth_high_frames {
             let since = *self.high_backlog_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= Self::CONVERGE_SUSTAIN {
                 self.high_backlog_since = None;
-                let excess = ready_media.saturating_sub(target_frames);
-                return (excess > 0).then_some(excess);
+                self.converging = true;
+                self.converge_phase = 0.0;
+                self.converge_absorbed_frames = 0;
+                return (BacklogAction::SmoothResample, None, true);
             }
         } else {
             self.high_backlog_since = None;
         }
-        None
+        (BacklogAction::None, None, false)
+    }
+
+    /// 每次微变速输出 1 帧立体声样本，返回 `(left, right, consumed_source_frames)`。
+    /// 调用方须确保 `media_mix` 至少剩余 2 帧（4 个 i16）。
+    #[inline]
+    fn take_smooth_stereo_frame(&mut self, media_mix: &mut VecDeque<i16>) -> (i16, i16, usize) {
+        let l0 = media_mix[0];
+        let r0 = media_mix[1];
+        let l1 = media_mix[2];
+        let r1 = media_mix[3];
+        let t = self.converge_phase as f32;
+        let l = (f32::from(l0) + (f32::from(l1) - f32::from(l0)) * t)
+            .round()
+            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let r = (f32::from(r0) + (f32::from(r1) - f32::from(r0)) * t)
+            .round()
+            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        self.converge_phase += Self::SMOOTH_STEP;
+        let advance = self.converge_phase.floor() as usize;
+        self.converge_phase -= advance as f64;
+        for _ in 0..advance {
+            let _ = media_mix.pop_front();
+            let _ = media_mix.pop_front();
+        }
+        (l, r, advance)
+    }
+
+    fn note_smooth_absorbed(&mut self, extra_frames: u64) {
+        self.converge_absorbed_frames = self.converge_absorbed_frames.saturating_add(extra_frames);
     }
 
     /// 返回 `(effective_ready, just_released, underrun_fade, holding_prime)`。
@@ -1036,13 +1143,11 @@ impl CarLinkJitterCushion {
             return (0, false, false, true);
         }
         if ready_media == 0 {
-            self.priming = true;
-            self.prime_started = None;
+            self.reset();
             return (0, false, false, false);
         }
         if ready_media < block_frames {
-            self.priming = true;
-            self.prime_started = None;
+            self.reset();
             return (ready_media, false, true, false);
         }
         (ready_media, false, false, false)
@@ -1702,22 +1807,39 @@ async fn audio_pump(
                         }
                     }
                 }
-                // Converge persistent post-stall media_mix backlog (>360ms sustained >=1.5s) back to 220ms
-                // with a 5ms smoothstep splice fade so a one-off app-switch stall never adds permanent ~450ms lag.
+                // Smoothly converge persistent post-stall media_mix backlog (>320ms sustained >=1.5s)
+                // back to 220ms via +1.5% linear fractional resampling (~15ms/s, zero hard-cut click);
+                // keep hard drop strictly as an extreme safety valve (>800ms sustained >=1.5s).
                 let converge_eligible = missed == 0 && realtime && main_owned && !paused && carlink.active();
-                if let Some(excess) = carlink_cushion.converge_steady_backlog(
+                let (backlog_action, finished_smooth, started_smooth) = carlink_cushion.update_backlog_convergence(
                     converge_eligible,
                     ready_media,
                     mix_rate,
                     now.into_std(),
-                ) {
+                );
+                if started_smooth {
+                    emit_log(&format!(
+                        "AUDIO: starting smooth media_mix convergence backlog_ms={} target_ms={} rate=1.015x",
+                        ready_media * 1000 / (mix_rate as usize).max(1),
+                        CarLinkJitterCushion::CONVERGE_TARGET_MS
+                    ));
+                }
+                if let Some(absorbed) = finished_smooth {
+                    if absorbed > 0 {
+                        emit_log(&format!(
+                            "AUDIO: finished smooth media_mix convergence absorbed_frames={absorbed} remaining_ms={}",
+                            ready_media * 1000 / (mix_rate as usize).max(1)
+                        ));
+                    }
+                }
+                if let BacklogAction::HardDrop(excess) = backlog_action {
                     media_mix.drain(..excess * 2);
                     media_queue_trace.discard_front(excess, None);
                     media_queue_trace.note_head_splice();
                     ready_media -= excess;
                     pacing.expired_media += excess as u64;
                     emit_log(&format!(
-                        "AUDIO: converged steady media_mix backlog dropped_frames={excess} remaining_ms={}",
+                        "AUDIO: extreme media_mix hard-drop fallback dropped_frames={excess} remaining_ms={}",
                         ready_media * 1000 / (mix_rate as usize).max(1)
                     ));
                 }
@@ -1807,14 +1929,28 @@ async fn audio_pump(
                     if defer_media_mix { None } else { sender.media_recovery_fade() }
                 });
                 let measure_navigation_gain = navigation_levels.active() && main_owned;
-                for i in 0..mixed.len() / 2 {
+                let out_frames = mixed.len() / 2;
+                let min_smooth_source = ((out_frames as f64) * CarLinkJitterCushion::SMOOTH_STEP).ceil() as usize + 2;
+                let use_smooth_resample = backlog_action == BacklogAction::SmoothResample
+                    && !holding_prime
+                    && !underrun_fade
+                    && effective_ready >= out_frames
+                    && media_mix.len() / 2 >= min_smooth_source
+                    && splice_gains.iter().all(|&g| (g - 1.0).abs() < f32::EPSILON);
+                let mut smooth_consumed_frames = 0usize;
+                for i in 0..out_frames {
                     // 混音队列里是**交错立体声**（每帧含 L、R 两个样本）。
                     // 之前每帧只取一个样本再左右都填它——只消费了一半数据、还把立体声
                     // 压成单声道，听感就是沙沙声 + 断续（现场 2026-10-23 23:10 定位）。
                     let (ml, mr, media_gain) = if i < effective_ready {
                         let recovery_gain = media_fade.as_deref_mut().map_or(1.0, |fade| fade.gain());
-                        let raw_l = take_or_zero(&mut media_mix);
-                        let raw_r = take_or_zero(&mut media_mix);
+                        let (raw_l, raw_r) = if use_smooth_resample {
+                            let (l, r, adv) = carlink_cushion.take_smooth_stereo_frame(&mut media_mix);
+                            smooth_consumed_frames += adv;
+                            (l, r)
+                        } else {
+                            (take_or_zero(&mut media_mix), take_or_zero(&mut media_mix))
+                        };
                         // 欠载尾段淡出直接施加在媒体样本上，确保 defer_media_mix（实时 AAC worker / 实时 PCM）
                         // 与直混路径在叠加导航/语音前均真实衰减媒体波形且不误伤导航/语音。
                         let (l, r) = if underrun_fade {
@@ -1854,6 +1990,13 @@ async fn audio_pump(
                         };
                         mixed[i * 2] = mix_audio_sample(ml,tl,vl,media_gain);
                         mixed[i * 2 + 1] = mix_audio_sample(mr,tr,vr,media_gain);
+                    }
+                }
+                if use_smooth_resample {
+                    let extra = smooth_consumed_frames.saturating_sub(out_frames);
+                    if extra > 0 {
+                        media_queue_trace.discard_front(extra, None);
+                        carlink_cushion.note_smooth_absorbed(extra as u64);
                     }
                 }
                 hold_mixed_voice = defer_voice;
@@ -4425,10 +4568,11 @@ mod main_audio_command_tests {
         let t0 = std::time::Instant::now();
         let backlog_400ms = 48_000 * 400 / 1000;
         let target_220ms = 48_000 * 220 / 1000;
+        let extreme_900ms = 48_000 * 900 / 1000;
 
         // Starts timer at t0, not yet 1500ms at t0 + 1400ms.
-        assert_eq!(cushion.converge_steady_backlog(true, backlog_400ms, 48_000, t0), None);
-        assert_eq!(cushion.converge_steady_backlog(true, backlog_400ms, 48_000, t0 + Duration::from_millis(1400)), None);
+        assert_eq!(cushion.update_backlog_convergence(true, backlog_400ms, 48_000, t0).0, BacklogAction::None);
+        assert_eq!(cushion.update_backlog_convergence(true, backlog_400ms, 48_000, t0 + Duration::from_millis(1400)).0, BacklogAction::None);
 
         // Track change / clear_media_pcm calls reset(): timer must restart cleanly,
         // while ordinary reset() (without clear_media_pcm) must NOT advance clear_epoch.
@@ -4437,12 +4581,52 @@ mod main_audio_command_tests {
         assert_eq!(cushion.clear_epoch(), epoch_before, "ordinary reset() must not advance media clear_epoch");
         cushion.note_media_cleared();
         assert_eq!(cushion.clear_epoch(), epoch_before + 1, "clear_media_pcm() must advance media clear_epoch");
-        assert_eq!(cushion.converge_steady_backlog(true, backlog_400ms, 48_000, t0 + Duration::from_millis(1600)), None);
-        assert_eq!(cushion.converge_steady_backlog(true, backlog_400ms, 48_000, t0 + Duration::from_millis(3000)), None);
-        // Full 1500ms sustained after reset triggers convergence back to 220ms.
+        assert_eq!(cushion.update_backlog_convergence(true, backlog_400ms, 48_000, t0 + Duration::from_millis(1600)).0, BacklogAction::None);
+        assert_eq!(cushion.update_backlog_convergence(true, backlog_400ms, 48_000, t0 + Duration::from_millis(3000)).0, BacklogAction::None);
+        // Full 1500ms sustained after reset enters smooth +1.5% resampling (NOT hard drop!).
+        let (action, _, started) = cushion.update_backlog_convergence(true, backlog_400ms, 48_000, t0 + Duration::from_millis(3100));
+        assert_eq!(action, BacklogAction::SmoothResample);
+        assert!(started);
+
+        // Verify take_smooth_stereo_frame consumes ~1.015x frames smoothly without discontinuities.
+        let mut q: VecDeque<i16> = VecDeque::with_capacity(4000);
+        for i in 0..1000i16 {
+            q.push_back(i * 10);
+            q.push_back(-i * 10);
+        }
+        let mut consumed = 0usize;
+        let mut prev_l = 0i16;
+        for step in 0..SPF {
+            let (l, r, adv) = cushion.take_smooth_stereo_frame(&mut q);
+            assert_eq!(r, -l);
+            if step > 0 {
+                let delta = (l - prev_l).abs();
+                assert!((delta - 10).abs() <= 2, "smooth linear step must be continuous, got delta={delta}");
+            }
+            prev_l = l;
+            consumed += adv;
+        }
+        assert!(consumed >= SPF + 4 && consumed <= SPF + 7, "1.015x over {SPF} frames should consume ~357, got {consumed}");
+
+        // Once queue reaches <=220ms and phase wraps below 0.05, smooth convergence exits cleanly.
+        let mut exited = false;
+        for tick_idx in 0..100 {
+            let (act, finished, _) = cushion.update_backlog_convergence(
+                true, target_220ms, 48_000, t0 + Duration::from_millis(3200 + tick_idx * 7),
+            );
+            if act == BacklogAction::None && finished.is_some() {
+                exited = true;
+                break;
+            }
+            let _ = cushion.take_smooth_stereo_frame(&mut q);
+        }
+        assert!(exited, "smooth convergence must exit once <=220ms and phase < 0.05");
+
+        // Extreme >800ms sustained for 1500ms still engages the hard-drop safety valve.
+        assert_eq!(cushion.update_backlog_convergence(true, extreme_900ms, 48_000, t0 + Duration::from_secs(10)).0, BacklogAction::None);
         assert_eq!(
-            cushion.converge_steady_backlog(true, backlog_400ms, 48_000, t0 + Duration::from_millis(3100)),
-            Some(backlog_400ms - target_220ms)
+            cushion.update_backlog_convergence(true, extreme_900ms, 48_000, t0 + Duration::from_secs(12)).0,
+            BacklogAction::HardDrop(extreme_900ms - target_220ms)
         );
     }
 

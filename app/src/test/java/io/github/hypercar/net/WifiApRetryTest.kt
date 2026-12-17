@@ -613,4 +613,76 @@ class WifiApRetryTest {
             fastTargets,
         )
     }
+
+    @Test fun live0x5703ChannelArrivingMidFlightUsesBssidLess5GhzBeforeFullScan() = runTest {
+        val now = { testScheduler.currentTime }
+        var liveFreq: Int? = null
+        var scanCalled = false
+        val requests = mutableListOf<WifiApRetry.Target>()
+        val waits = mutableListOf<Long>()
+        val result = WifiApRetry.join(
+            hint = null,
+            normalWaitMs = 12_000,
+            current = { true },
+            associated = { false },
+            now = now,
+            preferSuccessfulAp = true,
+            successfulAp = CarWifiApMemory.AccessPoint(history.bssid, 5785),
+            liveProtocolFrequency = { liveFreq },
+            resolveFallback5Ghz = { scanCalled = true; null },
+        ) { target, budget ->
+            requests += target
+            waits += budget.associationWaitMs
+            when (requests.size) {
+                1 -> {
+                    delay(1_440)
+                    liveFreq = 5785 // 0x5703 channel=157 arrives mid-flight
+                    delay(2_560)
+                    null
+                }
+                2 -> {
+                    assertNull(target.bssid)
+                    assertEquals(5785, target.frequency)
+                    assertEquals("iap2", target.source)
+                    assertTrue(budget.watchHintFailure)
+                    assertEquals(8_000L, budget.hintCheckMillis)
+                    "joined_5g_no_bssid"
+                }
+                else -> fail("unexpected fallback after bssid-less 5GHz succeeded")
+            }
+        }
+        assertEquals("joined_5g_no_bssid", result)
+        assertFalse("live 0x5703 5GHz channel must skip slow start-scan", scanCalled)
+        assertEquals(listOf(history.bssid, null), requests.map { it.bssid })
+        assertEquals(listOf(5785, 5785), requests.map { it.frequency })
+        assertEquals(listOf(12_000L, 8_000L), waits)
+    }
+
+    @Test fun live0x5703BssidLess5GhzStillReservesFullScanOnTimeout() = runTest {
+        val now = { testScheduler.currentTime }
+        val requests = mutableListOf<WifiApRetry.Target>()
+        val waits = mutableListOf<Long>()
+        val result = WifiApRetry.join(
+            hint = null,
+            normalWaitMs = 12_000,
+            current = { true },
+            associated = { false },
+            now = now,
+            preferSuccessfulAp = true,
+            successfulAp = CarWifiApMemory.AccessPoint(history.bssid, 5785),
+            liveProtocolFrequency = { 5785 },
+        ) { target, budget ->
+            requests += target
+            waits += budget.associationWaitMs
+            when (requests.size) {
+                1 -> { delay(4_000); null }
+                2 -> { delay(4_000); null }
+                else -> "full_scan_safety_net"
+            }
+        }
+        assertEquals("full_scan_safety_net", result)
+        assertEquals(listOf("successful_ap", "iap2", "full_scan"), requests.map { it.source })
+        assertEquals(listOf(5785, 5785, null), requests.map { it.frequency })
+        assertEquals(listOf(12_000L, 8_000L, 4_000L), waits)
+    }
 }

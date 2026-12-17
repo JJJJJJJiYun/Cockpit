@@ -66,6 +66,7 @@ internal object WifiApRetry {
         declaredFrequency: Int? = protocolFrequency,
         fullScanFailure: FallbackDecision? = null, associationInProgress: suspend () -> Boolean = { false },
         advertisedBssid: String? = null,
+        liveProtocolFrequency: (() -> Int?)? = null,
         resolveFallback5Ghz: (suspend () -> WifiApHint?)? = null,
         attempt: suspend (Target, Budget) -> T?): T? {
         val started = now()
@@ -110,20 +111,23 @@ internal object WifiApRetry {
         if (fallback != null) {
             if (guardedFullScan && withTimeoutOrNull(500L) { associationInProgress() } != false) return null
             if (preferSuccessfulAp && first.successfulAp != null && fallback.bssid == null && fallback.frequency == null &&
-                resolveFallback5Ghz != null) {
+                (liveProtocolFrequency != null || resolveFallback5Ghz != null)) {
                 currentCoroutineContext().ensureActive()
                 val minBudgetForOptional5g = FULL_SCAN_RESERVE_MS + MIN_FALLBACK_5GHZ_CHECK_MS
                 if (current() && !associated() && retryAllowed() && deadline - now() >= minBudgetForOptional5g) {
-                    val scanned5g = resolveFallback5Ghz()?.takeIf {
-                        it.frequency in 5000..5925 && (it.bssid != first.bssid || it.frequency != first.frequency)
+                    val live5gFreq = liveProtocolFrequency?.invoke()?.takeIf { it in 5000..5925 }
+                    val intermediate5g = if (live5gFreq != null) {
+                        Target(null, protocolFrequency = live5gFreq)
+                    } else {
+                        resolveFallback5Ghz?.invoke()?.takeIf { it.frequency in 5000..5925 }?.let { Target(it) }
                     }
-                    if (scanned5g != null) {
+                    if (intermediate5g != null) {
                         val retry5g = remainingForRetry(retryAllowed)
                         val checkWindow = (retry5g - FULL_SCAN_RESERVE_MS).coerceAtMost(HISTORICAL_CHECK_MS)
                         if (checkWindow >= MIN_FALLBACK_5GHZ_CHECK_MS) {
                             val check5g = now() + checkWindow
                             attempt(
-                                Target(scanned5g),
+                                intermediate5g,
                                 Budget(retry5g, deadline, hintCheckMillis = check5g, watchHintFailure = true),
                             )?.let { return it }
                         }

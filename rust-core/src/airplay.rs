@@ -2040,6 +2040,41 @@ mod shutdown_tests {
             .expect("borrowed screen with stale peer timing must stop at normal budget").unwrap();
     }
 
+    #[tokio::test]
+    async fn bmw_id85_borrowed_screen_timing_arrival_during_timeout_prevents_false_disconnect() {
+        let (control, mut peer) = pair().await;
+        let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+        {
+            let mut guard = pipeline.lock();
+            guard.screen_owned = Some(false);
+            // Timing is stale before the 2nd feedback request is sent (normal=1 would otherwise stop).
+            guard.timing.last_request_ms = None;
+        }
+        let tasks = spawn_keepalive_loops_with_retries(
+            control.clone(), Arc::new(super::display_size_tests::LocalSockets), 0, "127.0.0.1".into(),
+            Arc::new(Notify::new()), None, false, pipeline.clone(), false,
+            FeedbackTimeoutPolicy { normal: 1, screen_borrowed: 2 },
+        );
+        // Attempt 1 times out (consecutive_timeouts becomes 1, equals normal=1).
+        let req1 = read_request_with_timeout(&mut peer, Duration::from_secs(6)).await;
+        assert_eq!(req1.first_line, "POST /feedback RTSP/1.0");
+        // Attempt 2 is sent while Timing is STILL None; Timing arrives mid-wait before the 3s timeout!
+        let req2 = read_request_with_timeout(&mut peer, Duration::from_secs(6)).await;
+        assert_eq!(req2.first_line, "POST /feedback RTSP/1.0");
+        pipeline.lock().timing.last_request_ms = Some(crate::timing::monotonic_nanos() / 1_000_000);
+        // Timeout branch must re-read live Timing and allow Attempt 3 to recover instead of killing session.
+        let req3 = read_request_with_timeout(&mut peer, Duration::from_secs(6)).await;
+        assert_eq!(req3.first_line, "POST /feedback RTSP/1.0");
+        let cseq3 = req3.cseq().unwrap();
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq3}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+            .await.unwrap();
+        let req4 = read_request_with_timeout(&mut peer, Duration::from_secs(3)).await;
+        assert_eq!(req4.first_line, "POST /feedback RTSP/1.0");
+        assert!(control.session_is_live());
+        assert!(!control.is_feedback_retrying());
+        tasks.0[0].abort();
+    }
+
     #[test]
     fn feedback_timeout_policy_extends_only_when_bmw_id85_receiver_owns_screen() {
         let bmw = FeedbackTimeoutPolicy::for_profile("bmw_id85");
@@ -2048,8 +2083,8 @@ mod shutdown_tests {
         assert_eq!(bmw.retries_for(Some(false), false), BMW_ID85_FEEDBACK_TIMEOUT_RETRIES);
         assert_eq!(bmw.retries_for(Some(false), true), BMW_ID85_BORROWED_SCREEN_FEEDBACK_TIMEOUT_RETRIES);
         assert!(!FeedbackTimeoutPolicy::timing_fresh(None, 50_000));
-        assert!(FeedbackTimeoutPolicy::timing_fresh(Some(45_000), 55_000));
-        assert!(!FeedbackTimeoutPolicy::timing_fresh(Some(44_999), 55_000));
+        assert!(FeedbackTimeoutPolicy::timing_fresh(Some(35_000), 55_000));
+        assert!(!FeedbackTimeoutPolicy::timing_fresh(Some(34_999), 55_000));
         let other = FeedbackTimeoutPolicy::for_profile("generic");
         assert_eq!(other.retries_for(None, true), 1);
         assert_eq!(other.retries_for(Some(true), true), 1);
@@ -7080,8 +7115,8 @@ impl Drop for KeepaliveTasks {
 const BMW_ID85_FEEDBACK_TIMEOUT_RETRIES: u8 = 3;
 /// BMW ID8.5 倒车影像/车机借屏期间（`screen_owned == Some(false)` 且对端 Timing 仍活跃）放宽至连续 7 次超时重试（≈ 31s）。
 const BMW_ID85_BORROWED_SCREEN_FEEDBACK_TIMEOUT_RETRIES: u8 = 7;
-/// 判定对端 Timing 仍活跃的窗口：超过 10s 未收到车机 timesync 请求则视为全通道失活，不延长保活等待。
-const BMW_ID85_BORROWED_SCREEN_TIMING_FRESH_MS: u64 = 10_000;
+/// 判定对端 Timing 仍活跃的窗口：宝马借屏卡顿期 Timing 间隔可拉长至 ~15s，窗口设为 20s，超过则视为全通道失活。
+const BMW_ID85_BORROWED_SCREEN_TIMING_FRESH_MS: u64 = 20_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FeedbackTimeoutPolicy {
@@ -7217,6 +7252,12 @@ pub(crate) async fn run_feedback_with_timeout_retries(
         let current = audio_ownership.borrow();
         snapshot.filter(|_| current.owned == ownership.owned && current.losses == ownership.losses)
     };
+    let live_timeout_budget = || {
+        let now_ms = crate::timing::monotonic_nanos() / 1_000_000;
+        let guard = pipeline.lock();
+        let peer_timing_alive = FeedbackTimeoutPolicy::timing_fresh(guard.timing.last_request_ms, now_ms);
+        timeout_policy.retries_for(guard.screen_owned, peer_timing_alive)
+    };
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let rtsp = channel.trace_id();
@@ -7237,7 +7278,11 @@ pub(crate) async fn run_feedback_with_timeout_retries(
             nav_probes.push((event, 1));
         }
         let terminal_on_failure = match previous_failure {
-            Some(FeedbackFailure::Timeout) => consecutive_timeouts >= max_timeout_retries,
+            // While screen_borrowed can still expand the budget if peer Timing arrives during the
+            // 3s reply wait, defer `record_feedback_failure()` to the post-timeout re-check below.
+            Some(FeedbackFailure::Timeout) => {
+                consecutive_timeouts >= max_timeout_retries.max(timeout_policy.screen_borrowed)
+            }
             Some(_) => true,
             None => false,
         };
@@ -7263,6 +7308,7 @@ pub(crate) async fn run_feedback_with_timeout_retries(
                 }
                 let recovered_timeouts = consecutive_timeouts;
                 consecutive_timeouts = 0;
+                channel.set_feedback_retrying(false);
                 if previous_failure.take().is_some() {
                     channel.log_idc23(format!("AIRPLAY: feedback 应答恢复 status=200 CSeq={:?} after_timeouts={recovered_timeouts}", reply.cseq()));
                 }
@@ -7276,6 +7322,7 @@ pub(crate) async fn run_feedback_with_timeout_retries(
                 channel.log_idc23(format!("AIRPLAY: feedback rejected status={} CSeq={:?} retry={retry}", reply.status(), reply.cseq()));
                 let empty_server_error = reply.is_empty_server_error();
                 if !retry {
+                    channel.set_feedback_retrying(false);
                     if empty_server_error && previous_failure == Some(FeedbackFailure::EmptyServerError) {
                         nav_probe_rx.close();
                         // The receiver answered both requests, but cannot provide feedback in this session.
@@ -7286,24 +7333,37 @@ pub(crate) async fn run_feedback_with_timeout_retries(
                     return RtspEndCause::FeedbackFailed;
                 }
                 consecutive_timeouts = 0;
+                channel.set_feedback_retrying(false);
                 previous_failure = Some(if empty_server_error { FeedbackFailure::EmptyServerError }
                     else { FeedbackFailure::Rejected });
             }
-            Err(crate::rtsp::RequestError::ReplyTimeout(detail))
+            Err(crate::rtsp::RequestError::ReplyTimeout(detail)) => {
+                // Re-evaluate screen ownership & peer Timing freshness on timeout return so a Timing
+                // packet that arrived during the 3s wait immediately restores the borrowed-screen budget.
+                let effective_max_retries = live_timeout_budget().max(max_timeout_retries);
                 if !channel.is_closed()
                     && (previous_failure.is_none()
                         || (previous_failure == Some(FeedbackFailure::Timeout)
-                            && consecutive_timeouts < max_timeout_retries)) =>
-            {
-                consecutive_timeouts = consecutive_timeouts.saturating_add(1);
-                previous_failure = Some(FeedbackFailure::Timeout);
-                if consecutive_timeouts == 1 {
-                    channel.log_idc23(format!("AIRPLAY: feedback 首次应答超时（预算 {consecutive_timeouts}/{max_timeout_retries}），下个周期使用新 CSeq 再发：{detail}"));
+                            && consecutive_timeouts < effective_max_retries))
+                {
+                    consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                    channel.set_feedback_retrying(true);
+                    previous_failure = Some(FeedbackFailure::Timeout);
+                    if consecutive_timeouts == 1 {
+                        channel.log_idc23(format!("AIRPLAY: feedback 首次应答超时（预算 {consecutive_timeouts}/{effective_max_retries}），下个周期使用新 CSeq 再发：{detail}"));
+                    } else {
+                        channel.log_idc23(format!("AIRPLAY: feedback 连续应答超时（第 {consecutive_timeouts}/{effective_max_retries} 次重试），下个周期使用新 CSeq 再发：{detail}"));
+                    }
                 } else {
-                    channel.log_idc23(format!("AIRPLAY: feedback 连续应答超时（第 {consecutive_timeouts}/{max_timeout_retries} 次重试），下个周期使用新 CSeq 再发：{detail}"));
+                    channel.set_feedback_retrying(false);
+                    channel.record_feedback_failure();
+                    channel.log_idc23(format!("AIRPLAY: feedback stopped (timeouts={consecutive_timeouts}/{effective_max_retries}): {}",
+                        crate::rtsp::RequestError::ReplyTimeout(detail)));
+                    return RtspEndCause::FeedbackFailed;
                 }
             }
             Err(error) => {
+                channel.set_feedback_retrying(false);
                 channel.log_idc23(format!("AIRPLAY: feedback stopped (timeouts={consecutive_timeouts}/{max_timeout_retries}): {error}"));
                 return RtspEndCause::FeedbackFailed;
             }
@@ -8278,6 +8338,7 @@ impl<'a> RtspTransport<'a> {
 
 impl TlvTransport for RtspTransport<'_> {
     fn exchange(&mut self, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        crate::audio_pacing::demote_thread_for_blocking();
         tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(self.post(path, body)))
     }
 }

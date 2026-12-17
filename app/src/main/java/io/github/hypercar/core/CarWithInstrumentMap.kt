@@ -117,8 +117,14 @@ internal object CarWithInstrumentMap {
         }
     }
 
+    fun serviceReady(access: Any) {
+        synchronized(lifecycle) {
+            if (active && access === HyperCarRepo.instrumentMapAccess && published == null) nextProbe = 0L
+        }
+    }
+
     fun invalidate() {
-        val activeBinder = SpikeShell.userServiceBinder
+        val activeBinder = SpikeShell.mapServiceBinder
         synchronized(lifecycle) {
             active = false
             activatedAtMs = 0L
@@ -158,7 +164,7 @@ internal object CarWithInstrumentMap {
     }
 
     fun isCurrent(binding: Binding): Boolean = active && published === binding &&
-        state.isCurrent(binding.ticket) && SpikeShell.userServiceBinder === binding.ticket.service &&
+        state.isCurrent(binding.ticket) && SpikeShell.mapServiceBinder === binding.ticket.service &&
         binding.ticket.access === HyperCarRepo.instrumentMapAccess
 
     fun verifyWrite(binding: Binding): Boolean = isCurrent(binding) &&
@@ -304,13 +310,13 @@ internal object CarWithInstrumentMap {
         val now = SystemClock.elapsedRealtime()
         if (!active || now < nextProbe || !probes.available()) return
         val access = HyperCarRepo.verifyInstrumentMapAccess()
-        val binder = SpikeShell.userServiceBinder
+        val binder = SpikeShell.mapServiceBinder
         if (access == null || binder == null) {
             if (access != null && binder == null) HyperCarRepo.restoreMapService(access)
             synchronized(lifecycle) {
                 if (revision != revisions.get() || !active) return
                 // A slower check may have been superseded by a successful reauthorization.
-                if (HyperCarRepo.instrumentMapAccess != null && SpikeShell.userServiceBinder != null) return
+                if (HyperCarRepo.instrumentMapAccess != null && SpikeShell.mapServiceBinder != null) return
                 invalidate()
                 // Keep observing the pinned source through temporary grant or UserService loss.
                 // The next probe must obtain a fresh live grant before any Binder work.
@@ -319,6 +325,7 @@ internal object CarWithInstrumentMap {
             }
             return
         }
+        HyperCarRepo.mapShellReady(access)
         val owner = access.owner
         val oppo = owner == CarWithSourceProvider.Oppo.packageName
         val request = synchronized(lifecycle) {
@@ -350,7 +357,7 @@ internal object CarWithInstrumentMap {
                 val source = observation.source
                 if (revisions.get() != request || HyperCarRepo.verifyInstrumentMapAccess() !== access) return@execute
                 synchronized(lifecycle) {
-                    if (revisions.get() != request || !active || SpikeShell.userServiceBinder !== binder ||
+                    if (revisions.get() != request || !active || SpikeShell.mapServiceBinder !== binder ||
                         HyperCarRepo.instrumentMapAccess !== access) return@synchronized
                     // Complete the request so its timeout does not retire a successful observation.
                     revisions.incrementAndGet()

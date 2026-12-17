@@ -127,6 +127,7 @@ class WifiJoiner(
         associationInProgress: suspend () -> Boolean = { false },
         advertisedBssid: String? = null,
         onRequestSubmitted: ((String?, Int?, (() -> Boolean)?) -> Unit)? = null,
+        latestDeclaredChannel: () -> Int? = { channel },
         deviceIdentifierHint: () -> String? = { null }): JoinResult {
         lastFailureReason = null
         lastRequestWaitStage = null
@@ -271,10 +272,14 @@ class WifiJoiner(
                 successfulAp = directed, declaredFrequency = if (preferSuccessfulAp) declaredFrequency else protocolFrequency,
                 fullScanFailure = fullScanFailure, associationInProgress = associationInProgress,
                 advertisedBssid = announcedAp,
+                liveProtocolFrequency = if (preferSuccessfulAp && android.os.Build.VERSION.SDK_INT >= 34) {
+                    { CarWifiJoinPolicy.frequency(latestDeclaredChannel()) }
+                } else null,
                 resolveFallback5Ghz = if (preferSuccessfulAp && directed != null && prefer5Ghz && ShizukuTools.isReady) {
                     { resolveScanHint() }
                 } else null) { target, budget ->
-                val allowShellSelection = !budget.repeatedFullScan && (firstAttempt || !preferSuccessfulAp || target.ap != null)
+                val allowShellSelection = !budget.repeatedFullScan &&
+                    (firstAttempt || !preferSuccessfulAp || target.ap != null || target.frequency != null)
                 val submit: (() -> Unit) -> Boolean = when {
                     budget.repeatedFullScan -> { request ->
                         checkNotNull(fullScanFailure).submit(requireMissingAp = true) {
@@ -431,6 +436,7 @@ class WifiJoiner(
             override fun onUnavailable() {
                 if (!association.unavailable(this)) return
                 unavailable.set(true)
+                trace.unavailable()
                 trace.log("callback=unavailable handle_present=${result.get() != null}")
                 latch.countDown()
             }

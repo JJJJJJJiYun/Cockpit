@@ -1,4 +1,4 @@
-//! Capture local call/scan targets before waiting behind other engine input.
+//! Capture local call, playback and scan targets before waiting behind other engine input.
 pub(crate) struct QueuedKey<T = jni::objects::GlobalRef> {
     pub usage: u32,
     prepared: Option<Option<T>>,
@@ -10,7 +10,7 @@ impl<T> From<u32> for QueuedKey<T> {
 
 impl<T> QueuedKey<T> {
     pub fn receive(usage: u32, local_phone: bool, prepare: impl FnOnce(u32) -> Option<T>) -> Self {
-        let needs_target = matches!(usage, 0xb3 | 0xb4) ||
+        let needs_target = matches!(usage, 0xb0 | 0xb1 | 0xb9 | 0xcd | 0xb3 | 0xb4) ||
             (local_phone && crate::consumer_hid::is_phone_key(usage));
         Self { usage, prepared: needs_target.then(|| prepare(usage)) }
     }
@@ -28,8 +28,8 @@ impl<T> QueuedKey<T> {
 mod tests {
     use super::*;
     #[test]
-    fn phone_and_scan_capture_before_queue_and_never_rebind_on_delivery() {
-        for usage in [0xb0020, 0xb0026, 0xb3, 0xb4] {
+    fn phone_playback_and_scan_capture_before_queue_and_never_rebind_on_delivery() {
+        for usage in [0xb0020, 0xb0026, 0xb3, 0xb4, 0xb0, 0xb1, 0xb9, 0xcd] {
             let queued = QueuedKey::receive(usage, true, |_| Some("original-target"));
             queued.dispatch(|_| panic!("late target capture"), |target| assert_eq!(target, "original-target"));
             QueuedKey::<()>::receive(usage, true, |_| None)

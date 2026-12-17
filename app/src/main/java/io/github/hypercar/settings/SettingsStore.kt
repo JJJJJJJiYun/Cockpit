@@ -766,7 +766,7 @@ object SettingsStore {
             append("\"carwith_microphone\":").append(profile.airplayAudioEnabled && carWithSource && !systemCarLifeSource).append(",")
             append("\"video_codec\":\"").append(VideoCodecPolicy.forHardware(videoCodec, VideoHardwareCapabilities.hevcEncoderAvailable)).append("\",")
             append("\"bmw_capabilities\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
-            append("\"bmw_disable_cluster_probe\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
+            append("\"bmw_disable_cluster_probe\":false,")
             append("\"audio_codec\":\"").append(audioCodec).append("\",")
             append("\"independent_navigation_audio\":").append(independentNavigationAudio).append(",")
             append("\"software_aac_encoder\":").append(softwareAacEncoder).append(",")

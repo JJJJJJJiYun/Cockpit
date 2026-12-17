@@ -77,12 +77,30 @@ pub(crate) async fn run(control: Arc<RtspChannel>, pipeline: Arc<Mutex<Pipeline>
             clock.rtsp == control.trace_id() && matches!(clock.stream_type, 100 | 102) &&
             source.position.strong_count() != 0).then_some(Target { clock, grant: ownership.losses })
     };
+    const MAX_NO_MATCHING_ROW_POLLS: u8 = 3;
     let polling = async {
         let mut trace = Trace::default();
         let mut previous_error = None;
+        let mut paused_target: Option<Target> = None;
+        let mut no_matching_row_streak: u8 = 0;
+        let mut last_target: Option<Target> = None;
         loop {
             tokio::time::sleep(INTERVAL).await;
-            let Some(before) = target() else { trace = Trace::default(); continue; };
+            let Some(before) = target() else {
+                trace = Trace::default();
+                paused_target = None;
+                no_matching_row_streak = 0;
+                last_target = None;
+                continue;
+            };
+            if last_target != Some(before) {
+                last_target = Some(before);
+                no_matching_row_streak = 0;
+                if paused_target != Some(before) { paused_target = None; }
+            }
+            if paused_target == Some(before) || control.is_feedback_retrying() {
+                continue;
+            }
             let queued_ns = monotonic_nanos();
             let result = control.request_metrics().await;
             if target() != Some(before) { trace = Trace::default(); continue; }
@@ -92,13 +110,20 @@ pub(crate) async fn run(control: Arc<RtspChannel>, pipeline: Arc<Mutex<Pipeline>
                     let sample = (reply.body.len() <= 32 * 1024).then(|| trace.observe(before, now, &reply.body)).flatten();
                     let Some(fields) = sample else {
                         trace = Trace::default();
+                        no_matching_row_streak = no_matching_row_streak.saturating_add(1);
                         if previous_error != Some("no_matching_row") {
                             crate::emit_log(&format!("AUDIO-METRICS: RTSP#{} monoNs={now} streamConnectionID={} type={} result=no_matching_row",
                                 before.clock.rtsp, before.clock.stream_id, before.clock.stream_type));
                             previous_error = Some("no_matching_row");
                         }
+                        if no_matching_row_streak >= MAX_NO_MATCHING_ROW_POLLS {
+                            paused_target = Some(before);
+                            crate::emit_log(&format!("AUDIO-METRICS: RTSP#{} monoNs={now} streamConnectionID={} type={} polling=paused_no_matching_row",
+                                before.clock.rtsp, before.clock.stream_id, before.clock.stream_type));
+                        }
                         continue;
                     };
+                    no_matching_row_streak = 0;
                     previous_error = None;
                     crate::emit_log(&format!("AUDIO-METRICS: RTSP#{} CSeq={:?} monoNs={now} queuedMonoNs={queued_ns} streamConnectionID={} type={} sr={} grant={} {fields}",
                         before.clock.rtsp, reply.cseq(), before.clock.stream_id, before.clock.stream_type, before.clock.rate, before.grant));

@@ -2012,6 +2012,7 @@ fn main_snapshot<T, R>(lock: &parking_lot::Mutex<T>, read: impl FnOnce(&T) -> R)
     if let Some(guard) = lock.try_lock() { return read(&guard); }
     if tokio::runtime::Handle::try_current().is_ok_and(|rt|
         rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+        crate::audio_pacing::demote_thread_for_blocking();
         tokio::task::block_in_place(|| read(&lock.lock()))
     } else {
         read(&lock.lock())
@@ -2362,7 +2363,15 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     };
     let mut bound_card = status.card;
     let mut written_probe = None;
+    let mut cached_idr: Option<Vec<u8>> = None;
     let mut standby_keepalives = 0u64;
+    let mut standby_frames = 0u64;
+    let mut standby_main = main;
+    let mut standby_lease = if display.bmw_instrument {
+        InstrumentMainLease::capture(session, main)
+    } else {
+        None
+    };
     let request = if let Some(request) = selected {
         request
     } else {
@@ -2419,6 +2428,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
                         result => result.map_err(|error| error.to_string())?,
                     };
                     if retirement.wrote_idr {
+                        cached_idr = Some(sample.frame.clone());
                         written_probe = Some(WrittenProbeFrame { guidance: sample.map.guidance, scene: sample.map.scene,
                             sampled_at: sample.sampled_at, completed_at: Instant::now(), presentation: sample.presentation });
                         crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} showUI wait expired; first config and IDR written connection={conn} card={bound_card} bytes={} refresh_attempts={refresh_attempts} initial_skip={initial_skip_reason}", sample.frame.len()));
@@ -2435,11 +2445,17 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
         let sent = retirement.wrote_idr;
         if sent {
             if display.bmw_instrument {
-                // Keep BMW MGU-77's pre-showUI type=111 allocation alive with periodic keepAlive
-                // frames instead of unilaterally sending TEARDOWN after 6s while the cluster is on
-                // Music/Trip; when the driver later switches to Map, showUI reuses this exact
-                // stream and replays avcC + a fresh IDR.
-                const STANDBY_POLL: Duration = Duration::from_millis(1050);
+                // Keep BMW MGU-77's pre-showUI type=111 allocation continuously alive with fixed
+                // ~1.02s keepAlive and low-power cached IDR replay (every 2 keepAlive ticks ≈ 2s,
+                // zero Shizuku capture or MediaCodec encode during standby). Never unilaterally
+                // TEARDOWN type=111 on screen=2/1 or screen=2/2 before stopUI/session end (MGU-77
+                // ICDisplay stays black on subsequent showUI after an unrequested phone-side TEARDOWN).
+                const STANDBY_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1020);
+                const STANDBY_IDR_REPLAY_INTERVAL: Duration = Duration::from_millis(1500);
+                let mut standby_tick = tokio::time::interval(STANDBY_KEEPALIVE_INTERVAL);
+                standby_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                standby_tick.tick().await;
+                let mut last_idr_replay = tokio::time::Instant::now();
                 let mut map_inactive_since: Option<tokio::time::Instant> = None;
                 loop {
                     let wake = tokio::select! {
@@ -2451,7 +2467,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
                         _ = wait_for_instrument_session_end(session) => {
                             Some(Err("session ended while awaiting showUI"))
                         }
-                        _ = tokio::time::sleep(STANDBY_POLL) => None,
+                        _ = standby_tick.tick() => None,
                     };
                     if let Some(done) = wake {
                         match done {
@@ -2459,8 +2475,24 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
                             Err(reason) => return Ok(reason),
                         }
                     }
-                    if current_main_connection(session) != Some(main) {
-                        return Ok("main connection changed while awaiting showUI");
+                    // Track main screen returns across both temporary borrows (screen=2/1) and
+                    // permanent takes/re-acquisitions (screen=2/2 -> untake) without ever sending
+                    // a unilateral TEARDOWN on type=111.
+                    if let Some(live_id) = current_main_connection(session) {
+                        if live_id != standby_main {
+                            standby_main = live_id;
+                            standby_lease = InstrumentMainLease::capture(session, live_id);
+                            crate::emit_log(&format!(
+                                "CLUSTER-PROBE: RTSP#{trace} standby main updated connection={conn} main={live_id}"
+                            ));
+                        } else if standby_lease.is_none() {
+                            standby_lease = InstrumentMainLease::capture(session, live_id);
+                        }
+                    } else if let Some(Some(new_id)) = standby_lease.as_mut().and_then(|lease| lease.after_borrow(session)) {
+                        standby_main = new_id;
+                        crate::emit_log(&format!(
+                            "CLUSTER-PROBE: RTSP#{trace} standby main returned connection={conn} main={new_id}"
+                        ));
                     }
                     let live_map = map_status();
                     if live_map.round != round {
@@ -2473,7 +2505,11 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
                         }
                     } else {
                         map_inactive_since = None;
+                        if live_map.ready && live_map.card != 0 && live_map.card != bound_card && source.rebind_card(live_map.card) {
+                            bound_card = live_map.card;
+                        }
                     }
+                    // Send keepAlive first on the crisp 1.0s cadence.
                     let before_ka = sender.keep_alive_count();
                     match tokio::time::timeout(Duration::from_millis(1500), sender.maybe_send_keep_alive()).await {
                         Ok(Ok(())) => {
@@ -2485,6 +2521,43 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
                         }
                         Err(_) => {
                             return Err("probe standby keepAlive timed out".into());
+                        }
+                    }
+                    // Replay the cached self-contained IDR every 1.5s with a fresh monotonic PTS
+                    // (no duplicate avcC, no Shizuku capture, no MediaCodec re-encode).
+                    if last_idr_replay.elapsed() >= STANDBY_IDR_REPLAY_INTERVAL {
+                        if let Some(idr) = cached_idr.as_deref() {
+                            if selection_changed(&rx.borrow()) {
+                                break rx.borrow().clone();
+                            }
+                            let replay_check = |write: &mut dyn FnMut() -> io::Result<usize>| {
+                                if selection_changed(&rx.borrow()) { return None; }
+                                session.shutdown.while_running(|| {
+                                    session.control.while_session_live(|| {
+                                        if selection_changed(&rx.borrow()) { return None; }
+                                        Some(write())
+                                    })
+                                })??
+                            };
+                            match send_cached_standby_idr(sender, idr, &replay_check, Duration::from_millis(500),
+                                rx, selection_invalidates_allocation).await
+                            {
+                                Ok(true) => {
+                                    last_idr_replay = tokio::time::Instant::now();
+                                    standby_frames = standby_frames.saturating_add(1);
+                                }
+                                Ok(false) => {
+                                    if selection_changed(&rx.borrow()) {
+                                        break rx.borrow().clone();
+                                    }
+                                }
+                                Err(error) if error.get_ref().is_some_and(|cause| cause.is::<InstrumentFirstWriteTimeout>())
+                                    && selection_changed(&rx.borrow()) =>
+                                {
+                                    break rx.borrow().clone();
+                                }
+                                Err(error) => return Err(error.to_string()),
+                            }
                         }
                     }
                 }
@@ -2508,25 +2581,41 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     if !request.has_live_grant() { return Ok("receiver stopped selection before or after probe IDR"); }
     let current_map = map_status();
     let grant = request.grant.as_ref().ok_or("missing instrument grant")?;
+    let mut borrowed_at_show = false;
+    if let Some(live_id) = active_main_connection(session, grant) {
+        if display.bmw_instrument && live_id != standby_main {
+            standby_main = live_id;
+            standby_lease = InstrumentMainLease::capture(session, live_id);
+        }
+    } else if display.bmw_instrument && grant.load(Ordering::Acquire) {
+        match standby_lease.as_mut().and_then(|lease| lease.after_borrow(session)) {
+            Some(Some(new_id)) => {
+                standby_main = new_id;
+            }
+            Some(None) => {
+                borrowed_at_show = true;
+            }
+            None => {}
+        }
+    }
+    let main_matches = active_main_connection(session, grant) == Some(standby_main)
+        || (display.bmw_instrument && borrowed_at_show && grant.load(Ordering::Acquire));
     // A batched stop or display switch can be hidden by the latest watch value.
-    if !origin.accepts_grant(&request) ||
-        active_main_connection(session, grant) != Some(main) || !current_map.active || current_map.round != round {
+    if !origin.accepts_grant(&request) || !main_matches || !current_map.active || current_map.round != round {
         return Ok("receiver showUI cannot reuse probe: selection, main stream or map source changed");
     }
     // Keep the allocation and its cipher alive through the formal frame loop and its final TEARDOWN.
     let probe_written = retirement.wrote_idr;
     // The control reader can register showUI just after the socket completes the
     // probe write. Coalesce that handoff without delaying either path, unless the
-    // BMW probe already entered standby and emitted keepAlives.
-    let standby_reused = display.bmw_instrument && probe_written && standby_keepalives > 0;
+    // BMW probe already entered standby or main screen is borrowed at showUI.
+    let standby_reused = display.bmw_instrument && probe_written
+        && (standby_frames > 0 || standby_keepalives > 0 || borrowed_at_show);
     let overlap = written_probe.filter(|frame|
         !standby_reused && request.grant_since.is_some_and(|at| at <= frame.completed_at + PROBE_HANDOFF_GRACE));
     let delayed_first_deadline = ack_window(&request);
     if standby_reused {
-        if let Some(sender) = retirement.stream.sender_until_teardown.as_deref_mut() {
-            sender.request_config_replay();
-        }
-        crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} showUI after standby ({standby_keepalives} keepAlives); reusing type111 connection={conn} with avcC+IDR replay"));
+        crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} showUI after standby (frames={standby_frames}, keepAlives={standby_keepalives}, borrowed={borrowed_at_show}); reusing type111 connection={conn} without duplicate avcC"));
     }
     let mut allocation = retired.take().map(|probe| probe.stream);
     let original_first_deadline = request.first_idr_deadline(display);
@@ -2537,9 +2626,10 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     }
     crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} showUI revision={} reusing type111 connection={conn} canvas={}x{} fps={} map_round={round} card={} pre_show_idr={probe_written}",
         request.show_revision, display.width, display.height, display.encoder_fps, status.card));
-    let result = stream(display, session, rx, grant, main, source, round,
-        request.show_revision, StreamStart::Probe { card: bound_card, overlap, standby_reused }, first_deadline,
-        map_status, &mut allocation).await;
+    let result = stream(display, session, rx, grant, standby_main, source, round,
+        request.show_revision,
+        StreamStart::Probe { card: bound_card, overlap, standby_reused, standby_lease, borrowed_at_show },
+        first_deadline, map_status, &mut allocation).await;
     *retired = allocation.map(|mut stream| {
         let wrote_idr = probe_written || request.first_idr_written.load(Ordering::Acquire);
         stream.recover_after_timeout = delayed_first_deadline.is_some() && !wrote_idr &&
@@ -2575,7 +2665,13 @@ struct WrittenProbeFrame {
 
 enum StreamStart {
     Setup { first: MapFrame, binding: Option<(u64, u64)> },
-    Probe { card: u64, overlap: Option<WrittenProbeFrame>, standby_reused: bool },
+    Probe {
+        card: u64,
+        overlap: Option<WrittenProbeFrame>,
+        standby_reused: bool,
+        standby_lease: Option<InstrumentMainLease>,
+        borrowed_at_show: bool,
+    },
 }
 
 // A Shizuku transaction may stall. Run it before reserving the RTSP writer, main
@@ -2603,6 +2699,26 @@ async fn map_write_allowed(source: &Arc<impl MapSource>, rx: &watch::Receiver<Re
     }
 }
 
+async fn send_cached_standby_idr(
+    sender: &mut ScreenSender,
+    frame: &[u8],
+    check: crate::rtsp::CheckedWrite<'_>,
+    budget: Duration,
+    rx: &watch::Receiver<Request>,
+    withdrawn: impl Fn(&Request) -> bool,
+) -> io::Result<bool> {
+    let mut selection = rx.clone();
+    let send = sender.send_instrument_map_while(frame, crate::timing::monotonic_nanos() / 1000, check, budget);
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        result = &mut send => return result,
+        _ = selection.wait_for(withdrawn) => (),
+    }
+    tokio::time::timeout(STOP_RECORD_DRAIN, send).await
+        .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "type111 withdrawn during standby IDR write"))?
+}
+
 async fn send_map_frame(source: &Arc<impl MapSource>, sender: &mut ScreenSender, frame: &[u8], check: crate::rtsp::CheckedWrite<'_>,
     budget: Duration, rx: &watch::Receiver<Request>, withdrawn: impl Fn(&Request) -> bool) -> io::Result<bool> {
     let started = Instant::now();
@@ -2625,7 +2741,7 @@ async fn send_map_frame(source: &Arc<impl MapSource>, sender: &mut ScreenSender,
 
 async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver<Request>, grant: &Arc<AtomicBool>,
                 main_connection: u64, encoder: Arc<impl MapSource>, round: u64, show_revision: u64,
-                start: StreamStart, first_deadline: Option<Instant>, map_status: fn() -> MapStatus,
+                mut start: StreamStart, first_deadline: Option<Instant>, map_status: fn() -> MapStatus,
                 pending_cleanup: &mut Option<RetiredStream>) -> Result<(),StreamError> {
     let selected = |current: &Request| current.show_revision == show_revision &&
         current.grant.as_ref().is_some_and(|active| Arc::ptr_eq(active, grant) && active.load(Ordering::Acquire));
@@ -2636,10 +2752,16 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         (current.grant_since, current.first_idr_written.clone(), current.keyframe_baseline)
     };
     let bmw_instrument = same_uuid(&display.uuid, BMW_IC_UUID);
-    let mut lease = InstrumentMainLease::capture(session, main_connection);
+    let (source_card, prepared_scene, overlap, standby_reused, probe_lease, borrowed_at_show) = match &mut start {
+        StreamStart::Probe { card, overlap, standby_reused, standby_lease, borrowed_at_show } =>
+            (Some(AtomicU64::new(*card)), None, *overlap, *standby_reused, standby_lease.take(), *borrowed_at_show),
+        StreamStart::Setup { binding, .. } =>
+            (binding.map(|(card, _)| AtomicU64::new(card)), binding.map(|(_, scene)| scene), None, false, None, false),
+    };
+    let mut lease = InstrumentMainLease::capture(session, main_connection).or(probe_lease);
     let borrow_lease = lease.as_ref().map(|lease| (lease.modes.clone(), lease.permanent));
     let bound_main = AtomicU64::new(main_connection);
-    let borrowed_streaming = AtomicBool::new(false);
+    let borrowed_streaming = AtomicBool::new(bmw_instrument && borrowed_at_show);
     let main_grant_current = || {
         let selected = selected(&rx.borrow());
         selected && active_main_connection(session, grant) == Some(bound_main.load(Ordering::Relaxed))
@@ -2655,19 +2777,15 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         )
     };
     let authorized = || grant_current() && encoder.is_current();
-    let (source_card, prepared_scene, overlap, standby_reused) = match &start {
-        StreamStart::Probe { card, overlap, standby_reused } => (Some(AtomicU64::new(*card)), None, *overlap, *standby_reused),
-        StreamStart::Setup { binding, .. } =>
-            (binding.map(|(card, _)| AtomicU64::new(card)), binding.map(|(_, scene)| scene), None, false),
-    };
     let map_ready = || {
         let map = map_status();
         map.ready_round() == Some(round) && source_card.as_ref().is_none_or(|card| card.load(Ordering::Acquire) == map.card)
     };
     let from_probe = matches!(&start, StreamStart::Probe { .. });
     let log_tag = if from_probe { "CLUSTER-PROBE" } else { "CLUSTER" };
-    if !grant_current() || (!from_probe && (!authorized() || !map_ready())) ||
-        !before_first_idr_deadline(first_deadline) { return Ok(()); }
+    if (!grant_current() && !(bmw_instrument && from_probe && standby_reused && selected(&rx.borrow()) && session.session_is_live()))
+        || (!from_probe && (!authorized() || !map_ready()))
+        || !before_first_idr_deadline(first_deadline) { return Ok(()); }
     // Once SETUP has been accepted, a card change within the same map round
     // belongs to the rebind loop. The first sample must still pass the card checks.
     let allocation_current = || {
@@ -2854,7 +2972,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         let mut parked = false;
         loop {
             if !main_grant_current() {
-                if !first_written || !session.session_is_live() || !selected(&rx.borrow()) {
+                if !(first_written || standby_reused) || !session.session_is_live() || !selected(&rx.borrow()) {
                     borrowed_streaming.store(false, Ordering::Release);
                     break;
                 }
@@ -2895,13 +3013,10 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                         let was_streaming = borrowed_streaming.swap(false, Ordering::AcqRel);
                         sample = None;
                         needs_idr = true;
-                        if bmw_instrument {
-                            sender.request_config_replay();
-                        }
                         capture_failed_since = None;
                         idr_attempts = 0;
                         if was_streaming {
-                            crate::emit_log(&format!("{log_tag}: main returned; reattached BMW type111 with avcC+IDR replay connection={connection} main={id}"));
+                            crate::emit_log(&format!("{log_tag}: main returned; reattached BMW type111 with fresh IDR connection={connection} main={id}"));
                         } else {
                             crate::emit_log(&format!("{log_tag}: main returned; refreshing type111 connection={connection} main={id}"));
                         }
@@ -2911,10 +3026,9 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             } else if borrowed_streaming.swap(false, Ordering::AcqRel) {
                 sample = None;
                 needs_idr = true;
-                sender.request_config_replay();
                 capture_failed_since = None;
                 idr_attempts = 0;
-                crate::emit_log(&format!("{log_tag}: main returned (same main_id); reattached BMW type111 with avcC+IDR replay connection={connection} main={}",
+                crate::emit_log(&format!("{log_tag}: main returned (same main_id); reattached BMW type111 with fresh IDR connection={connection} main={}",
                     bound_main.load(Ordering::Relaxed)));
             }
             if last_progress.elapsed() >= Duration::from_secs(15) {
@@ -2952,8 +3066,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                         let held_keepalives = std::mem::take(&mut rebind_hold_keepalives);
                         rebind_hold_logged = false;
                         if held_keepalives > 0 {
-                            sender.request_config_replay();
-                            crate::emit_log(&format!("{log_tag}: RTSP#{} reusing type111 connection={connection} rebound card={} after {held_keepalives} keepAlives with avcC+IDR replay",
+                            crate::emit_log(&format!("{log_tag}: RTSP#{} reusing type111 connection={connection} rebound card={} after {held_keepalives} keepAlives with fresh IDR",
                                 session.control.trace_id(), map.card));
                         } else {
                             crate::emit_log(&format!("{log_tag}: RTSP#{} reusing type111 connection={connection} rebound card={} awaiting IDR",
@@ -2989,10 +3102,9 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     let held_keepalives = std::mem::take(&mut rebind_hold_keepalives);
                     rebind_hold_logged = false;
                     if held_keepalives > 0 {
-                        sender.request_config_replay();
                         needs_idr = true;
                         sample = None;
-                        crate::emit_log(&format!("{log_tag}: RTSP#{} map source resumed on card={} after {held_keepalives} keepAlives; replaying avcC+IDR connection={connection}",
+                        crate::emit_log(&format!("{log_tag}: RTSP#{} map source resumed on card={} after {held_keepalives} keepAlives; resuming fresh IDR connection={connection}",
                             session.control.trace_id(), map.card));
                     }
                 }
@@ -3049,8 +3161,18 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             if idr_attempts >= 3 {
                 // A blank crop can recover without another guidance or keyframe request.
                 // Before first write, only a bounded startup window permits another unsolicited burst.
-                tokio::time::sleep(Duration::from_millis(if first_written { 500 } else { 250 })).await;
-                if first_written || next_key != written_keyframe || deadline.is_some() { idr_attempts = 0; }
+                // A reused standby stream has first_deadline == None and must also keep recovering
+                // and sending BMW keepAlive instead of spinning forever on idr_attempts >= 3.
+                if bmw_instrument && (first_written || standby_reused) {
+                    match tokio::time::timeout(Duration::from_millis(1500), sender.maybe_send_keep_alive()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => return Err(StreamError::VideoWrite(err)),
+                        Err(_) => return Err(StreamError::VideoWrite(io::Error::new(
+                            io::ErrorKind::TimedOut, "BMW type111 capture-retry keepAlive timed out"))),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(if first_written || standby_reused { 500 } else { 250 })).await;
+                if first_written || standby_reused || next_key != written_keyframe || deadline.is_some() { idr_attempts = 0; }
                 continue;
             }
             let previous_scene = last_written_scene.or(prepared_scene.filter(|_| sample.is_some()));
@@ -5041,17 +5163,17 @@ mod tests {
             });
         }
         if exit == ProbeExit::NoShow {
-            // BMW pre-showUI probe stays alive with keepAlive while main screen and map remain
-            // active (avoiding unilateral TEARDOWN while cluster is on Music/Trip), and retires
-            // promptly with TEARDOWN once main screen ownership is lost.
-            let mut ka_header = [0u8; 128];
-            timeout(Duration::from_secs(3), socket.read_exact(&mut ka_header)).await
-                .expect("BMW probe standby must send keepAlive instead of tearing down").unwrap();
-            assert!(matches!(ka_header[4], 2 | 5), "expected keepAlive opcode 2 or 5, got {}", ka_header[4]);
-            let ka_len = u32::from_le_bytes(ka_header[..4].try_into().unwrap()) as usize;
-            if ka_len > 0 {
-                let mut ka_body = vec![0u8; ka_len];
-                timeout(Duration::from_secs(1), socket.read_exact(&mut ka_body)).await.unwrap().unwrap();
+            // BMW pre-showUI probe stays alive with ~1 fps live IDR + keepAlive while main screen
+            // and map remain active (avoiding unilateral TEARDOWN while cluster is on Music/Trip),
+            // and retires promptly with TEARDOWN once main screen ownership is lost.
+            let mut hdr = [0u8; 128];
+            timeout(Duration::from_secs(3), socket.read_exact(&mut hdr)).await
+                .expect("BMW probe standby must send live IDR or keepAlive instead of tearing down").unwrap();
+            assert!(matches!(hdr[4], 0 | 2 | 5), "expected standby IDR (0) or keepAlive (2/5), got {}", hdr[4]);
+            let pkt_len = u32::from_le_bytes(hdr[..4].try_into().unwrap()) as usize;
+            if pkt_len > 0 {
+                let mut pkt_body = vec![0u8; pkt_len];
+                timeout(Duration::from_secs(1), socket.read_exact(&mut pkt_body)).await.unwrap().unwrap();
             }
             assert!(timeout(Duration::from_millis(100), f.car.read_u8()).await.is_err(),
                 "BMW probe standby must not send TEARDOWN while main screen and map stay active");
@@ -5860,7 +5982,8 @@ mod tests {
         let (idr1, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer1)).await.unwrap();
         assert_eq!(idr1[4], 0);
 
-        // Car permanently takes main screen before sending showUI (`selection` remains 0).
+        // Car permanently takes main screen before sending showUI (`selection` remains 0):
+        // BMW standby MUST NOT send unilateral TEARDOWN on screen=2/2 before stopUI.
         assert!(modes.lock().change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
             ("resourceID", Value::int(1)), ("transferType", Value::int(1)),
             ("transferPriority", Value::int(500)), ("takeConstraint", Value::int(500)),
@@ -5869,16 +5992,19 @@ mod tests {
         f.session.owned.store(false, Ordering::Release);
         pipeline.lock().main_video_connection = None;
 
-        // After 6s probe wait, probe retires with TEARDOWN.
-        let mut peek = [0u8; 1];
-        timeout(PROBE_SHOW_UI_WAIT + Duration::from_secs(3), f.car.peek(&mut peek)).await.unwrap().unwrap();
-        let td1 = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert!(td1.first_line.starts_with("TEARDOWN "));
-        reply(&mut f.car, &td1, 200, &[]).await;
-        let _ = timeout(Duration::from_secs(2), peer1.read(&mut [0])).await;
+        // Standby keeps sending cached IDR + keepAlive with zero unilateral TEARDOWN.
+        let mut saw_keepalive = false;
+        let mut saw_cached_idr = false;
+        while !saw_keepalive || !saw_cached_idr {
+            let (hdr, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer1)).await.unwrap();
+            assert_ne!(hdr[4], 1, "standby must not emit duplicate avcC during screen=2/2");
+            if hdr[4] == 0 { saw_cached_idr = true; } else { saw_keepalive = true; }
+            assert!(timeout(Duration::from_millis(40), f.car.read_u8()).await.is_err(),
+                "standby must never send unilateral TEARDOWN on screen=2/2 before stopUI");
+        }
 
         // Car returns main screen (Untake: transferType=2 + requestUI) on a brand new main_connection (id=2):
-        // must re-suggest AND probe once on id=2.
+        // standby silently updates standby_main and reuses the exact same TCP connection on showUI.
         {
             let mut state = modes.lock();
             assert!(state.change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
@@ -5893,19 +6019,19 @@ mod tests {
             id: 2, resource_grant: Some((modes.clone(), next_rev)),
         });
 
-        let hint2 = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert_eq!(bplist::parse(&hint2.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
-        reply(&mut f.car, &hint2, 200, &[]).await;
-
-        let setup2 = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert!(setup2.first_line.starts_with("SETUP "), "expected new pre-showUI probe SETUP on new main_connection");
-        reply(&mut f.car, &setup2, 200, &allocated).await;
-        let (mut peer2, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
+        assert!(timeout(Duration::from_millis(120), f.car.read_u8()).await.is_err(),
+            "showUI after screen=2/2 return must reuse existing type111 without second SETUP");
+        loop {
+            let (hdr, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer1)).await.unwrap();
+            assert_ne!(hdr[4], 1, "reused stream must not emit duplicate avcC");
+            if hdr[4] == 0 { break; }
+        }
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
-        let td2 = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert!(td2.first_line.starts_with("TEARDOWN "));
-        reply(&mut f.car, &td2, 200, &[]).await;
-        let _ = timeout(Duration::from_secs(1), peer2.read(&mut [0])).await;
+        let td = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert!(td.first_line.starts_with("TEARDOWN "));
+        reply(&mut f.car, &td, 200, &[]).await;
+        let _ = timeout(Duration::from_secs(1), peer1.read(&mut [0])).await;
         drop(commands);
         workers.pop().unwrap().await.unwrap();
     }
@@ -5948,7 +6074,7 @@ mod tests {
         let (idr1, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer1)).await.unwrap();
         assert_eq!(idr1[4], 0);
 
-        // Car takes main screen before showUI; wait for probe TEARDOWN.
+        // Car takes main screen before showUI: standby holds type=111 without unilateral TEARDOWN.
         assert!(modes.lock().change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
             ("resourceID", Value::int(1)), ("transferType", Value::int(1)),
             ("transferPriority", Value::int(500)), ("takeConstraint", Value::int(500)),
@@ -5956,17 +6082,17 @@ mod tests {
         ])]))])));
         f.session.owned.store(false, Ordering::Release);
         f.session.params.pipeline.lock().main_video_connection = None;
-        loop {
-            let mut peek = [0u8; 1];
-            timeout(PROBE_SHOW_UI_WAIT + Duration::from_secs(3), f.car.peek(&mut peek)).await.unwrap().unwrap();
-            let msg = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        let (ka_hdr, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer1)).await.unwrap();
+        assert!(matches!(ka_hdr[4], 0 | 2 | 5));
+        // Any RTSP traffic while cruising under screen=2/2 must NOT be a unilateral TEARDOWN.
+        if let Ok(msg) = timeout(Duration::from_millis(80), read(&mut f.car)).await {
+            assert!(!msg.first_line.starts_with("TEARDOWN "),
+                "cruising standby must not unilaterally TEARDOWN on screen=2/2, got {}", msg.first_line);
             reply(&mut f.car, &msg, 200, &[]).await;
-            if msg.first_line.starts_with("TEARDOWN ") { break; }
         }
-        let _ = timeout(Duration::from_secs(2), peer1.read(&mut [0])).await;
 
         // Car returns main screen on new main_connection 99 while cruising foreground map is active:
-        // changeUIContext ACK must unlock re-suggest AND one fresh pre-showUI probe.
+        // changeUIContext still fires for the new main connection, while existing type=111 stays alive for showUI.
         {
             let mut state = modes.lock();
             assert!(state.change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
@@ -5982,24 +6108,82 @@ mod tests {
         let ctx2 = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
         assert_eq!(bplist::parse(&ctx2.body).unwrap().get("type").and_then(Value::as_str), Some("changeUIContext"));
         reply(&mut f.car, &ctx2, 200, &[]).await;
-        let hint2 = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert_eq!(bplist::parse(&hint2.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
-        reply(&mut f.car, &hint2, 200, &[]).await;
-        let setup2 = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert!(setup2.first_line.starts_with("SETUP "), "cruising foreground map must re-probe on new main_connection after context ACK");
-        reply(&mut f.car, &setup2, 200, &allocated).await;
-        let (mut peer2, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
+        assert!(timeout(Duration::from_millis(120), f.car.read_u8()).await.is_err(),
+            "cruising showUI must reuse held standby stream without second SETUP");
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
-        let td2 = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert!(td2.first_line.starts_with("TEARDOWN "));
-        reply(&mut f.car, &td2, 200, &[]).await;
-        let _ = timeout(Duration::from_secs(1), peer2.read(&mut [0])).await;
+        let td = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert!(td.first_line.starts_with("TEARDOWN "));
+        reply(&mut f.car, &td, 200, &[]).await;
+        let _ = timeout(Duration::from_secs(1), peer1.read(&mut [0])).await;
         drop(commands);
         for worker in workers { worker.await.unwrap(); }
     }
 
     #[tokio::test]
-    async fn bmw_probe_standby_reuses_stream_and_replays_avcc_after_delayed_show_ui() {
+    async fn bmw_probe_standby_adopts_show_ui_during_temporary_screen_borrow() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+
+        let (mut f, info, _main, _main_peer) =
+            fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+        let modes = Arc::new(parking_lot::Mutex::new(crate::modes::Modes::initial()));
+        {
+            let mut guard = f.session.params.pipeline.lock();
+            guard.control_ready = true;
+            guard.main_video_connection.as_mut().unwrap().resource_grant = Some((modes.clone(), 0));
+        }
+        let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let allocated = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(111)), ("uuid", Value::str(BMW_IC_UUID)),
+            ("dataPort", Value::int(video.local_addr().unwrap().port().into())),
+        ])]))]));
+        let mut workers = Vec::new();
+        let commands = Commands::with_source(
+            &info, &accepted_alt_screen(), f.session.clone(),
+            &mut workers, |_| true, |_, _, _| Some(FixtureMap), ready_map,
+        );
+        let hint = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        reply(&mut f.car, &hint, 200, &[]).await;
+        let setup = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert!(setup.first_line.starts_with("SETUP "));
+        reply(&mut f.car, &setup, 200, &allocated).await;
+        let (mut peer, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+        let (cfg1, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+        assert_eq!(cfg1[4], 1);
+        let (idr1, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+        assert_eq!(idr1[4], 0);
+
+        // Car temporarily borrows main screen (`screen=2/1`) while cluster is still in standby.
+        assert!(modes.lock().change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
+            ("resourceID", Value::int(1)), ("transferType", Value::int(3)),
+            ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(1000)),
+        ])]))])));
+        f.session.owned.store(false, Ordering::Release);
+        f.session.params.pipeline.lock().main_video_connection = None;
+
+        // Driver switches cluster to Map while main screen is STILL borrowed (`screen=2/1`).
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
+        // Must adopt standby stream directly into borrowed streaming (no TEARDOWN, no duplicate avcC).
+        assert!(timeout(Duration::from_millis(120), f.car.read_u8()).await.is_err(),
+            "showUI during screen=2/1 borrow must adopt standby stream without TEARDOWN");
+        loop {
+            let (hdr, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+            assert_ne!(hdr[4], 1, "borrowed adoption must not emit duplicate avcC");
+            if hdr[4] == 0 { break; }
+        }
+        assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
+        let td = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert!(td.first_line.starts_with("TEARDOWN "));
+        reply(&mut f.car, &td, 200, &[]).await;
+        let _ = timeout(Duration::from_secs(1), peer.read(&mut [0])).await;
+        drop(commands);
+        for worker in workers { worker.await.unwrap(); }
+    }
+
+    #[tokio::test]
+    async fn bmw_probe_standby_reuses_stream_with_live_idr_and_no_duplicate_avcc() {
         use crate::screen_resource::tests::{read, reply};
         use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 
@@ -6026,38 +6210,53 @@ mod tests {
             .unwrap().get("streamConnectionID").and_then(Value::as_int).unwrap();
         reply(&mut f.car, &setup, 200, &allocated).await;
 
+        let key = airplay::stream_key(f.session.shared.as_ref().unwrap(), conn_id as u64);
         let (mut peer, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
         let (cfg1, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
         assert_eq!(cfg1[4], 1, "initial probe avcC");
-        let (idr1, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+        let (idr1, body1) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
         assert_eq!(idr1[4], 0, "initial probe IDR");
+        let plain1 = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(0), &body1, &idr1).unwrap();
+        assert_eq!(plain1[4] & 31, 5);
+        let mut nonce = 1u64;
 
-        // Cluster stays on Music for 2+ keepAlive intervals: must send keepAlive (opcode 2/5) and NO TEARDOWN.
-        for i in 0..2 {
-            let (ka, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await
-                .unwrap_or_else(|_| panic!("missing standby keepAlive #{i}"));
-            assert!(matches!(ka[4], 2 | 5), "expected standby keepAlive opcode 2 or 5, got {}", ka[4]);
+        // Cluster stays on Music for 2+ standby intervals: must emit continuous live IDR (opcode 0)
+        // + keepAlive (opcode 2/5), NEVER duplicate avcC (opcode 1) and NEVER TEARDOWN.
+        let mut saw_standby_idr = 0u32;
+        let mut saw_standby_ka = 0u32;
+        while saw_standby_idr < 2 || saw_standby_ka < 1 {
+            let (hdr, body) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await
+                .expect("standby must keep streaming live IDR + keepAlive");
+            assert_ne!(hdr[4], 1, "standby must not emit duplicate avcC");
+            if hdr[4] == 0 {
+                let plain = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(nonce), &body, &hdr)
+                    .expect("standby IDR must keep cipher synchronized");
+                assert_eq!(plain[4] & 31, 5, "standby video frame must be IDR");
+                nonce += 1;
+                saw_standby_idr += 1;
+            } else {
+                assert!(matches!(hdr[4], 2 | 5));
+                saw_standby_ka += 1;
+            }
             assert!(timeout(Duration::from_millis(50), f.car.read_u8()).await.is_err(),
                 "standby probe must not TEARDOWN while cluster is on Music");
         }
 
         // Driver switches cluster from Music -> Map: BMW emits first showUI.
         assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
-        // Must reuse the exact same TCP connection with NO second SETUP and replay avcC + fresh encrypted IDR.
+        // Must reuse the exact same TCP connection with NO second SETUP and NO duplicate avcC.
         assert!(timeout(Duration::from_millis(120), f.car.read_u8()).await.is_err(),
             "delayed showUI must reuse standby type111 without TEARDOWN or second SETUP");
-        let key = airplay::stream_key(f.session.shared.as_ref().unwrap(), conn_id as u64);
-        let (cfg2, _) = loop {
+        let (idr2, body2) = loop {
             let pkt = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+            assert_ne!(pkt.0[4], 1, "reused standby stream must not emit duplicate avcC");
             if matches!(pkt.0[4], 2 | 5) { continue; }
             break pkt;
         };
-        assert_eq!(cfg2[4], 1, "delayed showUI after standby must replay avcC");
-        let (idr2, body2) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
-        assert_eq!(idr2[4], 0, "fresh IDR must immediately follow replayed avcC");
-        let plain2 = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(1), &body2, &idr2)
-            .expect("reused standby cipher must stay synchronized at nonce=1 after keepAlives");
-        assert_eq!(plain2[4] & 31, 5, "replayed frame must be an IDR slice");
+        assert_eq!(idr2[4], 0, "resumed stream must emit fresh IDR");
+        let plain2 = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(nonce), &body2, &idr2)
+            .expect("reused standby cipher must stay synchronized after standby IDRs and keepAlives");
+        assert_eq!(plain2[4] & 31, 5, "resumed frame must be an IDR slice");
 
         // Clean stopUI retires the reused stream.
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
@@ -6140,26 +6339,25 @@ mod tests {
         }
         assert!(keepalives >= 15, "expected periodic keepAlives across >18s map-hidden window, got {keepalives}");
 
-        // Return to AMap on a new virtual display card=2: must reuse same TCP stream with avcC + fresh IDR.
+        // Return to AMap on a new virtual display card=2: must reuse same TCP stream with fresh IDR (no duplicate avcC).
         tokio::time::resume();
         let key = airplay::stream_key(f.session.shared.as_ref().unwrap(), conn_id as u64);
         HOLD_CARD.store(2, Ordering::Release);
         HOLD_READY.store(true, Ordering::Release);
         assert!(timeout(Duration::from_millis(100), f.car.read_u8()).await.is_err(),
             "map return must reuse existing type111 without TEARDOWN or second SETUP");
-        let (cfg2, _) = loop {
+        let (idr2, body2) = loop {
             let pkt = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+            assert_ne!(pkt.0[4], 1, "rebound after keepAlive hold must not emit duplicate avcC");
             if matches!(pkt.0[4], 2 | 5) { continue; }
             break pkt;
         };
-        assert_eq!(cfg2[4], 1, "rebound after keepAlive hold must replay avcC");
-        let (idr2, body2) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
-        assert_eq!(idr2[4], 0, "fresh IDR must immediately follow replayed avcC");
+        assert_eq!(idr2[4], 0, "fresh IDR must follow keepAlive hold");
         assert!(crate::crypto::chacha_open(&key, &crate::crypto::nonce64(1), &body2, &idr2).is_ok()
             || crate::crypto::chacha_open(&key, &crate::crypto::nonce64(2), &body2, &idr2).is_ok(),
             "reused stream cipher must remain synchronized after keepAlive hold");
 
-        // Second brief outage on the SAME card (e.g. search popup / IME): also replays avcC + IDR on resume.
+        // Second brief outage on the SAME card (e.g. search popup / IME): resumes fresh IDR without duplicate avcC.
         tokio::time::pause();
         HOLD_READY.store(false, Ordering::Release);
         let mut same_card_kas = 0u32;
@@ -6176,14 +6374,13 @@ mod tests {
         assert!(same_card_kas >= 2, "expected keepAlives during same-card hide, got {same_card_kas}");
         tokio::time::resume();
         HOLD_READY.store(true, Ordering::Release);
-        let (cfg3, _) = loop {
+        let (idr3, _) = loop {
             let pkt = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+            assert_ne!(pkt.0[4], 1, "same-card resume after keepAlive hold must not emit duplicate avcC");
             if matches!(pkt.0[4], 2 | 5) { continue; }
             break pkt;
         };
-        assert_eq!(cfg3[4], 1, "same-card resume after keepAlive hold must also replay avcC");
-        let (idr3, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
-        assert_eq!(idr3[4], 0, "fresh IDR must follow same-card replayed avcC");
+        assert_eq!(idr3[4], 0, "fresh IDR must follow same-card resume");
 
         // Clean stopUI retires immediately.
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
@@ -6230,33 +6427,33 @@ mod tests {
         STANDBY_ACTIVE.store(false, Ordering::Release);
         for _ in 0..2 {
             tokio::time::advance(Duration::from_millis(1100)).await;
-            let (ka, _) = timeout(Duration::from_secs(1), read_instrument_packet(&mut peer)).await.unwrap();
-            assert!(matches!(ka[4], 2 | 5));
+            let (pkt, _) = timeout(Duration::from_secs(1), read_instrument_packet(&mut peer)).await.unwrap();
+            assert!(matches!(pkt[4], 0 | 2 | 5));
             assert!(timeout(Duration::from_millis(10), f.car.read_u8()).await.is_err(),
                 "brief active=false blip during BMW standby must not trigger TEARDOWN");
         }
         STANDBY_ACTIVE.store(true, Ordering::Release);
         tokio::time::advance(Duration::from_millis(1100)).await;
-        let (ka, _) = timeout(Duration::from_secs(1), read_instrument_packet(&mut peer)).await.unwrap();
-        assert!(matches!(ka[4], 2 | 5));
+        let (pkt, _) = timeout(Duration::from_secs(1), read_instrument_packet(&mut peer)).await.unwrap();
+        assert!(matches!(pkt[4], 0 | 2 | 5), "expected cached IDR or keepAlive after blip recovery, got {}", pkt[4]);
         tokio::time::resume();
 
-        // Driver switches to Map: reuses exact standby stream with avcC + IDR replay.
+        // Driver switches to Map: reuses exact standby stream with fresh IDR (no duplicate avcC).
         assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
-        let (cfg2, _) = loop {
+        let (idr2, _) = loop {
             let pkt = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+            assert_ne!(pkt.0[4], 1, "reused standby probe after blip recovery must not emit duplicate avcC");
             if matches!(pkt.0[4], 2 | 5) { continue; }
             break pkt;
         };
-        assert_eq!(cfg2[4], 1, "reused standby probe after blip recovery must replay avcC");
-        let (idr2, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
-        assert_eq!(idr2[4], 0, "fresh IDR must follow replayed avcC");
+        assert_eq!(idr2[4], 0, "fresh IDR must follow standby recovery");
 
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
         let td = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
         assert!(td.first_line.starts_with("TEARDOWN "));
         reply(&mut f.car, &td, 200, &[]).await;
-        assert_eq!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
+        let mut drained = Vec::new();
+        timeout(Duration::from_secs(2), peer.read_to_end(&mut drained)).await.unwrap().unwrap();
         drop(commands);
         for worker in workers { worker.await.unwrap(); }
     }
@@ -6549,16 +6746,14 @@ mod tests {
                     pipeline.lock().main_video_connection = Some(crate::pipeline::MainVideoConnection {
                         id: 48, resource_grant: Some((modes.clone(), 2)),
                     });
-                    // Returning from borrow replays avcC (type 1) before the refreshed IDR (type 0).
-                    let mut saw_config = false;
-                    let mut saw_idr_after_config = false;
+                    // Returning from borrow resumes fresh IDR (type 0) without duplicate avcC (type 1).
                     timeout(Duration::from_secs(3), async {
-                        while !saw_idr_after_config {
+                        loop {
                             let pkt = read_instrument_packet(&mut peer).await;
-                            if pkt.0[4] == 1 { saw_config = true; }
-                            else if saw_config && pkt.0[4] == 0 { saw_idr_after_config = true; }
+                            assert_ne!(pkt.0[4], 1, "returning from borrow must not emit duplicate avcC");
+                            if pkt.0[4] == 0 { break; }
                         }
-                    }).await.expect("expected replayed avcC (type 1) followed by refreshed IDR (type 0) after main return");
+                    }).await.expect("expected refreshed IDR (type 0) after main return");
                     assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
                 }
                 Outcome::StopDuringBorrow => {
@@ -6674,14 +6869,19 @@ mod tests {
         });
         tx_release.send(()).unwrap();
 
-        // The VERY FIRST packet emitted after main return MUST be replayed avcC (type 1) —
-        // NEVER the stale in-flight borrowed delta (type 0) — followed immediately by a real IDR (NAL type 5).
-        let (first_kind, _) = timeout(Duration::from_secs(3), read_plain(&mut peer, &key, &mut nonce)).await.unwrap();
-        assert_eq!(first_kind, 1, "stale in-flight borrowed delta raced ahead of replayed avcC");
-        let (second_kind, payload) = timeout(Duration::from_secs(3), read_plain(&mut peer, &key, &mut nonce)).await.unwrap();
-        assert_eq!(second_kind, 0, "expected refreshed IDR video packet immediately after avcC");
+        // The VERY FIRST video packet emitted after main return MUST be a real IDR (NAL type 5) —
+        // NEVER the stale in-flight borrowed delta (0x41) and NEVER a duplicate avcC (type 1).
+        let (first_kind, payload) = loop {
+            let (header, body) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+            let kind = u16::from_le_bytes([header[4], header[5]]);
+            assert_ne!(kind, 1, "returning from borrow must not emit duplicate avcC");
+            if matches!(kind, 2 | 5) { continue; }
+            let plain = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(nonce), &body, &header).unwrap();
+            break (kind, plain);
+        };
+        assert_eq!(first_kind, 0, "expected refreshed IDR video packet after main return");
         assert!(payload.len() >= 5 && (payload[4] & 0x1f) == 5,
-            "first video packet after avcC replay must be a real IDR (NAL type 5), got {:02x?}", &payload[..payload.len().min(8)]);
+            "first video packet after main return must be a real IDR (NAL type 5), got {:02x?}", &payload[..payload.len().min(8)]);
 
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
         let teardown = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();

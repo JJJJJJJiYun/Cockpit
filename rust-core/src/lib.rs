@@ -157,15 +157,37 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeTakeCal
 }
 
 static TOKIO_RT: Lazy<Runtime> = Lazy::new(|| {
-    Builder::new_multi_thread()
+    // Only elevate threads holding one of the 4 Tokio I/O worker cores (named <=15 bytes for
+    // Android pthread_setname_np); lazily spawned spawn_blocking threads stay at nice=0.
+    // `on_thread_unpark` re-elevates any replacement core after `block_in_place`, while callers of
+    // `block_in_place` demote the outgoing thread to nice=0 before it enters the blocking pool.
+    let building_workers = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let worker_index = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let name_flag = building_workers.clone();
+    let name_idx = worker_index.clone();
+    let rt = Builder::new_multi_thread()
         .worker_threads(4)
-        .thread_name("hypercar-core")
+        .thread_name_fn(move || {
+            if name_flag.load(std::sync::atomic::Ordering::Acquire) {
+                let idx = name_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("hypercar-w{idx}")
+            } else {
+                "hypercar-blk".to_owned()
+            }
+        })
         .on_thread_start(|| {
-            crate::audio_pacing::elevate_worker_thread_priority("hypercar-core");
+            if std::thread::current().name().is_some_and(|name| name.starts_with("hypercar-w")) {
+                crate::audio_pacing::ensure_worker_thread_elevated();
+            }
+        })
+        .on_thread_unpark(|| {
+            crate::audio_pacing::ensure_worker_thread_elevated();
         })
         .enable_all()
         .build()
-        .expect("tokio runtime 创建失败")
+        .expect("tokio runtime 创建失败");
+    building_workers.store(false, std::sync::atomic::Ordering::Release);
+    rt
 });
 
 static JAVA_VM: RwLock<Option<jni::JavaVM>> = RwLock::new(None);
