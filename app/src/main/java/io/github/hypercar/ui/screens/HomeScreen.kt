@@ -5,6 +5,12 @@ import android.provider.Settings
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
 import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.ui.components.LocalFloatingTopBarClearance
 import io.github.hypercar.R
@@ -95,10 +101,31 @@ fun HomeScreen(
     onBatteryOptimization: () -> Unit,
     onAutostart: () -> Unit,
     onOpenShizukuSettings: () -> Unit,
+    onExportLogs: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     var pairingGuideExpanded by rememberSaveable { mutableStateOf(false) }
+    var setupDetailsExpanded by rememberSaveable { mutableStateOf(false) }
+    val allPermissionsReady = permissions.nearby &&
+        (!permissions.locationRequired || (permissions.location && locationServiceOn)) &&
+        (!permissions.notificationRequired || permissions.notification) &&
+        permissions.overlay &&
+        permissions.batteryWhitelisted &&
+        (startup.source != "car_ui" || permissions.phoneState) &&
+        permissions.notificationAccess
+    val activePipeline = snapshot.pipeline.takeIf { it.active }
+    val heroLinkAlert = activePipeline?.let { p ->
+        val retrans = p.tcpRetransmissions ?: 0L
+        val timingErr = p.timingSendErrors + p.timingReceiveErrors
+        when {
+            snapshot.wifiFrequencyMhz != null && snapshot.wifiFrequencyMhz < 5000 ->
+                "当前 2.4GHz 降级（${snapshot.wifiFrequencyMhz}MHz）"
+            timingErr > 0L -> "车机心跳异常（错误 $timingErr）"
+            retrans >= 5L -> "Wi-Fi 链路波动（重传 $retrans）"
+            else -> null
+        }
+    }
     val autoConnect = remember(io.github.hypercar.settings.SettingsRevision.value) {
         io.github.hypercar.settings.SettingsStore.autoConnect
     }
@@ -173,6 +200,9 @@ fun HomeScreen(
                         autoConnectToggleEnabled = startup.automaticReady || autoConnect,
                         profileLabel = profileLabel,
                         badgeKey = badgeKey,
+                        screenOwned = activePipeline?.screenOwned,
+                        linkAlert = heroLinkAlert,
+                        onExportLogs = onExportLogs,
                     )
                     ReceiverPairingRecoveryCard(snapshot, onStop)
                     StatGrid(
@@ -190,12 +220,18 @@ fun HomeScreen(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     Spacer(modifier = Modifier.height(LocalFloatingTopBarClearance.current))
-                    if (startup.manualReady) Checklist()
-                    if (snapshot.link is io.github.hypercar.core.LinkState.Connected) {
-                        ConnectionStageCard(snapshot.pipeline.takeIf { it.active }
-                            ?: io.github.hypercar.core.PipelineDiagnostics())
+                    if (startup.manualReady && allPermissionsReady && !setupDetailsExpanded) {
+                        SetupSummaryStrip(expanded = false) { setupDetailsExpanded = true }
+                    } else {
+                        if (startup.manualReady && allPermissionsReady) {
+                            SetupSummaryStrip(expanded = true) { setupDetailsExpanded = false }
+                        }
+                        if (startup.manualReady) Checklist()
+                        FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
                     }
-                    FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
+                    if (snapshot.link is io.github.hypercar.core.LinkState.Connected) {
+                        ConnectionStageCard(activePipeline ?: io.github.hypercar.core.PipelineDiagnostics())
+                    }
                     Spacer(modifier = Modifier.height(LocalFloatingNavBarClearance.current))
                 }
             }
@@ -223,23 +259,70 @@ fun HomeScreen(
                     autoConnectToggleEnabled = startup.automaticReady || autoConnect,
                     profileLabel = profileLabel,
                     badgeKey = badgeKey,
+                    screenOwned = activePipeline?.screenOwned,
+                    linkAlert = heroLinkAlert,
+                    onExportLogs = onExportLogs,
                 )
                 ReceiverPairingRecoveryCard(snapshot, onStop)
-                // 四枚状态芯片改成 2×2：原来单行横滑，Shizuku 在窄屏上被挤出屏幕
                 StatGrid(
                     snapshot = snapshot,
                     onOpenShizuku = onOpenShizukuSettings,
                     degradedHint = degradedChipHint(snapshot, startup),
                 )
-                if (startup.manualReady) Checklist()
                 if (snapshot.link is io.github.hypercar.core.LinkState.Connected) {
-                    ConnectionStageCard(snapshot.pipeline.takeIf { it.active }
-                        ?: io.github.hypercar.core.PipelineDiagnostics())
+                    ConnectionStageCard(activePipeline ?: io.github.hypercar.core.PipelineDiagnostics())
                 }
-                FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
+                if (startup.manualReady && allPermissionsReady && !setupDetailsExpanded) {
+                    SetupSummaryStrip(expanded = false) { setupDetailsExpanded = true }
+                } else {
+                    if (startup.manualReady && allPermissionsReady) {
+                        SetupSummaryStrip(expanded = true) { setupDetailsExpanded = false }
+                    }
+                    if (startup.manualReady) Checklist()
+                    FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
+                }
 
                 Spacer(modifier = Modifier.height(8.dp + LocalFloatingNavBarClearance.current))
             }
+        }
+    }
+}
+
+@Composable
+private fun SetupSummaryStrip(expanded: Boolean, onToggle: () -> Unit) {
+    GlassPanel(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggle),
+        cornerRadius = 18.dp,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(MintGreen),
+                )
+                Text(
+                    text = "权限与连接指引已全部就绪",
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                    color = TextPrimary,
+                )
+            }
+            Text(
+                text = if (expanded) "收起" else "展开 ›",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+            )
         }
     }
 }

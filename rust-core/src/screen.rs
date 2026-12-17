@@ -632,6 +632,13 @@ impl ScreenSender {
         self.observe_owner();
     }
 
+    /// 清除旧的 showUI grant 门禁（例如宝马 stopUI 后切回低功耗缓存待命），
+    /// 避免已撤销的旧 grant 阻断同一条 type=111 TCP 连接上的缓存 IDR 保活写入。
+    pub(crate) fn clear_ownership(&mut self) {
+        self.ownership = None;
+        self.observe_owner();
+    }
+
     pub fn set_resource_grant(&mut self, modes:Arc<parking_lot::Mutex<crate::modes::Modes>>, revision:u64, m2pro: bool) {
         // Do not observe here: installation validates while holding the same arbitration lock.
         self.resource_grant=Some((modes,revision));

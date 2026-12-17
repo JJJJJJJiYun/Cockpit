@@ -206,4 +206,22 @@ class WifiApHintTest {
         assertEquals(1, coldScans)
         assertEquals(600L, testScheduler.currentTime - coldStart)
     }
+
+    @Test fun prefer5GhzSuppressesEarly24GhzFallbackWhenAllow24GhzFallbackIsFalse() = runTest {
+        val ap24 = "  12:34:56:78:9a:24       2462        -43             0.800    DIRECT-BMW 16194                  [WPA2-PSK][ESS]"
+        var observed = ""
+        val result = WifiApHint.resolve(
+            ssid = "DIRECT-BMW 16194",
+            deviceIdentifier = { null },
+            scan = { ap24 },
+            startScan = {},
+            now = { testScheduler.currentTime },
+            prefer5Ghz = true,
+            allow24GhzFallback = false,
+            onScanObserved = { observed = it },
+        )
+        assertNull("cached ACL pre-0x5703 scan must not lock onto 2.4GHz when 5GHz is absent", result)
+        assertTrue("expected suppressed2g=true in summary, got: $observed", observed.contains("suppressed2g=true"))
+        assertTrue("expected fallback2g=false in summary, got: $observed", observed.contains("fallback2g=false"))
+    }
 }

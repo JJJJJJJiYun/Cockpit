@@ -26,40 +26,45 @@ data class AppPalette(
     val scrim: Color,
 )
 
+/** BMW ///M signature palette tokens (aligned with the Cockpit E2 icon). */
+val BmwMLightBlue = Color(0xFF009FE3)
+val BmwMDeepBlue = Color(0xFF2348B5)
+val BmwMRed = Color(0xFFE21E26)
+
 val DarkAppPalette = AppPalette(
     dark = true,
-    background = Color(0xFF0A0E16),
-    panel = Color(0xFF151C28),
-    outline = Color(0xFF2B3548),
-    accent = Color(0xFF5E9BFF),
-    secondary = Color(0xFF3E7BFA),
+    background = Color(0xFF000000),
+    panel = Color(0xFF0E1015),
+    outline = Color(0xFF242832),
+    accent = BmwMLightBlue,
+    secondary = BmwMDeepBlue,
     success = Color(0xFF34C38F),
     warning = Color(0xFFE6A23C),
-    error = Color(0xFFF06565),
-    text = Color(0xFFF1F4F9),
-    secondaryText = Color(0xFF96A3B8),
-    onAccent = Color(0xFF080C14),
-    inset = Color(0xFF1C2535),
-    navigation = Color(0xFF121824),
-    scrim = Color(0xBA060910),
+    error = Color(0xFFFF5C62),
+    text = Color(0xFFF6F7FA),
+    secondaryText = Color(0xFF8C93A0),
+    onAccent = Color(0xFF07080B),
+    inset = Color(0xFF15181F),
+    navigation = Color(0xFF0C0E12),
+    scrim = Color(0xC8000000),
 )
 
 val LightAppPalette = AppPalette(
     dark = false,
-    background = Color(0xFFF1F4F9),
+    background = Color(0xFFF4F5F7),
     panel = Color.White,
-    outline = Color(0xFFD9E1EE),
-    accent = Color(0xFF1459D1),
-    secondary = Color(0xFF2B6DE0),
+    outline = Color(0xFFDCDEE4),
+    accent = Color(0xFF0070B0),
+    secondary = BmwMDeepBlue,
     success = Color(0xFF0F7652),
-    warning = Color(0xFF945B00),
-    error = Color(0xFFC42B31),
-    text = Color(0xFF131720),
-    secondaryText = Color(0xFF545F71),
+    warning = Color(0xFF9A5E00),
+    error = Color(0xFFC81E25),
+    text = Color(0xFF0D0F14),
+    secondaryText = Color(0xFF5A606E),
     onAccent = Color.White,
-    inset = Color(0xFFEAF0F8),
+    inset = Color(0xFFECEEF2),
     navigation = Color.White,
-    scrim = Color(0x8A101622),
+    scrim = Color(0x8A0D0F14),
 )
 
 val LocalAppPalette = staticCompositionLocalOf { LightAppPalette }

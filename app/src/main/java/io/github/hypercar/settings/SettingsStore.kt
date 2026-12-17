@@ -274,6 +274,8 @@ object SettingsStore {
         val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return
         val previous = carHotspotAp(receiver, ssid)
         if (ap.frequency == null && previous?.bssid == ap.bssid && previous.frequency != null) return
+        // Never let a transient 2.4GHz fallback overwrite a previously verified 5GHz AP for the same car hotspot.
+        if (previous?.frequency != null && previous.frequency >= 5000 && ap.frequency != null && ap.frequency < 5000) return
         p().edit().putString(key, io.github.hypercar.net.CarWifiApMemory.encode(ap)).apply()
     }
 

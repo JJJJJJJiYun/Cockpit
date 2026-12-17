@@ -685,4 +685,27 @@ class WifiApRetryTest {
         assertEquals(listOf(5785, 5785, null), requests.map { it.frequency })
         assertEquals(listOf(12_000L, 8_000L, 4_000L), waits)
     }
+
+    @Test fun cachedAclJoinSuppressesUnfilteredFullScanWhenAllowFullScanFallbackIsFalse() = runTest {
+        val now = { testScheduler.currentTime }
+        val requests = mutableListOf<WifiApRetry.Target>()
+        val result = WifiApRetry.join<String>(
+            hint = null,
+            normalWaitMs = 12_000,
+            current = { true },
+            associated = { false },
+            now = now,
+            preferSuccessfulAp = true,
+            successfulAp = CarWifiApMemory.AccessPoint(history.bssid, 5785),
+            liveProtocolFrequency = { null },
+            resolveFallback5Ghz = { null },
+            allowFullScanFallback = { false },
+        ) { target, _ ->
+            requests += target
+            delay(4_000)
+            null
+        }
+        assertNull(result)
+        assertEquals(listOf("successful_ap"), requests.map { it.source })
+    }
 }

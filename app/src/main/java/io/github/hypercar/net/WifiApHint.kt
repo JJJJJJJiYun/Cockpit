@@ -79,6 +79,7 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
             now: () -> Long,
             rememberedBssid: () -> String? = { null },
             prefer5Ghz: Boolean = false,
+            allow24GhzFallback: Boolean = true,
             onScanObserved: ((String) -> Unit)? = null,
         ): WifiApHint? {
             var lastText: String? = null
@@ -86,6 +87,7 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
             var rescanMs = 0L
             var selected: WifiApHint? = null
             var fallback2g = false
+            var suppressed2g = false
             suspend fun lookup(): WifiApHint? {
                 val text = scan()
                 lastText = text
@@ -111,8 +113,13 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
                     }
                     rescanMs = (now() - rescanStart).coerceAtLeast(0L)
                     val resolved = scanned ?: if (prefer5Ghz && bestFallback != null) {
-                        fallback2g = true
-                        lookup() ?: bestFallback
+                        if (allow24GhzFallback) {
+                            fallback2g = true
+                            lookup() ?: bestFallback
+                        } else {
+                            suppressed2g = true
+                            null
+                        }
                     } else null
                     resolved.also { selected = it }
                 }
@@ -122,7 +129,8 @@ internal data class WifiApHint(val bssid: String, val frequency: Int, val ageSec
                 lastText?.let {
                     onScanObserved?.invoke(
                         "${summarizeMatches(it, ssid)} rescan=$rescanned rescanMs=$rescanMs " +
-                            "selectedFreq=${selected?.frequency ?: 0} fallback2g=$fallback2g",
+                            "selectedFreq=${selected?.frequency ?: 0} fallback2g=$fallback2g" +
+                            if (suppressed2g) " suppressed2g=true" else "",
                     )
                 }
             }

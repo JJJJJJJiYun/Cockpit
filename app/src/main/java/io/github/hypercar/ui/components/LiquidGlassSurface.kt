@@ -64,7 +64,7 @@ internal fun GlassLightSource(lights: Shader?, frosted: Boolean, content: @Compo
 }
 
 /**
- * 液态玻璃共享氛围光场（克制的冰蓝/银白与深海蓝宝石色阶，去紫去荧光青）：
+ * 液态玻璃共享氛围光场（纯银白 + 极淡 M 蓝微光，贴合纯黑 OLED / 陶瓷白底）：
  * 供页面背景与所有 [liquidSurface] 的 Android 13+ AGSL 曲面边缘折射共享同一光场。
  */
 @Composable
@@ -79,12 +79,8 @@ internal fun GlassLighting(content: @Composable () -> Unit) {
                 color, color and 0x00ffffff, Shader.TileMode.CLAMP,
             )
             ComposeShader(
-                ComposeShader(
-                    light(0.08f, 0.10f, 0.92f, if (dark) 0x381D5FD6 else 0x548EC5FF),
-                    light(0.94f, 0.42f, 0.84f, if (dark) 0x2E24488A else 0x42A8D8EA),
-                    PorterDuff.Mode.SRC_OVER,
-                ),
-                light(0.18f, 0.86f, 0.86f, if (dark) 0x28125B6E else 0x3CB5DBDA),
+                light(0.14f, 0.06f, 0.86f, if (dark) 0x16FFFFFF else 0xCCFFFFFF.toInt()),
+                light(0.88f, 0.82f, 0.82f, if (dark) 0x1C009FE3 else 0x180070B0),
                 PorterDuff.Mode.SRC_OVER,
             )
         }
@@ -191,7 +187,7 @@ internal fun GlassSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?
             checkedTrackColor = p.accent.copy(alpha = if (p.dark) 0.88f else 0.92f),
             checkedBorderColor = Color.White.copy(alpha = if (p.dark) 0.25f else 0.55f),
             checkedThumbColor = Color.White,
-            uncheckedTrackColor = if (p.dark) Color(0x662B3548) else Color(0x80CFD9E8),
+            uncheckedTrackColor = if (p.dark) Color(0x66282C36) else Color(0x80D5D8E0),
             uncheckedBorderColor = if (p.dark) Color(0x38FFFFFF) else Color(0xCCFFFFFF),
             uncheckedThumbColor = if (p.dark) p.text else Color.White,
         ),

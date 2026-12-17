@@ -4,6 +4,7 @@ import org.json.JSONObject
 
 enum class PipelineStatus { NEUTRAL, SUCCESS, ERROR }
 enum class VideoOutputMode { PASSTHROUGH, TRANSCODED, SELF_DRAWN }
+enum class ClusterStreamState { OFF, WAITING, STANDBY, STREAMING }
 
 /** Observed sender facts; receiver display and speaker output have no acknowledgement here. */
 data class PipelineDiagnostics(
@@ -18,6 +19,7 @@ data class PipelineDiagnostics(
     val wifiIap2: String = "WAIT_SESSION",
     val screenOwned: Boolean? = null,
     val videoStream: String = "WAIT_SETUP",
+    val clusterStreamState: ClusterStreamState = ClusterStreamState.OFF,
     val displaySize: String? = null,
     val videoFormat: String? = null,
     val sourceUnits: Long = 0,
@@ -147,6 +149,12 @@ data class PipelineDiagnostics(
                 controlReady = j.optBoolean("control_ready"), wifiIap2 = j.optString("wifi_iap2", "WAIT_SESSION"),
                 screenOwned = if (j.isNull("screen_owned")) null else j.getBoolean("screen_owned"),
                 videoStream = j.optString("video_stream", "WAIT_SETUP"),
+                clusterStreamState = when (j.optString("cluster_stream_state")) {
+                    "WAITING" -> ClusterStreamState.WAITING
+                    "STANDBY" -> ClusterStreamState.STANDBY
+                    "STREAMING" -> ClusterStreamState.STREAMING
+                    else -> ClusterStreamState.OFF
+                },
                 displaySize = display?.let { resolution(it.optInt(0), it.optInt(1)) },
                 displayMaxFps = j.number("display_max_fps")?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt(),
                 videoFormat = format,

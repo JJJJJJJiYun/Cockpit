@@ -128,6 +128,7 @@ class WifiJoiner(
         advertisedBssid: String? = null,
         onRequestSubmitted: ((String?, Int?, (() -> Boolean)?) -> Unit)? = null,
         latestDeclaredChannel: () -> Int? = { channel },
+        require5GhzForCachedJoin: Boolean = false,
         deviceIdentifierHint: () -> String? = { null }): JoinResult {
         lastFailureReason = null
         lastRequestWaitStage = null
@@ -186,21 +187,30 @@ class WifiJoiner(
                 prefer5Ghz = prefer5Ghz && ShizukuTools.isReady,
             )
         } else null
-        suspend fun resolveScanHint(): WifiApHint? = if (ShizukuTools.isReady) withContext(Dispatchers.IO) {
+        suspend fun resolveScanHint(allow24GhzFallback: Boolean = true): WifiApHint? = if (ShizukuTools.isReady) withContext(Dispatchers.IO) {
             WifiApHint.resolve(ssid, deviceIdentifierHint,
                 scan = { ShizukuTools.exec("cmd wifi list-scan-results", 3_000).out },
                 startScan = { ShizukuTools.exec("cmd wifi start-scan", 3_000); Unit },
                 now = SystemClock::elapsedRealtime,
                 rememberedBssid = { rememberedBssid },
                 prefer5Ghz = prefer5Ghz,
+                allow24GhzFallback = allow24GhzFallback,
                 onScanObserved = { summary ->
                     diagnostic("BMW-WIFI-BAND: scan declared_ch=${channel ?: 0} declared_freq=${declaredFrequency ?: 0} prefer5g=$prefer5Ghz $summary")
                 })
         } else null
-        val hint = if (announcedAp == null && directed == null) resolveScanHint() else null
+        val suppressEarly2g = require5GhzForCachedJoin && declaredFrequency == null && prefer5Ghz && ShizukuTools.isReady
+        val hint = if (announcedAp == null && directed == null) resolveScanHint(allow24GhzFallback = !suppressEarly2g) else null
         currentCoroutineContext().ensureActive()
         if (!credentialsCurrent()) {
             lastFailureReason = "现场热点凭据已更新"
+            return JoinResult.Failed
+        }
+        val effectiveDeclaredFrequency = declaredFrequency ?: CarWifiJoinPolicy.frequency(latestDeclaredChannel())
+        if (suppressEarly2g && announcedAp == null && directed == null && hint == null &&
+            effectiveDeclaredFrequency == null) {
+            diagnose("BMW-WIFI-BAND: cached_acl_yield_no_5g_yet=true; waiting for 0x5703 declared channel instead of locking 2.4GHz")
+            lastFailureReason = "抢跑扫描未发现 5GHz 热点，等待车机 0x5703 声明信道"
             return JoinResult.Failed
         }
         alreadyAssociated()?.let {
@@ -211,13 +221,13 @@ class WifiJoiner(
             return JoinResult.Joined(it)
         }
         val normalizedRemembered = CarWifiApMemory.normalize(rememberedBssid)
-        val protocolFrequency = declaredFrequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }
+        val protocolFrequency = effectiveDeclaredFrequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }
         val firstTarget = WifiApRetry.firstTarget(
             hint = hint,
             protocolFrequency = protocolFrequency,
             preferSuccessfulAp = preferSuccessfulAp,
             successfulAp = directed,
-            declaredFrequency = if (preferSuccessfulAp) declaredFrequency else protocolFrequency,
+            declaredFrequency = if (preferSuccessfulAp) effectiveDeclaredFrequency else protocolFrequency,
             advertisedBssid = announcedAp,
         )
         val parallelRememberedShell = preferSuccessfulAp && normalizedRemembered != null &&
@@ -269,15 +279,18 @@ class WifiJoiner(
                 { currentNetwork != null },
                 protocolFrequency = protocolFrequency, retryAllowed = { hintRetryAllowed && isWifiEnabled() },
                 now = SystemClock::uptimeMillis, mayStartRequest = mayStartRequest, preferSuccessfulAp = preferSuccessfulAp,
-                successfulAp = directed, declaredFrequency = if (preferSuccessfulAp) declaredFrequency else protocolFrequency,
+                successfulAp = directed, declaredFrequency = if (preferSuccessfulAp) effectiveDeclaredFrequency else protocolFrequency,
                 fullScanFailure = fullScanFailure, associationInProgress = associationInProgress,
                 advertisedBssid = announcedAp,
                 liveProtocolFrequency = if (preferSuccessfulAp && android.os.Build.VERSION.SDK_INT >= 34) {
                     { CarWifiJoinPolicy.frequency(latestDeclaredChannel()) }
                 } else null,
                 resolveFallback5Ghz = if (preferSuccessfulAp && directed != null && prefer5Ghz && ShizukuTools.isReady) {
-                    { resolveScanHint() }
-                } else null) { target, budget ->
+                    { resolveScanHint(allow24GhzFallback = !suppressEarly2g || CarWifiJoinPolicy.frequency(latestDeclaredChannel()) != null) }
+                } else null,
+                allowFullScanFallback = {
+                    !suppressEarly2g || CarWifiJoinPolicy.frequency(latestDeclaredChannel()) != null
+                }) { target, budget ->
                 val allowShellSelection = !budget.repeatedFullScan &&
                     (firstAttempt || !preferSuccessfulAp || target.ap != null || target.frequency != null)
                 val submit: (() -> Unit) -> Boolean = when {

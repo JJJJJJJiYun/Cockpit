@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PipelineDiagnosticsTest {
+    @Test fun clusterStreamStateParsesThreeActiveStatesAndDefaultsToOff() {
+        fun parse(state: String?) = PipelineDiagnostics.parse(
+            """{"generation":1,"cluster_stream_state":${state?.let { "\"$it\"" } ?: "null"}}"""
+        )!!
+        assertEquals(ClusterStreamState.STREAMING, parse("STREAMING").clusterStreamState)
+        assertEquals(ClusterStreamState.STANDBY, parse("STANDBY").clusterStreamState)
+        assertEquals(ClusterStreamState.WAITING, parse("WAITING").clusterStreamState)
+        assertEquals(ClusterStreamState.OFF, parse("OFF").clusterStreamState)
+        assertEquals(ClusterStreamState.OFF, parse("UNKNOWN").clusterStreamState)
+        assertEquals(ClusterStreamState.OFF, parse(null).clusterStreamState)
+    }
+
     @Test fun videoOutputModeAppearsOnlyWhileTheCurrentMainStreamIsReady() {
         fun snapshot(mode: String?, stream: String = "READY") = PipelineDiagnostics.parse(
             """{"generation":1,"screen_owned":true,"video_stream":"$stream","video_output_mode":${mode?.let { "\"$it\"" } ?: "null"}}"""

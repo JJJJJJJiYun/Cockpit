@@ -1,43 +1,31 @@
 ﻿package io.github.hypercar.ui.components
 
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.res.stringResource
-import io.github.hypercar.R
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bluetooth
-import androidx.compose.material.icons.rounded.Autorenew
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconToggleButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -49,27 +37,32 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.hypercar.R
 import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.localizedStatus
 import io.github.hypercar.ui.theme.AmberWarning
+import io.github.hypercar.ui.theme.BmwMDeepBlue
+import io.github.hypercar.ui.theme.BmwMLightBlue
+import io.github.hypercar.ui.theme.BmwMRed
 import io.github.hypercar.ui.theme.CoralError
 import io.github.hypercar.ui.theme.ElectricCyan
+import io.github.hypercar.ui.theme.LocalAppPalette
 import io.github.hypercar.ui.theme.MintGreen
 import io.github.hypercar.ui.theme.MonoDuration
-import io.github.hypercar.ui.theme.NebulaViolet
 import io.github.hypercar.ui.theme.StrokeGlass
 import io.github.hypercar.ui.theme.TextPrimary
 import io.github.hypercar.ui.theme.TextSecondary
@@ -77,13 +70,10 @@ import java.util.Locale
 import kotlinx.coroutines.delay
 
 /**
- * 首页英雄大卡：全链路状态的唯一主视觉。
- *
- * - Idle：脉冲圆环 +「等待上车」
- * - Negotiating(step)：旋转弧线 + 步骤文案 + 每 300ms 呼吸点
- * - Connected(carName, sinceMillis)：大青绿勾 + 车名 + mm:ss 每秒刷新
- * - Failed(reason)：红色调 + 原因 + 重试
- * - 底部大按钮：未连接实心青胶囊「启动连接」/ 连接中描边「停止」/ 已连接暗红描边「断开」
+ * Cockpit ///M 首页英雄液态玻璃主卡：
+ * - 顶沿内嵌 -20° 斜切 M 三杠，连接/协商态点亮极柔顶光漫射，待机态克制静默；
+ * - 已连接态右侧显示等宽不跳动计时，副行实时反馈原车借屏或链路预警；
+ * - 底部操作坞：待机态纯白/墨黑高对比「启动连接」+ 右侧「自动」胶囊；已连接态克制红边「断开连接」；失败态保留「重试 + 自动」，下方追加独立「导出本次日志」按钮。
  */
 @Composable
 fun StatusHeroCard(
@@ -98,21 +88,30 @@ fun StatusHeroCard(
     /** Same automatic-connection preference and prerequisites as the settings page. */
     onToggleAutoConnect: ((Boolean) -> Unit)? = null,
     autoConnectToggleEnabled: Boolean = true,
-    /** 当前车机档案名（显示在标题上方，小字）。 */
+    /** 当前车机档案名（显示在右上角小标）。 */
     profileLabel: String? = null,
     badgeKey: String = "",
     modifier: Modifier = Modifier,
     idleHint: String? = null,
     connectedLabel: String = stringResource(R.string.phone_control_channel_connected),
     manualRetryHint: String = stringResource(R.string.phone_connection_retry_hint),
+    /** 当前主屏归属（false 表示倒车影像或原车菜单正在占用主屏）。 */
+    screenOwned: Boolean? = null,
+    /** 可选的实时链路预警文案（仅在异常时传入，平时为 null）。 */
+    linkAlert: String? = null,
+    /** 连接失败时的一键导出日志快捷回调。 */
+    onExportLogs: (() -> Unit)? = null,
 ) {
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(link is LinkState.Connected) {
+        if (link !is LinkState.Connected) return@LaunchedEffect
         while (true) {
             nowMillis = System.currentTimeMillis()
             delay(1000L)
         }
     }
+    val palette = LocalAppPalette.current
+    val active = link is LinkState.Connected || link is LinkState.Negotiating
     val accent = when (link) {
         is LinkState.Connected -> MintGreen
         is LinkState.Failed -> CoralError
@@ -120,116 +119,181 @@ fun StatusHeroCard(
         is LinkState.Stopping -> AmberWarning
         is LinkState.Idle -> ElectricCyan
     }
+    val topGlow = remember(palette.dark, link::class) {
+        when (link) {
+            is LinkState.Negotiating -> Brush.verticalGradient(
+                listOf(
+                    BmwMLightBlue.copy(alpha = if (palette.dark) 0.12f else 0.08f),
+                    Color.Transparent,
+                ),
+            )
+            is LinkState.Failed -> Brush.verticalGradient(
+                listOf(
+                    BmwMRed.copy(alpha = if (palette.dark) 0.14f else 0.08f),
+                    Color.Transparent,
+                ),
+            )
+            else -> null
+        }
+    }
+
     GlassPanel(
         modifier = modifier.fillMaxWidth(),
-        glow = link !is LinkState.Idle,
+        glow = active,
         glowColor = accent,
+        contentPadding = PaddingValues(0.dp),
     ) {
-        // The top-right shortcut changes automatic mode without replacing the session action.
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val shortcutWidth = if (onToggleAutoConnect != null) 48.dp else 0.dp
-            val compact = maxWidth - shortcutWidth - 106.dp < 136.dp * LocalDensity.current.fontScale
-            Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            if (topGlow != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .background(topGlow),
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                // 顶部签名行：-20° 斜切 M 三杠 + 车机档案
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    SlantedMSlashes(
+                        lit = active,
+                        failed = link is LinkState.Failed,
+                        dark = palette.dark,
+                    )
+                    if (!profileLabel.isNullOrBlank()) {
+                        Text(
+                            text = profileLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 12.dp),
+                        )
+                    }
+                }
+
                 Crossfade(
                     targetState = link,
-                    animationSpec = tween(300),
+                    animationSpec = tween(260),
                     label = "hero-state",
-                    modifier = Modifier.padding(end = if (compact) 0.dp else shortcutWidth),
                 ) { state ->
-                    HeroHeadline(state, nowMillis, badgeKey, profileLabel, autoConnectEnabled,
-                        idleHint, connectedLabel, manualRetryHint, compact)
+                    HeroHeadline(
+                        link = state,
+                        nowMillis = nowMillis,
+                        autoConnectEnabled = autoConnectEnabled,
+                        idleHint = idleHint,
+                        connectedLabel = connectedLabel,
+                        manualRetryHint = manualRetryHint,
+                        screenOwned = screenOwned,
+                        linkAlert = linkAlert,
+                    )
                 }
+
                 // Replacing the action/attempt cancels a press that began on the old button.
                 // A touch-down on Start must never become Stop when automatic connection wins.
                 key(connectionAttemptId, link.javaClass) {
-                    HeroAction(link = link, onStartClick = onStartClick, onStopClick = onStopClick, startEnabled = startEnabled)
+                    HeroActionDock(
+                        link = link,
+                        onStartClick = onStartClick,
+                        onStopClick = onStopClick,
+                        startEnabled = startEnabled,
+                        autoConnectEnabled = autoConnectEnabled,
+                        autoConnectToggleEnabled = autoConnectToggleEnabled,
+                        onToggleAutoConnect = onToggleAutoConnect,
+                        onExportLogs = onExportLogs,
+                    )
                 }
+
                 if (onMakeDiscoverable != null && link is LinkState.Negotiating) {
-                    Text(stringResource(R.string.phone_bmw_invitation_hint),
-                        color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        text = stringResource(R.string.phone_bmw_invitation_hint),
+                        color = TextSecondary,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     key(connectionAttemptId) {
-                        CapsuleButton(stringResource(R.string.phone_enable_discoverability), onClick = onMakeDiscoverable, filled = false)
+                        CapsuleButton(
+                            text = stringResource(R.string.phone_enable_discoverability),
+                            onClick = onMakeDiscoverable,
+                            filled = false,
+                        )
                     }
                 }
                 if (!startEnabled && link !is LinkState.Connected && link !is LinkState.Negotiating) {
-                    Text(startBlockReason ?: stringResource(R.string.phone_complete_the_setup_guide_first), color = AmberWarning,
-                        style = MaterialTheme.typography.bodySmall)
-                }
-            }
-            if (onToggleAutoConnect != null) {
-                val toggleState = if (autoConnectEnabled) stringResource(R.string.phone_on) else stringResource(R.string.phone_off)
-                IconToggleButton(
-                    checked = autoConnectEnabled,
-                    onCheckedChange = onToggleAutoConnect,
-                    enabled = autoConnectToggleEnabled,
-                    colors = IconButtonDefaults.iconToggleButtonColors(
-                        containerColor = Color.Transparent,
-                        contentColor = TextSecondary,
-                        checkedContainerColor = Color.Transparent,
-                        checkedContentColor = ElectricCyan,
-                    ),
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(44.dp)
-                        .liquidSurface(
-                            22.dp,
-                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.16f) else io.github.hypercar.ui.theme.SurfaceInset.copy(alpha = 0.72f),
-                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.50f) else StrokeGlass,
-                        )
-                        .semantics { stateDescription = toggleState },
-                ) {
-                    Icon(Icons.Rounded.Autorenew,
-                        contentDescription = stringResource(R.string.phone_auto_connect, if (autoConnectEnabled) stringResource(R.string.phone_on_tap_to_turn_off) else stringResource(R.string.phone_off_tap_to_turn_on)),
-                        modifier = Modifier.size(24.dp))
+                    Text(
+                        text = startBlockReason ?: stringResource(R.string.phone_complete_the_setup_guide_first),
+                        color = AmberWarning,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
         }
     }
 }
 
-/* ---------- 头部：图形 + 文案 ---------- */
+@Composable
+private fun SlantedMSlashes(
+    lit: Boolean,
+    failed: Boolean,
+    dark: Boolean,
+    modifier: Modifier = Modifier.size(width = 58.dp, height = 5.dp),
+) {
+    val idleTone = if (dark) Color.White.copy(alpha = 0.22f) else Color(0xFF0D0F14).copy(alpha = 0.16f)
+    val c1 = when {
+        lit -> BmwMLightBlue
+        failed -> BmwMRed.copy(alpha = 0.45f)
+        else -> idleTone
+    }
+    val c2 = when {
+        lit -> BmwMDeepBlue
+        failed -> BmwMRed.copy(alpha = 0.70f)
+        else -> idleTone
+    }
+    val c3 = when {
+        lit -> BmwMRed
+        failed -> BmwMRed
+        else -> idleTone
+    }
+    Canvas(modifier = modifier) {
+        val h = size.height
+        val skew = h * 0.364f
+        val barW = (size.width - skew - 8.dp.toPx()) / 3f
+        val gap = 4.dp.toPx()
+        val colors = listOf(c1, c2, c3)
+        colors.forEachIndexed { idx, color ->
+            val x0 = idx * (barW + gap)
+            val path = Path().apply {
+                moveTo(x0 + skew, 0f)
+                lineTo(x0 + skew + barW, 0f)
+                lineTo(x0 + barW, h)
+                lineTo(x0, h)
+                close()
+            }
+            drawPath(path, color)
+        }
+    }
+}
+
+/* ---------- 头部文案与等宽计时 ---------- */
 
 @Composable
 private fun HeroHeadline(
     link: LinkState,
     nowMillis: Long,
-    badgeKey: String,
-    profileLabel: String?,
     autoConnectEnabled: Boolean,
     idleHint: String?,
     connectedLabel: String,
     manualRetryHint: String,
-    compact: Boolean,
-) {
-    val headline: @Composable (Modifier) -> Unit = { modifier ->
-        HeroHeadlineText(link, nowMillis, profileLabel, autoConnectEnabled,
-            idleHint, connectedLabel, manualRetryHint, modifier)
-    }
-    if (compact) {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            HeroGlyph(link, badgeKey, profileLabel.orEmpty())
-            headline(Modifier.fillMaxWidth())
-        }
-    } else {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-            HeroGlyph(link, badgeKey, profileLabel.orEmpty())
-            headline(Modifier.weight(1f))
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun HeroHeadlineText(
-    link: LinkState,
-    nowMillis: Long,
-    profileLabel: String?,
-    autoConnectEnabled: Boolean,
-    idleHint: String?,
-    connectedLabel: String,
-    manualRetryHint: String,
-    modifier: Modifier,
+    screenOwned: Boolean?,
+    linkAlert: String?,
 ) {
     val context = LocalContext.current
     val pauseRemaining = io.github.hypercar.session.HyperCarRepo.automaticPauseRemaining
@@ -237,28 +301,39 @@ private fun HeroHeadlineText(
         io.github.hypercar.settings.SettingsStore.standbyPaused
     }
     val paused = autoConnectEnabled && (pauseRemaining > 0 || manuallyPaused)
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        when (link) {
-            is LinkState.Idle -> {
+
+    when (link) {
+        is LinkState.Idle -> {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
-                    text = if (paused) stringResource(R.string.phone_auto_connect_paused) else if (autoConnectEnabled) stringResource(R.string.phone_waiting_for_your_car) else stringResource(R.string.phone_manual_connection),
-                    style = MaterialTheme.typography.titleLarge,
+                    text = if (paused) stringResource(R.string.phone_auto_connect_paused)
+                    else if (autoConnectEnabled) stringResource(R.string.phone_waiting_for_your_car)
+                    else stringResource(R.string.phone_manual_connection),
+                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                     color = TextPrimary,
                 )
                 Text(
-                    text = idleHint ?: if (pauseRemaining > 0 && autoConnectEnabled) stringResource(R.string.phone_auto_connect_pause_remaining, (pauseRemaining + 59_999) / 60_000)
-                        else if (manuallyPaused) stringResource(R.string.notification_standby_paused)
-                        else if (autoConnectEnabled) stringResource(R.string.phone_automatic_listening_hint) else stringResource(R.string.phone_manual_connection_hint),
+                    text = idleHint
+                        ?: if (pauseRemaining > 0 && autoConnectEnabled) {
+                            stringResource(R.string.phone_auto_connect_pause_remaining, (pauseRemaining + 59_999) / 60_000)
+                        } else if (manuallyPaused) {
+                            stringResource(R.string.notification_standby_paused)
+                        } else if (autoConnectEnabled) {
+                            stringResource(R.string.phone_automatic_listening_hint)
+                        } else {
+                            stringResource(R.string.phone_manual_connection_hint)
+                        },
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary,
                 )
-
             }
+        }
 
-            is LinkState.Negotiating -> {
+        is LinkState.Negotiating -> {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
                     text = stringResource(R.string.phone_negotiating_connection),
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                     color = TextPrimary,
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -273,37 +348,67 @@ private fun HeroHeadlineText(
                     BreathingDots()
                 }
             }
+        }
 
-            is LinkState.Connected -> {
-                Text(
-                    text = link.carName,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = TextPrimary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+        is LinkState.Connected -> {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = connectedLabel,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MintGreen.copy(alpha = 0.9f),
+                        text = link.carName,
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.3).sp,
+                        ),
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    val subtitleText = when {
+                        screenOwned == false -> "原车占用主屏中"
+                        !linkAlert.isNullOrBlank() -> linkAlert
+                        else -> connectedLabel
+                    }
+                    val subtitleColor = when {
+                        screenOwned == false || !linkAlert.isNullOrBlank() -> AmberWarning
+                        else -> TextSecondary
+                    }
+                    Text(
+                        text = subtitleText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = subtitleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(horizontalAlignment = Alignment.End) {
                     Text(
                         text = formatDuration(nowMillis - link.sinceMillis),
-                        style = MonoDuration,
+                        style = MonoDuration.copy(fontSize = 22.sp, lineHeight = 25.sp),
                         color = TextPrimary,
                         maxLines = 1,
                     )
+                    Text(
+                        text = "已连接",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MintGreen,
+                    )
                 }
             }
+        }
 
-            is LinkState.Failed -> {
+        is LinkState.Failed -> {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
                     text = stringResource(R.string.phone_connection_failed),
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                     color = CoralError,
                 )
                 Text(
@@ -318,16 +423,18 @@ private fun HeroHeadlineText(
                 Text(
                     text = if (link.recoverable) stringResource(R.string.phone_recoverable_connection_hint) else manualRetryHint,
                     style = MaterialTheme.typography.labelSmall,
-                    color = AmberWarning.copy(alpha = 0.9f),
+                    color = AmberWarning.copy(alpha = 0.92f),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
 
-            is LinkState.Stopping -> {
+        is LinkState.Stopping -> {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
                     text = stringResource(R.string.phone_disconnecting),
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                     color = TextPrimary,
                 )
                 Text(
@@ -337,166 +444,13 @@ private fun HeroHeadlineText(
                 )
             }
         }
-        if (!profileLabel.isNullOrBlank()) {
-            Text(profileLabel, style = MaterialTheme.typography.labelMedium,
-                color = TextSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
     }
-}
-
-/* ---------- 图形（每状态一个） ---------- */
-
-@Composable
-private fun HeroGlyph(link: LinkState, badgeKey: String, profileLabel: String) {
-    Box(
-        modifier = Modifier.size(88.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        when (link) {
-            is LinkState.Idle -> IdleGlyph(badgeKey, profileLabel)
-            is LinkState.Negotiating -> ArcGlyph(
-                colors = listOf(ElectricCyan, ElectricCyan.copy(alpha = 0.25f), ElectricCyan),
-                centerIcon = Icons.Rounded.Bluetooth,
-                centerTint = ElectricCyan,
-            )
-            is LinkState.Stopping -> ArcGlyph(
-                colors = listOf(TextSecondary, StrokeGlass, TextSecondary),
-                centerIcon = Icons.Rounded.Close,
-                centerTint = TextSecondary,
-            )
-            is LinkState.Connected -> ConnectedGlyph()
-            is LinkState.Failed -> FailedGlyph()
-        }
-    }
-}
-
-@Composable
-private fun IdleGlyph(badgeKey: String, profileLabel: String) {
-    val accent = ElectricCyan
-
-    val transition = rememberInfiniteTransition(label = "idle-pulse")
-    val pulse by transition.animateFloat(
-        initialValue = 0.72f,
-        targetValue = 1.15f,
-        animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Restart),
-        label = "pulse-scale",
-    )
-    val pulseAlpha by transition.animateFloat(
-        initialValue = 0.34f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Restart),
-        label = "pulse-alpha",
-    )
-    Canvas(modifier = Modifier.size(88.dp)) {
-        drawCircle(
-            color = accent.copy(alpha = pulseAlpha),
-            radius = size.minDimension / 2f * pulse,
-        )
-    }
-    Canvas(modifier = Modifier.size(88.dp)) {
-        drawCircle(
-            color = accent.copy(alpha = 0.22f),
-            radius = size.minDimension / 2f - 1.dp.toPx(),
-            style = Stroke(width = 1.5.dp.toPx()),
-        )
-    }
-    CarBrandBadge(badgeKey, profileLabel, size = 58.dp, framed = false)
-}
-
-@Composable
-private fun ArcGlyph(
-    colors: List<Color>,
-    centerIcon: ImageVector,
-    centerTint: Color,
-) {
-    val transition = rememberInfiniteTransition(label = "arc-spin")
-    val rotation by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
-        label = "arc-rotation",
-    )
-    val breath by transition.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(300), RepeatMode.Reverse),
-        label = "arc-breath",
-    )
-    Canvas(
-        modifier = Modifier
-            .size(88.dp)
-            .rotate(rotation),
-    ) {
-        val stroke = 3.5.dp.toPx()
-        val pad = stroke
-        drawArc(
-            brush = Brush.sweepGradient(colors),
-            startAngle = -90f,
-            sweepAngle = 300f,
-            useCenter = false,
-            topLeft = Offset(pad, pad),
-            size = Size(size.width - 2 * pad, size.height - 2 * pad),
-            style = Stroke(width = stroke, cap = StrokeCap.Round),
-            alpha = breath,
-        )
-    }
-    Icon(
-        imageVector = centerIcon,
-        contentDescription = null,
-        tint = centerTint,
-        modifier = Modifier.size(30.dp),
-    )
-}
-
-@Composable
-private fun ConnectedGlyph() {
-    val success = MintGreen
-
-    Canvas(modifier = Modifier.size(88.dp)) {
-        drawCircle(color = success.copy(alpha = 0.12f))
-    }
-    Canvas(modifier = Modifier.size(88.dp)) {
-        drawCircle(
-            color = success.copy(alpha = 0.42f),
-            radius = size.minDimension / 2f - 1.dp.toPx(),
-            style = Stroke(width = 1.5.dp.toPx()),
-        )
-    }
-    Icon(
-        imageVector = Icons.Rounded.Check,
-        contentDescription = stringResource(R.string.phone_connected),
-        tint = success,
-        modifier = Modifier.size(40.dp),
-    )
-}
-
-@Composable
-private fun FailedGlyph() {
-    val error = CoralError
-
-    Canvas(modifier = Modifier.size(88.dp)) {
-        drawCircle(color = error.copy(alpha = 0.12f))
-    }
-    Canvas(modifier = Modifier.size(88.dp)) {
-        drawCircle(
-            color = error.copy(alpha = 0.42f),
-            radius = size.minDimension / 2f - 1.dp.toPx(),
-            style = Stroke(width = 1.5.dp.toPx()),
-        )
-    }
-    Icon(
-        imageVector = Icons.Rounded.Warning,
-        contentDescription = stringResource(R.string.phone_failed),
-        tint = error,
-        modifier = Modifier.size(38.dp),
-    )
 }
 
 /** 协商步骤尾部的三点呼吸（300ms 周期）。 */
 @Composable
 private fun BreathingDots(modifier: Modifier = Modifier) {
     val accent = ElectricCyan
-
     val transition = rememberInfiniteTransition(label = "step-dots")
     val alpha by transition.animateFloat(
         initialValue = 0.2f,
@@ -516,65 +470,156 @@ private fun BreathingDots(modifier: Modifier = Modifier) {
     }
 }
 
-/* ---------- 底部主按钮 ---------- */
+/* ---------- 底部操作坞 ---------- */
 
 @Composable
-private fun HeroAction(
+private fun HeroActionDock(
     link: LinkState,
     onStartClick: () -> Unit,
     onStopClick: () -> Unit,
     startEnabled: Boolean,
+    autoConnectEnabled: Boolean,
+    autoConnectToggleEnabled: Boolean,
+    onToggleAutoConnect: ((Boolean) -> Unit)?,
+    onExportLogs: (() -> Unit)?,
 ) {
-    val buttonModifier = Modifier
-        .fillMaxWidth()
-        .height(52.dp)
-    when (link) {
-        is LinkState.Connected -> CapsuleButton(
-            text = stringResource(R.string.phone_disconnect),
-            onClick = onStopClick,
-            modifier = buttonModifier,
-            filled = false,
-            contentColor = CoralError,
-            borderColor = CoralError.copy(alpha = 0.65f),
-            leadingIcon = Icons.Rounded.Close,
-        )
+    val palette = LocalAppPalette.current
+    val primaryFillBg = if (palette.dark) Color.White else Color(0xFF0D0F14)
+    val primaryFillFg = if (palette.dark) Color(0xFF07080B) else Color.White
 
-        is LinkState.Negotiating -> CapsuleButton(
-            text = stringResource(R.string.phone_stop),
-            onClick = onStopClick,
-            modifier = buttonModifier,
-            filled = false,
-            contentColor = ElectricCyan,
-            borderColor = ElectricCyan.copy(alpha = 0.6f),
-            leadingIcon = Icons.Rounded.Close,
-        )
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val mainModifier = Modifier
+                .weight(1f)
+                .height(48.dp)
 
-        is LinkState.Stopping -> CapsuleButton(
-            text = stringResource(R.string.phone_stopping),
-            onClick = { },
-            modifier = buttonModifier,
-            enabled = false,
-            filled = false,
-            contentColor = TextSecondary,
-            borderColor = StrokeGlass,
-        )
+            when (link) {
+                is LinkState.Connected -> CapsuleButton(
+                    text = stringResource(R.string.phone_disconnect),
+                    onClick = onStopClick,
+                    modifier = mainModifier,
+                    filled = false,
+                    containerColor = BmwMRed,
+                    contentColor = CoralError,
+                    borderColor = BmwMRed.copy(alpha = if (palette.dark) 0.56f else 0.44f),
+                    leadingIcon = Icons.Rounded.Close,
+                )
 
-        is LinkState.Failed -> CapsuleButton(
-            text = stringResource(R.string.phone_retry_connection),
-            onClick = onStartClick,
-            enabled = startEnabled,
-            modifier = buttonModifier,
-            filled = true,
-            leadingIcon = Icons.Rounded.Refresh,
-        )
+                is LinkState.Negotiating -> CapsuleButton(
+                    text = stringResource(R.string.phone_stop),
+                    onClick = onStopClick,
+                    modifier = mainModifier,
+                    filled = false,
+                    contentColor = ElectricCyan,
+                    borderColor = ElectricCyan.copy(alpha = 0.56f),
+                    leadingIcon = Icons.Rounded.Close,
+                )
 
-        is LinkState.Idle -> CapsuleButton(
-            text = stringResource(R.string.phone_start_connection),
-            onClick = onStartClick,
-            enabled = startEnabled,
-            modifier = buttonModifier,
-            filled = true,
-            leadingIcon = Icons.Rounded.PowerSettingsNew,
+                is LinkState.Stopping -> CapsuleButton(
+                    text = stringResource(R.string.phone_stopping),
+                    onClick = { },
+                    modifier = mainModifier,
+                    enabled = false,
+                    filled = false,
+                    contentColor = TextSecondary,
+                    borderColor = StrokeGlass,
+                )
+
+                is LinkState.Failed -> CapsuleButton(
+                    text = stringResource(R.string.phone_retry_connection),
+                    onClick = onStartClick,
+                    enabled = startEnabled,
+                    modifier = mainModifier,
+                    filled = true,
+                    containerColor = primaryFillBg,
+                    contentColor = primaryFillFg,
+                    leadingIcon = Icons.Rounded.Refresh,
+                )
+
+                is LinkState.Idle -> CapsuleButton(
+                    text = stringResource(R.string.phone_start_connection),
+                    onClick = onStartClick,
+                    enabled = startEnabled,
+                    modifier = mainModifier,
+                    filled = true,
+                    containerColor = primaryFillBg,
+                    contentColor = primaryFillFg,
+                    leadingIcon = Icons.Rounded.PowerSettingsNew,
+                )
+            }
+
+            if (onToggleAutoConnect != null) {
+                AutoConnectPill(
+                    checked = autoConnectEnabled,
+                    enabled = autoConnectToggleEnabled,
+                    onToggle = { onToggleAutoConnect(!autoConnectEnabled) },
+                )
+            }
+        }
+        if (link is LinkState.Failed && onExportLogs != null) {
+            CapsuleButton(
+                text = "导出本次日志",
+                onClick = onExportLogs,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(42.dp),
+                filled = false,
+                containerColor = palette.text,
+                contentColor = palette.text,
+                borderColor = palette.outline,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AutoConnectPill(
+    checked: Boolean,
+    enabled: Boolean,
+    onToggle: () -> Unit,
+) {
+    val palette = LocalAppPalette.current
+    val toggleState = if (checked) stringResource(R.string.phone_on) else stringResource(R.string.phone_off)
+    val bg = when {
+        checked -> BmwMLightBlue.copy(alpha = if (palette.dark) 0.16f else 0.10f)
+        palette.dark -> Color(0x14FFFFFF)
+        else -> Color(0x0A0D0F14)
+    }
+    val rim = when {
+        checked -> BmwMLightBlue.copy(alpha = if (palette.dark) 0.48f else 0.36f)
+        palette.dark -> Color(0x22FFFFFF)
+        else -> Color(0x180D0F14)
+    }
+    val dotColor = if (checked) BmwMLightBlue else TextSecondary.copy(alpha = 0.55f)
+    Row(
+        modifier = Modifier
+            .height(48.dp)
+            .clip(CircleShape)
+            .background(bg, CircleShape)
+            .border(0.85.dp, rim, CircleShape)
+            .clickable(enabled = enabled, role = Role.Switch, onClick = onToggle)
+            .semantics { stateDescription = toggleState }
+            .padding(horizontal = 15.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .background(dotColor, CircleShape),
+        )
+        Text(
+            text = "自动",
+            style = MaterialTheme.typography.labelLarge,
+            color = if (enabled) (if (checked) palette.text else TextSecondary) else TextSecondary.copy(alpha = 0.45f),
+            maxLines = 1,
         )
     }
 }
@@ -586,7 +631,3 @@ internal fun formatDuration(millis: Long): String {
     val seconds = totalSeconds % 60L
     return String.format(Locale.US, "%02d:%02d", minutes, seconds)
 }
-
-
-
-

@@ -68,6 +68,7 @@ internal object WifiApRetry {
         advertisedBssid: String? = null,
         liveProtocolFrequency: (() -> Int?)? = null,
         resolveFallback5Ghz: (suspend () -> WifiApHint?)? = null,
+        allowFullScanFallback: () -> Boolean = { true },
         attempt: suspend (Target, Budget) -> T?): T? {
         val started = now()
         val deadline = started + normalWaitMs
@@ -133,6 +134,9 @@ internal object WifiApRetry {
                         }
                     }
                 }
+            }
+            if (fallback.bssid == null && fallback.frequency == null && !allowFullScanFallback()) {
+                return null
             }
             val remaining = remainingForRetry(retryAllowed)
             if (remaining == 0L) return null

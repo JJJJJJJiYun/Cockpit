@@ -14,8 +14,10 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -91,6 +93,11 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.ShaderBrush
+import io.github.hypercar.ui.theme.BmwMDeepBlue
+import io.github.hypercar.ui.theme.BmwMLightBlue
+import io.github.hypercar.ui.theme.BmwMRed
 import io.github.hypercar.ui.theme.ElectricCyan
 import io.github.hypercar.ui.theme.LocalAppPalette
 import kotlin.math.abs
@@ -109,8 +116,48 @@ val LocalFloatingNavBarClearance = compositionLocalOf { 0.dp }
 val LocalFloatingTopBarClearance = compositionLocalOf { 0.dp }
 
 /**
- * 微信 / iOS 26 风格悬浮液态玻璃顶栏：
- * 顶部柔和边缘渐隐 + 左右独立折射玻璃胶囊（品牌/页面标题 + 实时连接状态），
+ * Cockpit 微型 E2 矢量徽标（///M 三色左仪表 + 右侧屏幕，日间自动翻墨黑、夜间纯白）。
+ */
+@Composable
+internal fun CockpitBrandMark(
+    dark: Boolean,
+    modifier: Modifier = Modifier.size(width = 24.dp, height = 14.dp),
+) {
+    val screenColor = if (dark) Color.White else Color(0xFF0D0F14)
+    Canvas(modifier = modifier) {
+        // Maps E2 viewBox x=[27.2..80.8], y=[41..67] (53.6 x 26) into Canvas with -20° slant.
+        val vw = 53.6f
+        val vh = 26.0f
+        val scale = minOf(size.width / vw, size.height / vh)
+        val ox = (size.width - vw * scale) * 0.5f - 27.2f * scale
+        val oy = (size.height - vh * scale) * 0.5f - 41.0f * scale
+        val k = -0.36397023f // tan(-20°)
+
+        fun drawSkewedBar(x0: Float, w: Float, color: Color) {
+            val y0 = 41.0f
+            val y1 = 67.0f
+            val topDx = k * (y0 - 54.0f)
+            val botDx = k * (y1 - 54.0f)
+            val path = Path().apply {
+                moveTo(ox + (x0 + topDx) * scale, oy + y0 * scale)
+                lineTo(ox + (x0 + w + topDx) * scale, oy + y0 * scale)
+                lineTo(ox + (x0 + w + botDx) * scale, oy + y1 * scale)
+                lineTo(ox + (x0 + botDx) * scale, oy + y1 * scale)
+                close()
+            }
+            drawPath(path = path, color = color)
+        }
+
+        drawSkewedBar(32.2f, 4.2f, BmwMLightBlue)
+        drawSkewedBar(37.8f, 4.2f, BmwMDeepBlue)
+        drawSkewedBar(43.4f, 4.2f, BmwMRed)
+        drawSkewedBar(51.2f, 24.6f, screenColor)
+    }
+}
+
+/**
+ * 整条悬浮液态玻璃顶栏：
+ * 顶部柔和边缘渐隐 + 整宽通透折射玻璃胶囊（左侧 ///█ 徽标与标题，右侧内嵌连接状态胶囊），
  * 采样 [backdropLayer] 实时模糊下方滚过的卡片内容。
  */
 @Composable
@@ -134,57 +181,71 @@ fun FloatingGlassTopBar(
             1.0f to Color.Transparent,
         )
     }
+    val innerChipBg = if (dark) Color(0x16FFFFFF) else Color(0x0A0D0F14)
+    val innerChipBorder = if (dark) Color(0x1EFFFFFF) else Color(0x120D0F14)
     Box(
         modifier = modifier
             .fillMaxWidth()
             .background(topFade)
             .statusBarsPadding()
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 14.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 12.dp),
     ) {
-        Row(
+        BackdropGlassPill(
+            backdropLayer = backdropLayer,
+            backdropOriginInRoot = backdropOriginInRoot,
+            projectionBusy = projectionBusy,
+            height = 44.dp,
+            startPadding = 14.dp,
+            endPadding = 8.dp,
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            BackdropGlassPill(
-                backdropLayer = backdropLayer,
-                backdropOriginInRoot = backdropOriginInRoot,
-                projectionBusy = projectionBusy,
-                horizontalPadding = 14.dp,
-                modifier = Modifier.weight(1f, fill = false),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                    ),
-                    color = palette.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(Modifier.width(10.dp))
-            BackdropGlassPill(
-                backdropLayer = backdropLayer,
-                backdropOriginInRoot = backdropOriginInRoot,
-                projectionBusy = projectionBusy,
-                horizontalPadding = 12.dp,
-                modifier = Modifier.widthIn(max = 188.dp),
-            ) {
-                Box(
+                Row(
+                    modifier = Modifier.weight(1f, fill = false),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CockpitBrandMark(dark = dark)
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            letterSpacing = (-0.2).sp,
+                        ),
+                        color = palette.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Row(
                     modifier = Modifier
-                        .size(7.dp)
-                        .background(statusColor, CircleShape),
-                )
-                Spacer(Modifier.width(7.dp))
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (statusIdle) palette.secondaryText else palette.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                        .widthIn(max = 186.dp)
+                        .clip(CircleShape)
+                        .background(innerChipBg, CircleShape)
+                        .border(0.75.dp, innerChipBorder, CircleShape)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .background(statusColor, CircleShape),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (statusIdle) palette.secondaryText else palette.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -195,7 +256,9 @@ private fun BackdropGlassPill(
     backdropLayer: GraphicsLayer,
     backdropOriginInRoot: Offset,
     projectionBusy: Boolean,
-    horizontalPadding: androidx.compose.ui.unit.Dp,
+    height: androidx.compose.ui.unit.Dp = 36.dp,
+    startPadding: androidx.compose.ui.unit.Dp = 14.dp,
+    endPadding: androidx.compose.ui.unit.Dp = startPadding,
     modifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
@@ -215,22 +278,22 @@ private fun BackdropGlassPill(
     }
     val rimBrush = remember(dark) {
         if (dark) {
-            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.34f), Color.White.copy(alpha = 0.10f)))
+            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.30f), Color.White.copy(alpha = 0.09f)))
         } else {
-            Brush.verticalGradient(listOf(Color(0xFCFFFFFF), Color(0x99D6E2F5), Color(0xECFFFFFF)))
+            Brush.verticalGradient(listOf(Color(0xFCFFFFFF), Color(0x99D8DCE4), Color(0xECFFFFFF)))
         }
     }
-    val tint = if (dark) Color(0x92172030) else Color(0xB8FFFFFF)
+    val tint = if (dark) Color(0xAA111319) else Color(0xC8FFFFFF)
     val shadowPaint = remember(dark) {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = (if (dark) Color(0x52000000) else Color(0x18122444)).toArgb()
+            color = (if (dark) Color(0x56000000) else Color(0x160D0F14)).toArgb()
         }
     }
 
     Box(
         modifier = modifier
-            .height(36.dp)
+            .height(height)
             .onGloballyPositioned { coords -> pillOriginInRoot = coords.positionInRoot() }
             .drawWithCache {
                 val insetX = 1.dp.toPx()
@@ -269,10 +332,10 @@ private fun BackdropGlassPill(
         }
         Row(
             modifier = Modifier
-                .fillMaxHeight()
+                .fillMaxSize()
                 .background(tint, CircleShape)
                 .border(0.85.dp, rimBrush, CircleShape)
-                .padding(horizontal = horizontalPadding),
+                .padding(start = startPadding, end = endPadding),
             verticalAlignment = Alignment.CenterVertically,
             content = content,
         )
@@ -330,26 +393,26 @@ fun LiquidGlassNavBar(
     val ambientShadowPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL } }
     val contactShadowPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL } }
 
-    val outerRim = remember(dark, accent) {
+    val outerRim = remember(dark) {
         if (dark) {
             Brush.verticalGradient(
                 listOf(
-                    Color.White.copy(alpha = 0.32f),
-                    accent.copy(alpha = 0.18f),
-                    Color.White.copy(alpha = 0.12f),
+                    Color.White.copy(alpha = 0.28f),
+                    Color.White.copy(alpha = 0.14f),
+                    Color.White.copy(alpha = 0.09f),
                 ),
             )
         } else {
             Brush.verticalGradient(
                 listOf(
                     Color(0xFCFFFFFF),
-                    Color(0x90CFE0F8),
+                    Color(0x90D8DCE4),
                     Color(0xE8FFFFFF),
                 ),
             )
         }
     }
-    val outerHairline = if (dark) Color.White.copy(alpha = 0.10f) else Color(0x1F182946)
+    val outerHairline = if (dark) Color.White.copy(alpha = 0.10f) else Color(0x1C0D0F14)
     val bottomFade = remember(palette.background, dark) {
         Brush.verticalGradient(
             0.0f to Color.Transparent,

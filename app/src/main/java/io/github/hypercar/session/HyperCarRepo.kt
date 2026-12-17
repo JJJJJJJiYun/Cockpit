@@ -6505,7 +6505,8 @@ object HyperCarRepo {
                     },
                     submitRequest = { request -> submitRequest({ stillNeedsNetwork(beforeSubmit = true) }, request) },
                     onRequestSubmitted = cachedJoin::markSubmitted,
-                    latestDeclaredChannel = { latestCredentials()?.wifiChannel })
+                    latestDeclaredChannel = { latestCredentials()?.wifiChannel },
+                    require5GhzForCachedJoin = preferSuccessfulAp && acl != null)
             }
             val network = (result as? WifiJoiner.JoinResult.Joined)?.network
             if (network == null) {

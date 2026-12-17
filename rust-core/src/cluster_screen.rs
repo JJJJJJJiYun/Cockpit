@@ -1402,9 +1402,24 @@ fn claim_probe_attempt(previous: &mut Option<ProbeAttempt>, target: (u64, u64, u
     true
 }
 
+fn set_cluster_stream_state(session: &ScreenSession, state: &str) {
+    session.params.pipeline.lock().set_cluster_stream_state(state);
+}
+
+struct ClusterStateReset<'a>(&'a ScreenSession);
+impl Drop for ClusterStateReset<'_> {
+    fn drop(&mut self) {
+        set_cluster_stream_state(self.0, "OFF");
+    }
+}
+
 async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, mut rx: watch::Receiver<Request>,
     open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus,
     mut map_context: Option<ForegroundMapContext>, probe_before_show: bool) {
+    let _cluster_state_guard = ClusterStateReset(&session);
+    if !displays.is_empty() {
+        set_cluster_stream_state(&session, "WAITING");
+    }
     let suggestion_target = displays.iter().enumerate().find(|(_, display)| !display.suggest_urls.is_empty());
     let mut suggestion = SuggestionState::default();
     let mut image_probe = None;
@@ -1871,21 +1886,47 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                         recovered_show = Some(desired.show_revision);
                     }
                     let mut retired = None;
-                    if let Err(e) = stream(&d,&session,&rx,grant,main_connection,encoder,round,
-                        desired.show_revision,StreamStart::Setup { first, binding },first_deadline,map_status,&mut retired).await {
-                        // The failed stream belongs to this card. The receiver's showUI
-                        // remains valid for a replacement card until it is explicitly revoked.
-                        if !recovering && !receiver_retry && e.is_startup_retryable() && before_first_idr_deadline(first_deadline) &&
-                            first_write_retry.is_none_or(|(retried, _)| retried != attempt) {
-                            first_write_retry = Some((attempt, tokio::time::Instant::now() + Duration::from_millis(250)));
-                            crate::emit_log(&format!("CLUSTER: type111 startup timed out; one retry after old stream cleanup: {}", e.detail()));
-                        } else {
-                            failed_attempt = Some((attempt, started_at));
-                            crate::emit_log(&format!("CLUSTER: type111 stopped: {}", e.detail()));
+                    let mut cached_idr = d.bmw_instrument.then(|| first.bytes.clone());
+                    let initial_res = stream(&d,&session,&rx,grant,main_connection,encoder.clone(),round,
+                        desired.show_revision,StreamStart::Setup { first, binding },first_deadline,map_status,&mut retired,
+                        d.bmw_instrument.then_some(&mut cached_idr)).await;
+                    let mut cleanup_revision = desired.show_revision;
+                    let mut cleanup_card = card;
+                    match initial_res {
+                        Err(e) => {
+                            // The failed stream belongs to this card. The receiver's showUI
+                            // remains valid for a replacement card until it is explicitly revoked.
+                            if !recovering && !receiver_retry && e.is_startup_retryable() && before_first_idr_deadline(first_deadline) &&
+                                first_write_retry.is_none_or(|(retried, _)| retried != attempt) {
+                                first_write_retry = Some((attempt, tokio::time::Instant::now() + Duration::from_millis(250)));
+                                crate::emit_log(&format!("CLUSTER: type111 startup timed out; one retry after old stream cleanup: {}", e.detail()));
+                            } else {
+                                failed_attempt = Some((attempt, started_at));
+                                crate::emit_log(&format!("CLUSTER: type111 stopped: {}", e.detail()));
+                            }
                         }
+                        Ok(()) if d.bmw_instrument && !session.params.bmw_disable_cluster_probe
+                            && desired.first_idr_written.load(Ordering::Acquire)
+                            && session.session_is_live() =>
+                        {
+                            let mut standby_main = main_connection;
+                            let mut standby_lease = InstrumentMainLease::capture(&session, main_connection);
+                            let mut standby_frames = 0u64;
+                            let mut standby_keepalives = 0u64;
+                            if let Err(err) = hold_and_reuse_bmw_stream(
+                                display, display_index, &session, &rx, &encoder, round,
+                                &mut cleanup_revision, &mut cleanup_card, &mut standby_main,
+                                &mut standby_lease, &mut standby_frames, &mut standby_keepalives,
+                                &mut cached_idr, &mut retired, map_status,
+                            ).await {
+                                crate::emit_log(&format!("CLUSTER: BMW post-stopUI standby stopped: {err}"));
+                            }
+                        }
+                        Ok(()) => {}
                     }
+                    set_cluster_stream_state(&session, "WAITING");
                     if let Some(retired) = retired {
-                        pending_cleanup = Some(Cleanup::new(retired, display_index, Some(round), desired.show_revision, card));
+                        pending_cleanup = Some(Cleanup::new(retired, display_index, Some(round), cleanup_revision, cleanup_card));
                         continue;
                     }
                 }
@@ -2033,6 +2074,7 @@ fn current_main_connection(session: &ScreenSession) -> Option<u64> {
 
 // Only an established instrument stream may wait for a temporary main-screen
 // borrow. SETUP, probes and every actual frame write still require a live main.
+#[derive(Clone)]
 struct InstrumentMainLease {
     modes: Arc<parking_lot::Mutex<crate::modes::Modes>>,
     permanent: u64,
@@ -2196,6 +2238,15 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     retired: &mut Option<ProbeRetirement>, setup_progress: &mut ProbeSetupProgress,
     retiring_sampler: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> Result<&'static str, String> {
+    struct ProbeStateGuard<'a>(&'a ScreenSession);
+    impl Drop for ProbeStateGuard<'_> {
+        fn drop(&mut self) {
+            if self.0.session_is_live() {
+                set_cluster_stream_state(self.0, "WAITING");
+            }
+        }
+    }
+    let _probe_state_guard = ProbeStateGuard(session);
     let shared = session.shared.as_ref().ok_or("pair-verify unavailable")?;
     let round = status.ready_round().ok_or("map not ready")?;
     let trace = session.control.trace_id();
@@ -2445,121 +2496,14 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
         let sent = retirement.wrote_idr;
         if sent {
             if display.bmw_instrument {
-                // Keep BMW MGU-77's pre-showUI type=111 allocation continuously alive with fixed
-                // ~1.02s keepAlive and low-power cached IDR replay (every 2 keepAlive ticks ≈ 2s,
-                // zero Shizuku capture or MediaCodec encode during standby). Never unilaterally
-                // TEARDOWN type=111 on screen=2/1 or screen=2/2 before stopUI/session end (MGU-77
-                // ICDisplay stays black on subsequent showUI after an unrequested phone-side TEARDOWN).
-                const STANDBY_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1020);
-                const STANDBY_IDR_REPLAY_INTERVAL: Duration = Duration::from_millis(1500);
-                let mut standby_tick = tokio::time::interval(STANDBY_KEEPALIVE_INTERVAL);
-                standby_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                standby_tick.tick().await;
-                let mut last_idr_replay = tokio::time::Instant::now();
-                let mut map_inactive_since: Option<tokio::time::Instant> = None;
-                loop {
-                    let wake = tokio::select! {
-                        biased;
-                        res = selection.wait_for(selection_changed) => match res {
-                            Ok(request) => Some(Ok(request.clone())),
-                            Err(_) => Some(Err("session closed after IDR")),
-                        },
-                        _ = wait_for_instrument_session_end(session) => {
-                            Some(Err("session ended while awaiting showUI"))
-                        }
-                        _ = standby_tick.tick() => None,
-                    };
-                    if let Some(done) = wake {
-                        match done {
-                            Ok(request) => break request,
-                            Err(reason) => return Ok(reason),
-                        }
-                    }
-                    // Track main screen returns across both temporary borrows (screen=2/1) and
-                    // permanent takes/re-acquisitions (screen=2/2 -> untake) without ever sending
-                    // a unilateral TEARDOWN on type=111.
-                    if let Some(live_id) = current_main_connection(session) {
-                        if live_id != standby_main {
-                            standby_main = live_id;
-                            standby_lease = InstrumentMainLease::capture(session, live_id);
-                            crate::emit_log(&format!(
-                                "CLUSTER-PROBE: RTSP#{trace} standby main updated connection={conn} main={live_id}"
-                            ));
-                        } else if standby_lease.is_none() {
-                            standby_lease = InstrumentMainLease::capture(session, live_id);
-                        }
-                    } else if let Some(Some(new_id)) = standby_lease.as_mut().and_then(|lease| lease.after_borrow(session)) {
-                        standby_main = new_id;
-                        crate::emit_log(&format!(
-                            "CLUSTER-PROBE: RTSP#{trace} standby main returned connection={conn} main={new_id}"
-                        ));
-                    }
-                    let live_map = map_status();
-                    if live_map.round != round {
-                        return Ok("map round changed while awaiting showUI");
-                    }
-                    if !live_map.active {
-                        let since = *map_inactive_since.get_or_insert_with(tokio::time::Instant::now);
-                        if since.elapsed() >= BMW_MAP_REBIND_WINDOW {
-                            return Ok("map source stayed inactive while awaiting showUI");
-                        }
-                    } else {
-                        map_inactive_since = None;
-                        if live_map.ready && live_map.card != 0 && live_map.card != bound_card && source.rebind_card(live_map.card) {
-                            bound_card = live_map.card;
-                        }
-                    }
-                    // Send keepAlive first on the crisp 1.0s cadence.
-                    let before_ka = sender.keep_alive_count();
-                    match tokio::time::timeout(Duration::from_millis(1500), sender.maybe_send_keep_alive()).await {
-                        Ok(Ok(())) => {
-                            standby_keepalives = standby_keepalives
-                                .saturating_add(sender.keep_alive_count().wrapping_sub(before_ka));
-                        }
-                        Ok(Err(err)) => {
-                            return Err(format!("probe standby keepAlive failed: {err}"));
-                        }
-                        Err(_) => {
-                            return Err("probe standby keepAlive timed out".into());
-                        }
-                    }
-                    // Replay the cached self-contained IDR every 1.5s with a fresh monotonic PTS
-                    // (no duplicate avcC, no Shizuku capture, no MediaCodec re-encode).
-                    if last_idr_replay.elapsed() >= STANDBY_IDR_REPLAY_INTERVAL {
-                        if let Some(idr) = cached_idr.as_deref() {
-                            if selection_changed(&rx.borrow()) {
-                                break rx.borrow().clone();
-                            }
-                            let replay_check = |write: &mut dyn FnMut() -> io::Result<usize>| {
-                                if selection_changed(&rx.borrow()) { return None; }
-                                session.shutdown.while_running(|| {
-                                    session.control.while_session_live(|| {
-                                        if selection_changed(&rx.borrow()) { return None; }
-                                        Some(write())
-                                    })
-                                })??
-                            };
-                            match send_cached_standby_idr(sender, idr, &replay_check, Duration::from_millis(500),
-                                rx, selection_invalidates_allocation).await
-                            {
-                                Ok(true) => {
-                                    last_idr_replay = tokio::time::Instant::now();
-                                    standby_frames = standby_frames.saturating_add(1);
-                                }
-                                Ok(false) => {
-                                    if selection_changed(&rx.borrow()) {
-                                        break rx.borrow().clone();
-                                    }
-                                }
-                                Err(error) if error.get_ref().is_some_and(|cause| cause.is::<InstrumentFirstWriteTimeout>())
-                                    && selection_changed(&rx.borrow()) =>
-                                {
-                                    break rx.borrow().clone();
-                                }
-                                Err(error) => return Err(error.to_string()),
-                            }
-                        }
-                    }
+                match run_bmw_standby(
+                    session, rx, &source, sender, cached_idr.as_deref(), round, conn, trace,
+                    &mut bound_card, &mut standby_main, &mut standby_lease,
+                    &mut standby_frames, &mut standby_keepalives,
+                    map_status, &selection_changed, &selection_invalidates_allocation,
+                ).await? {
+                    Ok(request) => request,
+                    Err(reason) => return Ok(reason),
                 }
             } else {
                 match tokio::time::timeout(PROBE_SHOW_UI_WAIT, selection.wait_for(selection_changed)).await {
@@ -2579,12 +2523,24 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
         }
     };
     if !request.has_live_grant() { return Ok("receiver stopped selection before or after probe IDR"); }
+    // Keep the allocation and its cipher alive through the formal frame loop and, on BMW MGU-77,
+    // across post-stopUI standby so subsequent showUI revisions reuse the single type=111 stream
+    // without ever sending TEARDOWN + a second SETUP in the same RTSP session.
+    let probe_written = retirement.wrote_idr;
+    let delayed_first_deadline = ack_window(&request);
+    let original_first_deadline = request.first_idr_deadline(display);
+    let mut allocation = retired.take().map(|probe| probe.stream);
     let current_map = map_status();
-    let grant = request.grant.as_ref().ok_or("missing instrument grant")?;
+    let Some(grant) = request.grant.as_ref() else {
+        *retired = allocation.map(|stream| ProbeRetirement { stream, wrote_idr: probe_written });
+        return Err("missing instrument grant".into());
+    };
     let mut borrowed_at_show = false;
     if let Some(live_id) = active_main_connection(session, grant) {
         if display.bmw_instrument && live_id != standby_main {
             standby_main = live_id;
+            standby_lease = InstrumentMainLease::capture(session, live_id);
+        } else if display.bmw_instrument && standby_lease.is_none() {
             standby_lease = InstrumentMainLease::capture(session, live_id);
         }
     } else if display.bmw_instrument && grant.load(Ordering::Acquire) {
@@ -2602,42 +2558,340 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
         || (display.bmw_instrument && borrowed_at_show && grant.load(Ordering::Acquire));
     // A batched stop or display switch can be hidden by the latest watch value.
     if !origin.accepts_grant(&request) || !main_matches || !current_map.active || current_map.round != round {
+        *retired = allocation.map(|stream| ProbeRetirement { stream, wrote_idr: probe_written });
         return Ok("receiver showUI cannot reuse probe: selection, main stream or map source changed");
     }
-    // Keep the allocation and its cipher alive through the formal frame loop and its final TEARDOWN.
-    let probe_written = retirement.wrote_idr;
     // The control reader can register showUI just after the socket completes the
     // probe write. Coalesce that handoff without delaying either path, unless the
-    // BMW probe already entered standby or main screen is borrowed at showUI.
+    // BMW probe already entered standby or main screen is currently borrowed.
     let standby_reused = display.bmw_instrument && probe_written
         && (standby_frames > 0 || standby_keepalives > 0 || borrowed_at_show);
     let overlap = written_probe.filter(|frame|
         !standby_reused && request.grant_since.is_some_and(|at| at <= frame.completed_at + PROBE_HANDOFF_GRACE));
-    let delayed_first_deadline = ack_window(&request);
     if standby_reused {
-        crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} showUI after standby (frames={standby_frames}, keepAlives={standby_keepalives}, borrowed={borrowed_at_show}); reusing type111 connection={conn} without duplicate avcC"));
+        crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} showUI revision={} after standby (frames={standby_frames}, keepAlives={standby_keepalives}, borrowed={borrowed_at_show}); reusing type111 connection={conn} without duplicate avcC",
+            request.show_revision));
     }
-    let mut allocation = retired.take().map(|probe| probe.stream);
-    let original_first_deadline = request.first_idr_deadline(display);
-    let first_deadline = if standby_reused { None } else { delayed_first_deadline.or(original_first_deadline) };
+    let first_deadline = if standby_reused {
+        None
+    } else {
+        delayed_first_deadline.or(original_first_deadline)
+    };
     if delayed_first_deadline.is_some() && !standby_reused {
         crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} late SETUP confirmed; using the same type111 first-frame window connection={conn} revision={}",
             request.show_revision));
     }
     crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{trace} showUI revision={} reusing type111 connection={conn} canvas={}x{} fps={} map_round={round} card={} pre_show_idr={probe_written}",
-        request.show_revision, display.width, display.height, display.encoder_fps, status.card));
-    let result = stream(display, session, rx, grant, standby_main, source, round,
+        request.show_revision, display.width, display.height, display.encoder_fps, bound_card));
+    let result = stream(display, session, rx, grant, standby_main, source.clone(), round,
         request.show_revision,
-        StreamStart::Probe { card: bound_card, overlap, standby_reused, standby_lease, borrowed_at_show },
-        first_deadline, map_status, &mut allocation).await;
+        StreamStart::Probe { card: bound_card, overlap, standby_reused, standby_lease: standby_lease.clone(), borrowed_at_show },
+        first_deadline, map_status, &mut allocation, Some(&mut cached_idr)).await;
+    let wrote_idr = probe_written || request.first_idr_written.load(Ordering::Acquire);
+    if let Err(error) = result {
+        *retired = allocation.map(|mut stream| {
+            stream.recover_after_timeout = delayed_first_deadline.is_some() && !wrote_idr &&
+                !before_first_idr_deadline(original_first_deadline);
+            ProbeRetirement { stream, wrote_idr }
+        });
+        return Err(error.detail().to_owned());
+    }
+    if !display.bmw_instrument || !wrote_idr || !session.session_is_live() {
+        *retired = allocation.map(|mut stream| {
+            stream.recover_after_timeout = delayed_first_deadline.is_some() && !wrote_idr &&
+                !before_first_idr_deadline(original_first_deadline);
+            ProbeRetirement { stream, wrote_idr }
+        });
+        return Ok("reused type111 output ended");
+    }
+    let mut served_revision = request.show_revision;
+    let hold_res = hold_and_reuse_bmw_stream(
+        display, origin.display_index, session, rx, &source, round,
+        &mut served_revision, &mut bound_card, &mut standby_main,
+        &mut standby_lease, &mut standby_frames, &mut standby_keepalives,
+        &mut cached_idr, &mut allocation, map_status,
+    ).await;
     *retired = allocation.map(|mut stream| {
-        let wrote_idr = probe_written || request.first_idr_written.load(Ordering::Acquire);
-        stream.recover_after_timeout = delayed_first_deadline.is_some() && !wrote_idr &&
-            !before_first_idr_deadline(original_first_deadline);
+        stream.recover_after_timeout = false;
         ProbeRetirement { stream, wrote_idr }
     });
-    result.map_err(|error| error.detail().to_owned())?;
-    Ok("reused type111 output ended")
+    hold_res
+}
+
+/// BMW MGU-77 post-`stopUI` standby and multi-switch reuse loop.
+///
+/// Shared by both `probe_instrument_first_frame` (car booted on Music) and `run()`'s
+/// `StreamStart::Setup` path (car booted on Cluster Map / `showUI` before probe or no suggestUrl).
+/// After `stopUI` ends `stream()`, clears the revoked ownership gate and holds the exact
+/// same `type=111` TCP connection in low-power cached-IDR standby (`1.02s` keepAlive +
+/// `~2s` cached IDR, zero Shizuku capture or MediaCodec encode), seamlessly reusing it on
+/// every subsequent `showUI revision=2, 3, ...` without ever sending `TEARDOWN` + a second
+/// `SETUP` in the same RTSP session. If BMW itself closes TCP (write error) or the
+/// session/round ends, returns cleanly so the caller runs `TEARDOWN` and lets the outer
+/// loop rebuild if needed.
+#[allow(clippy::too_many_arguments)]
+async fn hold_and_reuse_bmw_stream(
+    display: &Display,
+    display_index: usize,
+    session: &ScreenSession,
+    rx: &watch::Receiver<Request>,
+    source: &Arc<impl MapSource + 'static>,
+    round: u64,
+    served_revision: &mut u64,
+    bound_card: &mut u64,
+    standby_main: &mut u64,
+    standby_lease: &mut Option<InstrumentMainLease>,
+    standby_frames: &mut u64,
+    standby_keepalives: &mut u64,
+    cached_idr: &mut Option<Vec<u8>>,
+    allocation: &mut Option<RetiredStream>,
+    map_status: fn() -> MapStatus,
+) -> Result<&'static str, String> {
+    let trace = session.control.trace_id();
+    loop {
+        if !session.session_is_live() {
+            return Ok("reused type111 output ended");
+        }
+        if let Some(live_id) = current_main_connection(session) {
+            *standby_main = live_id;
+            *standby_lease = InstrumentMainLease::capture(session, live_id);
+        }
+        let after = rx.borrow().clone();
+        let next_request = if after.has_live_grant()
+            && after.display_index == Some(display_index)
+            && after.show_revision > *served_revision
+        {
+            after
+        } else if after.has_live_grant() || map_status().round != round {
+            return Ok("reused type111 output ended");
+        } else {
+            let Some(conn) = allocation.as_ref().map(|s| s.connection) else {
+                return Ok("reused type111 output ended without allocation");
+            };
+            let Some(sender) = allocation.as_mut().and_then(|s| s.sender_until_teardown.as_deref_mut()) else {
+                return Ok("reused type111 output ended without live sender");
+            };
+            // Revoked grant from the ended stream() would otherwise block cached-IDR writes in standby.
+            sender.clear_ownership();
+            crate::emit_log(&format!(
+                "CLUSTER-PROBE: RTSP#{trace} BMW stopUI received after revision={}; holding type111 connection={conn} in low-power standby instead of TEARDOWN",
+                *served_revision
+            ));
+            let mut standby_selection = after.selection;
+            loop {
+                let sel_baseline = standby_selection;
+                // showUI updates show_revision/grant without incrementing selection; stopUI increments selection.
+                let next_changed = |r: &Request| r.has_live_grant() || r.selection != sel_baseline;
+                let next_invalidates = |r: &Request| {
+                    (r.has_live_grant() && r.display_index != Some(display_index))
+                        || (r.selection != sel_baseline
+                            && !(r.has_live_grant() && r.display_index == Some(display_index)))
+                };
+                match run_bmw_standby(
+                    session, rx, source, sender, cached_idr.as_deref(), round, conn, trace,
+                    bound_card, standby_main, standby_lease,
+                    standby_frames, standby_keepalives,
+                    map_status, next_changed, next_invalidates,
+                ).await {
+                    Ok(Ok(next)) if next.has_live_grant() && next.display_index == Some(display_index) => break next,
+                    Ok(Ok(next)) if !next.has_live_grant() => {
+                        standby_selection = next.selection;
+                        continue;
+                    }
+                    Ok(Ok(_)) => return Ok("receiver switched display during BMW post-stopUI standby"),
+                    Ok(Err(reason)) => return Ok(reason),
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        let Some(grant) = next_request.grant.as_ref() else {
+            return Err("missing instrument grant".into());
+        };
+        let mut borrowed_at_show = false;
+        if let Some(live_id) = active_main_connection(session, grant) {
+            if live_id != *standby_main {
+                *standby_main = live_id;
+                *standby_lease = InstrumentMainLease::capture(session, live_id);
+            } else if standby_lease.is_none() {
+                *standby_lease = InstrumentMainLease::capture(session, live_id);
+            }
+        } else if grant.load(Ordering::Acquire) {
+            match standby_lease.as_mut().and_then(|lease| lease.after_borrow(session)) {
+                Some(Some(new_id)) => {
+                    *standby_main = new_id;
+                }
+                Some(None) => {
+                    borrowed_at_show = true;
+                }
+                None => {}
+            }
+        }
+        let current_map = map_status();
+        let main_matches = active_main_connection(session, grant) == Some(*standby_main)
+            || (borrowed_at_show && grant.load(Ordering::Acquire));
+        if !next_request.has_live_grant()
+            || next_request.display_index != Some(display_index)
+            || !main_matches
+            || !current_map.active
+            || current_map.round != round
+        {
+            return Ok("receiver showUI cannot reuse post-stopUI standby: selection, main stream or map source changed");
+        }
+        let conn = allocation.as_ref().map(|s| s.connection).unwrap_or(0);
+        crate::emit_log(&format!(
+            "CLUSTER-PROBE: RTSP#{trace} showUI revision={} after post-stopUI standby (frames={}, keepAlives={}, borrowed={borrowed_at_show}); reusing type111 connection={conn} without duplicate avcC",
+            next_request.show_revision, *standby_frames, *standby_keepalives
+        ));
+        if let Err(error) = stream(
+            display, session, rx, grant, *standby_main, source.clone(), round,
+            next_request.show_revision,
+            StreamStart::Probe {
+                card: *bound_card,
+                overlap: None,
+                standby_reused: true,
+                standby_lease: standby_lease.clone(),
+                borrowed_at_show,
+            },
+            None, map_status, allocation, Some(cached_idr),
+        ).await {
+            return Err(error.detail().to_owned());
+        }
+        *served_revision = next_request.show_revision;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_bmw_standby(
+    session: &ScreenSession,
+    rx: &watch::Receiver<Request>,
+    source: &Arc<impl MapSource>,
+    sender: &mut ScreenSender,
+    cached_idr: Option<&[u8]>,
+    round: u64,
+    conn: i64,
+    trace: u64,
+    bound_card: &mut u64,
+    standby_main: &mut u64,
+    standby_lease: &mut Option<InstrumentMainLease>,
+    standby_frames: &mut u64,
+    standby_keepalives: &mut u64,
+    map_status: fn() -> MapStatus,
+    selection_changed: impl Fn(&Request) -> bool + Sync,
+    selection_invalidates_allocation: impl Fn(&Request) -> bool + Sync,
+) -> Result<Result<Request, &'static str>, String> {
+    // Keep BMW MGU-77's type=111 allocation continuously alive with fixed ~1.02s keepAlive and
+    // low-power cached IDR replay (every 2 keepAlive ticks ≈ 2s, zero Shizuku capture or MediaCodec
+    // encode during standby). Never unilaterally TEARDOWN type=111 on screen=2/1 or screen=2/2
+    // before session end (MGU-77 ICDisplay stays black on subsequent showUI after TEARDOWN).
+    const STANDBY_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1020);
+    const STANDBY_IDR_REPLAY_INTERVAL: Duration = Duration::from_millis(1500);
+    set_cluster_stream_state(session, "STANDBY");
+    let mut selection = rx.clone();
+    let mut standby_tick = tokio::time::interval(STANDBY_KEEPALIVE_INTERVAL);
+    standby_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    standby_tick.tick().await;
+    let mut last_idr_replay = tokio::time::Instant::now();
+    let mut map_inactive_since: Option<tokio::time::Instant> = None;
+    loop {
+        let wake = tokio::select! {
+            biased;
+            res = selection.wait_for(&selection_changed) => match res {
+                Ok(request) => Some(Ok(request.clone())),
+                Err(_) => Some(Err("session closed after IDR")),
+            },
+            _ = wait_for_instrument_session_end(session) => {
+                Some(Err("session ended while awaiting showUI"))
+            }
+            _ = standby_tick.tick() => None,
+        };
+        if let Some(done) = wake {
+            return Ok(done);
+        }
+        // Track main screen returns across both temporary borrows (screen=2/1) and permanent
+        // takes/re-acquisitions (screen=2/2 -> untake) without sending unilateral TEARDOWN.
+        if let Some(live_id) = current_main_connection(session) {
+            if live_id != *standby_main {
+                *standby_main = live_id;
+                *standby_lease = InstrumentMainLease::capture(session, live_id);
+                crate::emit_log(&format!(
+                    "CLUSTER-PROBE: RTSP#{trace} standby main updated connection={conn} main={live_id}"
+                ));
+            } else if standby_lease.is_none() {
+                *standby_lease = InstrumentMainLease::capture(session, live_id);
+            }
+        } else if let Some(Some(new_id)) = standby_lease.as_mut().and_then(|lease| lease.after_borrow(session)) {
+            *standby_main = new_id;
+            crate::emit_log(&format!(
+                "CLUSTER-PROBE: RTSP#{trace} standby main returned connection={conn} main={new_id}"
+            ));
+        }
+        let live_map = map_status();
+        if live_map.round != round {
+            return Ok(Err("map round changed while awaiting showUI"));
+        }
+        if !live_map.active {
+            let since = *map_inactive_since.get_or_insert_with(tokio::time::Instant::now);
+            if since.elapsed() >= BMW_MAP_REBIND_WINDOW {
+                return Ok(Err("map source stayed inactive while awaiting showUI"));
+            }
+        } else {
+            map_inactive_since = None;
+            if live_map.ready && live_map.card != 0 && live_map.card != *bound_card && source.rebind_card(live_map.card) {
+                *bound_card = live_map.card;
+            }
+        }
+        // Send keepAlive first on the crisp ~1.02s cadence.
+        let before_ka = sender.keep_alive_count();
+        match tokio::time::timeout(Duration::from_millis(1500), sender.maybe_send_keep_alive()).await {
+            Ok(Ok(())) => {
+                *standby_keepalives = standby_keepalives
+                    .saturating_add(sender.keep_alive_count().wrapping_sub(before_ka));
+            }
+            Ok(Err(err)) => {
+                return Err(format!("probe standby keepAlive failed: {err}"));
+            }
+            Err(_) => {
+                return Err("probe standby keepAlive timed out".into());
+            }
+        }
+        // Replay the cached self-contained IDR every 2 keepAlive ticks (~2s) with a fresh
+        // monotonic PTS (no duplicate avcC, no Shizuku capture, no MediaCodec re-encode).
+        if last_idr_replay.elapsed() >= STANDBY_IDR_REPLAY_INTERVAL {
+            if let Some(idr) = cached_idr {
+                if selection_changed(&rx.borrow()) {
+                    return Ok(Ok(rx.borrow().clone()));
+                }
+                let replay_check = |write: &mut dyn FnMut() -> io::Result<usize>| {
+                    if selection_changed(&rx.borrow()) { return None; }
+                    session.shutdown.while_running(|| {
+                        session.control.while_session_live(|| {
+                            if selection_changed(&rx.borrow()) { return None; }
+                            Some(write())
+                        })
+                    })??
+                };
+                match send_cached_standby_idr(sender, idr, &replay_check, Duration::from_millis(500),
+                    rx, &selection_invalidates_allocation).await
+                {
+                    Ok(true) => {
+                        last_idr_replay = tokio::time::Instant::now();
+                        *standby_frames = standby_frames.saturating_add(1);
+                    }
+                    Ok(false) => {
+                        if selection_changed(&rx.borrow()) {
+                            return Ok(Ok(rx.borrow().clone()));
+                        }
+                    }
+                    Err(error) if error.get_ref().is_some_and(|cause| cause.is::<InstrumentFirstWriteTimeout>())
+                        && selection_changed(&rx.borrow()) =>
+                    {
+                        return Ok(Ok(rx.borrow().clone()));
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+        }
+    }
 }
 
 struct ProbeSample {
@@ -2742,7 +2996,8 @@ async fn send_map_frame(source: &Arc<impl MapSource>, sender: &mut ScreenSender,
 async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver<Request>, grant: &Arc<AtomicBool>,
                 main_connection: u64, encoder: Arc<impl MapSource>, round: u64, show_revision: u64,
                 mut start: StreamStart, first_deadline: Option<Instant>, map_status: fn() -> MapStatus,
-                pending_cleanup: &mut Option<RetiredStream>) -> Result<(),StreamError> {
+                pending_cleanup: &mut Option<RetiredStream>,
+                mut cached_idr_out: Option<&mut Option<Vec<u8>>>) -> Result<(),StreamError> {
     let selected = |current: &Request| current.show_revision == show_revision &&
         current.grant.as_ref().is_some_and(|active| Arc::ptr_eq(active, grant) && active.load(Ordering::Acquire));
     let withdrawn = |current: &Request| !selected(current);
@@ -2953,6 +3208,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     last_written_options = Some(current.options_revision);
                     last_written_scene = Some(frame.scene);
                     first_idr_written.store(true, Ordering::Release);
+                    set_cluster_stream_state(session, "STREAMING");
                     current.map_options != Some(0)
                 } else {
                     false
@@ -3305,9 +3561,17 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     session.control.trace_id(), display.width, display.height, presentation.background));
                 first_written = true;
                 first_idr_written.store(true, Ordering::Release);
+                set_cluster_stream_state(session, "STREAMING");
             }
-            if frame.keyframe != written_keyframe && first_idr(&frame.bytes, display) {
-                written_keyframe = frame.keyframe;
+            if (cached_idr_out.is_some() || frame.keyframe != written_keyframe)
+                && first_idr(&frame.bytes, display)
+            {
+                if let Some(cache) = cached_idr_out.as_deref_mut() {
+                    *cache = Some(frame.bytes.clone());
+                }
+                if frame.keyframe != written_keyframe {
+                    written_keyframe = frame.keyframe;
+                }
             }
             if needs_idr && last_written_scene.is_some() {
                 crate::emit_log(&format!("{log_tag}: RTSP#{} refreshed type111 IDR connection={connection} canvas={}x{} card={} scene={scene} safe={:?} background={:?}",
@@ -5588,26 +5852,31 @@ mod tests {
             ("type", Value::int(111)), ("uuid", Value::str(BMW_IC_UUID)),
             ("dataPort", Value::int(i64::from(video.local_addr().unwrap().port()))),
         ])]))]));
-        for _ in 0..2 {
-            assert!(commands.handle("showUI", &command(BMW_IC_UUID, MAP_URL)));
-            let setup = read(&mut f.car).await;
-            assert!(setup.first_line.starts_with("SETUP "));
-            reply(&mut f.car, &setup, 200, &allocated).await;
-            let (mut socket, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
-            for opcode in [1, 0] {
-                let mut header = [0; 128];
-                timeout(Duration::from_secs(2), socket.read_exact(&mut header)).await.unwrap().unwrap();
-                assert_eq!(header[4], opcode);
-                let mut body = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
-                timeout(Duration::from_secs(2), socket.read_exact(&mut body)).await.unwrap().unwrap();
-            }
-            assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
-            let teardown = read(&mut f.car).await;
-            assert!(teardown.first_line.starts_with("TEARDOWN "));
-            reply(&mut f.car, &teardown, 200, &[]).await;
-            assert_eq!(timeout(Duration::from_secs(2), socket.read(&mut [0])).await.unwrap().unwrap(), 0);
-            assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err());
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, MAP_URL)));
+        let setup = read(&mut f.car).await;
+        assert!(setup.first_line.starts_with("SETUP "));
+        reply(&mut f.car, &setup, 200, &allocated).await;
+        let (mut socket, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+        for opcode in [1, 0] {
+            let (header, _) = timeout(Duration::from_secs(2), read_instrument_packet(&mut socket)).await.unwrap();
+            assert_eq!(header[4], opcode);
         }
+        // BMW stopUI holds the single type=111 TCP connection in standby without TEARDOWN,
+        // and the next showUI reuses the exact same socket without a second SETUP or duplicate avcC.
+        assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
+        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(),
+            "BMW post-showUI stopUI must hold standby without TEARDOWN");
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, MAP_URL)));
+        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(),
+            "second BMW showUI must reuse the held type=111 stream without a second SETUP");
+        let resumed = loop {
+            let pkt = timeout(Duration::from_secs(3), read_instrument_packet(&mut socket)).await.unwrap();
+            assert_ne!(pkt.0[4], 1, "reused BMW stream must not emit duplicate avcC");
+            if matches!(pkt.0[4], 2 | 5) { continue; }
+            break pkt;
+        };
+        assert_eq!(resumed.0[4], 0);
+        f.session.shutdown.request(false);
         drop(commands);
         workers.pop().unwrap().await.unwrap();
     }
@@ -6028,10 +6297,9 @@ mod tests {
             if hdr[4] == 0 { break; }
         }
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
-        let td = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert!(td.first_line.starts_with("TEARDOWN "));
-        reply(&mut f.car, &td, 200, &[]).await;
-        let _ = timeout(Duration::from_secs(1), peer1.read(&mut [0])).await;
+        assert!(timeout(Duration::from_millis(120), f.car.read_u8()).await.is_err(),
+            "post-showUI stopUI on BMW must hold standby instead of sending TEARDOWN");
+        f.session.shutdown.request(false);
         drop(commands);
         workers.pop().unwrap().await.unwrap();
     }
@@ -6113,10 +6381,9 @@ mod tests {
         assert!(timeout(Duration::from_millis(120), f.car.read_u8()).await.is_err(),
             "cruising showUI must reuse held standby stream without second SETUP");
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
-        let td = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert!(td.first_line.starts_with("TEARDOWN "));
-        reply(&mut f.car, &td, 200, &[]).await;
-        let _ = timeout(Duration::from_secs(1), peer1.read(&mut [0])).await;
+        assert!(timeout(Duration::from_millis(120), f.car.read_u8()).await.is_err(),
+            "post-showUI stopUI on BMW must hold standby instead of sending TEARDOWN");
+        f.session.shutdown.request(false);
         drop(commands);
         for worker in workers { worker.await.unwrap(); }
     }
@@ -6174,10 +6441,9 @@ mod tests {
             if hdr[4] == 0 { break; }
         }
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
-        let td = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert!(td.first_line.starts_with("TEARDOWN "));
-        reply(&mut f.car, &td, 200, &[]).await;
-        let _ = timeout(Duration::from_secs(1), peer.read(&mut [0])).await;
+        assert!(timeout(Duration::from_millis(120), f.car.read_u8()).await.is_err(),
+            "post-showUI stopUI during borrow must hold standby without TEARDOWN");
+        f.session.shutdown.request(false);
         drop(commands);
         for worker in workers { worker.await.unwrap(); }
     }
@@ -6186,6 +6452,16 @@ mod tests {
     async fn bmw_probe_standby_reuses_stream_with_live_idr_and_no_duplicate_avcc() {
         use crate::screen_resource::tests::{read, reply};
         use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+
+        static LIVE_SAMPLES: AtomicUsize = AtomicUsize::new(0);
+        LIVE_SAMPLES.store(0, Ordering::SeqCst);
+        struct CountingFixtureMap;
+        impl MapSource for CountingFixtureMap {
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> {
+                LIVE_SAMPLES.fetch_add(1, Ordering::SeqCst);
+                Some(SAMPLE.to_vec())
+            }
+        }
 
         let (mut f, info, _main, _main_peer) =
             fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
@@ -6198,7 +6474,7 @@ mod tests {
         let mut workers = Vec::new();
         let commands = Commands::with_source(
             &info, &accepted_alt_screen(), f.session.clone(),
-            &mut workers, |_| true, |_, _, _| Some(FixtureMap), ready_map,
+            &mut workers, |_| true, |_, _, _| Some(CountingFixtureMap), ready_map,
         );
         let hint = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
         assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
@@ -6257,13 +6533,229 @@ mod tests {
         let plain2 = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(nonce), &body2, &idr2)
             .expect("reused standby cipher must stay synchronized after standby IDRs and keepAlives");
         assert_eq!(plain2[4] & 31, 5, "resumed frame must be an IDR slice");
+        nonce += 1;
 
-        // Clean stopUI retires the reused stream.
+        // Driver switches away from Map (stopUI): BMW MUST hold the exact same type=111 TCP
+        // connection in low-power standby with NO TEARDOWN and ZERO live capture/encode.
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
-        let td = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(),
+            "BMW post-showUI stopUI must hold standby without TEARDOWN");
+        let mut saw_post_stop_ka = false;
+        let mut saw_post_stop_idr = false;
+        let mut samples_in_standby = None;
+        while !saw_post_stop_ka || !saw_post_stop_idr {
+            let (hdr, body) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await
+                .expect("post-stopUI standby must keep emitting keepAlive + cached IDR");
+            assert_ne!(hdr[4], 1, "post-stopUI standby must not emit duplicate avcC");
+            if hdr[4] == 0 {
+                let plain = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(nonce), &body, &hdr)
+                    .expect("post-stopUI standby cipher must stay synchronized");
+                assert_eq!(plain[4] & 31, 5);
+                nonce += 1;
+                saw_post_stop_idr = true;
+            } else {
+                assert!(matches!(hdr[4], 2 | 5));
+                saw_post_stop_ka = true;
+                samples_in_standby.get_or_insert_with(|| LIVE_SAMPLES.load(Ordering::SeqCst));
+            }
+            assert!(timeout(Duration::from_millis(40), f.car.read_u8()).await.is_err(),
+                "post-stopUI standby must not send TEARDOWN");
+        }
+        let samples_before_show2 = LIVE_SAMPLES.load(Ordering::SeqCst);
+        assert_eq!(Some(samples_before_show2), samples_in_standby,
+            "post-stopUI standby must replay cached IDR without invoking live MapSource::sample");
+        assert_eq!(f.session.params.pipeline.lock().cluster_stream_state, "STANDBY",
+            "post-stopUI standby must expose STANDBY cluster telemetry state");
+
+        // Driver switches BACK to Map (showUI #2): must exit standby, reuse the EXACT same TCP
+        // connection (NO second SETUP, NO duplicate avcC), and resume LIVE MapSource sampling!
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
+        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(),
+            "second showUI after stopUI must reuse held type111 without second SETUP");
+        let mut saw_live_after_show2 = false;
+        for _ in 0..8 {
+            let (hdr, body) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+            assert_ne!(hdr[4], 1, "second showUI reuse must not emit duplicate avcC");
+            if matches!(hdr[4], 2 | 5) { continue; }
+            assert_eq!(hdr[4], 0, "second showUI must emit fresh IDR");
+            let plain3 = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(nonce), &body, &hdr)
+                .expect("second showUI cipher must stay synchronized");
+            assert_eq!(plain3[4] & 31, 5, "second showUI frame must be an IDR slice");
+            nonce += 1;
+            if LIVE_SAMPLES.load(Ordering::SeqCst) > samples_before_show2 {
+                saw_live_after_show2 = true;
+                break;
+            }
+        }
+        assert!(saw_live_after_show2,
+            "second showUI must wake out of standby and resume LIVE MapSource::sample, not stay stuck on cached IDR");
+        assert_eq!(f.session.params.pipeline.lock().cluster_stream_state, "STREAMING",
+            "resumed live stream must expose STREAMING cluster telemetry state");
+
+        f.session.shutdown.request(false);
+        drop(commands);
+        for worker in workers { worker.await.unwrap(); }
+        assert_eq!(f.session.params.pipeline.lock().cluster_stream_state, "OFF",
+            "cluster worker exit must reset cluster telemetry state to OFF");
+    }
+
+    #[tokio::test]
+    async fn bmw_direct_setup_stop_ui_holds_standby_and_reuses_live_stream() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+
+        static DIRECT_SETUP_SAMPLES: AtomicUsize = AtomicUsize::new(0);
+        DIRECT_SETUP_SAMPLES.store(0, Ordering::SeqCst);
+        struct DirectSetupCounter;
+        impl MapSource for DirectSetupCounter {
+            fn sample(&self, _: Sample) -> Option<Vec<u8>> {
+                DIRECT_SETUP_SAMPLES.fetch_add(1, Ordering::SeqCst);
+                Some(SAMPLE.to_vec())
+            }
+        }
+
+        // BMW booted already on Cluster Map: showUI arrives immediately (StreamStart::Setup path,
+        // without pre-showUI probe). Must still hold low-power standby on stopUI and resume LIVE
+        // MapSource::sample on showUI #2 over the exact same type=111 TCP connection.
+        let (mut f, info, _main, _main_peer) =
+            fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+        f.session.params.pipeline.lock().control_ready = true;
+        let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let allocated = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(111)), ("uuid", Value::str(BMW_IC_UUID)),
+            ("dataPort", Value::int(video.local_addr().unwrap().port().into())),
+        ])]))]));
+        let mut workers = Vec::new();
+        let commands = Commands::with_source(
+            &info, &accepted_alt_screen(), f.session.clone(),
+            &mut workers, |_| true, |_, _, _| Some(DirectSetupCounter), ready_map,
+        );
+
+        let hint = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
+        reply(&mut f.car, &hint, 200, &[]).await;
+
+        let setup1 = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert!(setup1.first_line.starts_with("SETUP "));
+        let conn_id = setup_stream::select(&bplist::parse(&setup1.body).unwrap(), 111, false)
+            .unwrap().get("streamConnectionID").and_then(Value::as_int).unwrap();
+        reply(&mut f.car, &setup1, 200, &allocated).await;
+
+        let key = airplay::stream_key(f.session.shared.as_ref().unwrap(), conn_id as u64);
+        let (mut peer, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+        let (cfg1, _) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+        assert_eq!(cfg1[4], 1);
+        let (idr1, body1) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+        assert_eq!(idr1[4], 0);
+        let plain1 = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(0), &body1, &idr1).unwrap();
+        assert_eq!(plain1[4] & 31, 5);
+        let mut nonce = 1u64;
+
+        // Switch away to Fuel/Music (stopUI): must hold standby without TEARDOWN or live sampling.
+        assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
+        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(),
+            "direct StreamStart::Setup stopUI on BMW must hold standby without TEARDOWN");
+        let mut saw_ka = false;
+        let mut saw_cached = false;
+        let mut standby_samples = None;
+        while !saw_ka || !saw_cached {
+            let (hdr, body) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+            assert_ne!(hdr[4], 1, "post-stopUI standby must not emit duplicate avcC");
+            if hdr[4] == 0 {
+                let plain = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(nonce), &body, &hdr).unwrap();
+                assert_eq!(plain[4] & 31, 5);
+                nonce += 1;
+                saw_cached = true;
+            } else {
+                assert!(matches!(hdr[4], 2 | 5));
+                saw_ka = true;
+                standby_samples.get_or_insert_with(|| DIRECT_SETUP_SAMPLES.load(Ordering::SeqCst));
+            }
+        }
+        let samples_before_show2 = DIRECT_SETUP_SAMPLES.load(Ordering::SeqCst);
+        assert_eq!(Some(samples_before_show2), standby_samples,
+            "post-stopUI standby must replay cached IDR without invoking live MapSource::sample");
+
+        // Switch back to Map (showUI #2): must reuse TCP stream and resume LIVE sampling.
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
+        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(),
+            "showUI after direct-setup stopUI must reuse held stream without second SETUP");
+        let mut saw_live = false;
+        for _ in 0..8 {
+            let (hdr, body) = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer)).await.unwrap();
+            assert_ne!(hdr[4], 1, "reused stream must not emit duplicate avcC");
+            if matches!(hdr[4], 2 | 5) { continue; }
+            let plain = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(nonce), &body, &hdr).unwrap();
+            assert_eq!(plain[4] & 31, 5);
+            nonce += 1;
+            if DIRECT_SETUP_SAMPLES.load(Ordering::SeqCst) > samples_before_show2 {
+                saw_live = true;
+                break;
+            }
+        }
+        assert!(saw_live, "showUI after direct-setup stopUI must resume LIVE MapSource::sample");
+
+        f.session.shutdown.request(false);
+        drop(commands);
+        for worker in workers { worker.await.unwrap(); }
+    }
+
+    #[tokio::test]
+    async fn bmw_post_stop_ui_peer_close_falls_back_to_teardown_and_clean_rebuild() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{net::TcpListener, time::timeout};
+
+        let (mut f, info, _main, _main_peer) =
+            fixture_with_live_main_display(true, BMW_IC_UUID, Offer::BmwInstrument).await;
+        f.session.params.pipeline.lock().control_ready = true;
+        let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let allocated = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(111)), ("uuid", Value::str(BMW_IC_UUID)),
+            ("dataPort", Value::int(video.local_addr().unwrap().port().into())),
+        ])]))]));
+        let mut workers = Vec::new();
+        let commands = Commands::with_source(
+            &info, &accepted_alt_screen(), f.session.clone(),
+            &mut workers, |_| true, |_, _, _| Some(FixtureMap), ready_map,
+        );
+        // Car boots directly on Cluster Map (showUI beats probe -> StreamStart::Setup path).
+        let hint = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("suggestUI"));
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
+        reply(&mut f.car, &hint, 200, &[]).await;
+
+        let setup1 = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert!(setup1.first_line.starts_with("SETUP "));
+        reply(&mut f.car, &setup1, 200, &allocated).await;
+        let (mut peer1, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+        assert_eq!(timeout(Duration::from_secs(3), read_instrument_packet(&mut peer1)).await.unwrap().0[4], 1);
+        assert_eq!(timeout(Duration::from_secs(3), read_instrument_packet(&mut peer1)).await.unwrap().0[4], 0);
+
+        // stopUI enters post-stopUI standby; peer then closes TCP itself (e.g. car firmware reset).
+        assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
+        // Wait for at least one post-stopUI keepAlive so we know standby is active, then drop peer1.
+        let pkt = timeout(Duration::from_secs(3), read_instrument_packet(&mut peer1)).await.unwrap();
+        assert!(matches!(pkt.0[4], 0 | 2 | 5));
+        drop(peer1);
+
+        // Next standby write detects broken pipe -> falls back cleanly to TEARDOWN.
+        let td = timeout(Duration::from_secs(6), read(&mut f.car)).await
+            .expect("peer close during post-stopUI standby must trigger TEARDOWN cleanup");
         assert!(td.first_line.starts_with("TEARDOWN "));
         reply(&mut f.car, &td, 200, &[]).await;
-        assert_eq!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
+
+        // Subsequent showUI rebuilds cleanly via SETUP on a new TCP connection.
+        assert!(commands.handle("showUI", &command(BMW_IC_UUID, BMW_MAP_URL)));
+        let setup2 = timeout(Duration::from_secs(3), read(&mut f.car)).await
+            .expect("showUI after peer-closed TEARDOWN must rebuild via SETUP");
+        assert!(setup2.first_line.starts_with("SETUP "));
+        reply(&mut f.car, &setup2, 200, &allocated).await;
+        let (mut peer2, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+        assert_eq!(timeout(Duration::from_secs(3), read_instrument_packet(&mut peer2)).await.unwrap().0[4], 1);
+        assert_eq!(timeout(Duration::from_secs(3), read_instrument_packet(&mut peer2)).await.unwrap().0[4], 0);
+
+        f.session.shutdown.request(false);
         drop(commands);
         for worker in workers { worker.await.unwrap(); }
     }
@@ -6382,12 +6874,11 @@ mod tests {
         };
         assert_eq!(idr3[4], 0, "fresh IDR must follow same-card resume");
 
-        // Clean stopUI retires immediately.
+        // Post-showUI stopUI holds standby without TEARDOWN; session shutdown exits cleanly.
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
-        let td = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert!(td.first_line.starts_with("TEARDOWN "));
-        reply(&mut f.car, &td, 200, &[]).await;
-        assert_eq!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
+        assert!(timeout(Duration::from_millis(120), f.car.read_u8()).await.is_err(),
+            "post-showUI stopUI on BMW must hold standby without TEARDOWN");
+        f.session.shutdown.request(false);
         drop(commands);
         for worker in workers { worker.await.unwrap(); }
     }
@@ -6449,11 +6940,9 @@ mod tests {
         assert_eq!(idr2[4], 0, "fresh IDR must follow standby recovery");
 
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
-        let td = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
-        assert!(td.first_line.starts_with("TEARDOWN "));
-        reply(&mut f.car, &td, 200, &[]).await;
-        let mut drained = Vec::new();
-        timeout(Duration::from_secs(2), peer.read_to_end(&mut drained)).await.unwrap().unwrap();
+        assert!(timeout(Duration::from_millis(120), f.car.read_u8()).await.is_err(),
+            "post-showUI stopUI on BMW must hold standby without TEARDOWN");
+        f.session.shutdown.request(false);
         drop(commands);
         for worker in workers { worker.await.unwrap(); }
     }
@@ -6766,15 +7255,22 @@ mod tests {
                         ("borrowConstraint", Value::int(1000))]);
                 }
             }
-            let teardown = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
-            assert!(teardown.first_line.starts_with("TEARDOWN "));
-            assert_eq!(teardown.body, stream_body(BMW_IC_UUID, None));
-            reply(&mut f.car, &teardown, 200, &[]).await;
-            // Drain any in-flight video frame before EOF.
-            timeout(Duration::from_secs(2), async {
-                let mut buf = [0u8; 256];
-                while peer.read(&mut buf).await.unwrap() > 0 {}
-            }).await.unwrap();
+            if matches!(outcome, Outcome::PermanentTake) {
+                let teardown = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+                assert!(teardown.first_line.starts_with("TEARDOWN "));
+                assert_eq!(teardown.body, stream_body(BMW_IC_UUID, None));
+                reply(&mut f.car, &teardown, 200, &[]).await;
+                // Drain any in-flight video frame before EOF.
+                timeout(Duration::from_secs(2), async {
+                    let mut buf = [0u8; 256];
+                    while peer.read(&mut buf).await.unwrap() > 0 {}
+                }).await.unwrap();
+            } else {
+                // BMW stopUI holds standby without TEARDOWN so later showUI reuses the same stream.
+                assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(),
+                    "BMW stopUI must hold standby without TEARDOWN");
+                f.session.shutdown.request(false);
+            }
             drop(commands);
             workers.pop().unwrap().await.unwrap();
         }
@@ -6884,12 +7380,9 @@ mod tests {
             "first video packet after main return must be a real IDR (NAL type 5), got {:02x?}", &payload[..payload.len().min(8)]);
 
         assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
-        let teardown = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
-        reply(&mut f.car, &teardown, 200, &[]).await;
-        timeout(Duration::from_secs(2), async {
-            let mut buf = [0u8; 256];
-            while peer.read(&mut buf).await.unwrap() > 0 {}
-        }).await.unwrap();
+        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err(),
+            "BMW stopUI must hold standby without TEARDOWN");
+        f.session.shutdown.request(false);
         drop(commands);
         workers.pop().unwrap().await.unwrap();
     }

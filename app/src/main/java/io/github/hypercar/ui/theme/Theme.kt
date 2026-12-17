@@ -13,10 +13,8 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -61,18 +59,18 @@ private fun gradientsFor(p: AppPalette) = GradientSpecs(
     heroConnected = Brush.linearGradient(listOf(p.success, p.accent)),
     heroFailed = Brush.linearGradient(listOf(p.error, p.warning)),
     screenBase = Brush.verticalGradient(
-        if (p.dark) listOf(Color(0xFF0D1320), p.background, Color(0xFF070A10))
-        else listOf(Color(0xFFF4F7FC), p.background, Color(0xFFEAEEF6)),
+        if (p.dark) listOf(Color(0xFF050608), p.background, Color(0xFF040507))
+        else listOf(Color(0xFFF7F7F9), p.background, Color(0xFFECEEF2)),
     ),
 )
 
 private fun glassFor(p: AppPalette) = GlassSpecs(
-    panelTint = if (p.dark) Color(0xB8171F2E) else Color(0xE0FFFFFF),
-    strokeColor = if (p.dark) Color(0x28FFFFFF) else Color(0x160F172A),
+    panelTint = if (p.dark) Color(0xBC101217) else Color(0xE6FFFFFF),
+    strokeColor = if (p.dark) Color(0x24FFFFFF) else Color(0x140D0F14),
     strokeWidth = 0.75.dp,
     glowColor = p.accent,
     scrimColor = p.scrim,
-    cornerRadius = 24.dp,
+    cornerRadius = 22.dp,
 )
 
 val LocalGradients = staticCompositionLocalOf { gradientsFor(LightAppPalette) }
@@ -136,32 +134,7 @@ fun HyperCarTheme(
 @Composable
 fun HyperCarBackground(modifier: Modifier = Modifier) {
     val base = LocalGradients.current.screenBase
-    val p = LocalAppPalette.current
     Canvas(modifier = modifier.fillMaxSize()) {
         drawRect(base)
-        if (size.width <= 0f || size.height <= 0f) return@Canvas
-        if (p.dark) {
-            drawRect(Brush.radialGradient(
-                listOf(Color(0x281D5FD6), Color.Transparent),
-                center = Offset(size.width * 0.88f, size.height * 0.06f),
-                radius = (size.width * 0.85f).coerceAtLeast(1f),
-            ))
-            drawRect(Brush.radialGradient(
-                listOf(Color(0x20155E75), Color.Transparent),
-                center = Offset(size.width * 0.10f, size.height * 0.82f),
-                radius = (size.width * 0.90f).coerceAtLeast(1f),
-            ))
-        } else {
-            drawRect(Brush.radialGradient(
-                listOf(Color(0x45B7D4FF), Color.Transparent),
-                center = Offset(size.width * 0.86f, size.height * 0.08f),
-                radius = (size.width * 0.90f).coerceAtLeast(1f),
-            ))
-            drawRect(Brush.radialGradient(
-                listOf(Color(0x3AC2E5EE), Color.Transparent),
-                center = Offset(size.width * 0.12f, size.height * 0.78f),
-                radius = (size.width * 0.88f).coerceAtLeast(1f),
-            ))
-        }
     }
 }

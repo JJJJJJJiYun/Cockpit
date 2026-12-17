@@ -352,18 +352,29 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     }
     val backdropLayer = rememberGraphicsLayer()
     var backdropOriginInRoot by remember { mutableStateOf(Offset.Zero) }
-    val topBarClearance = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 58.dp
+    val topBarClearance = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 64.dp
     val navBarClearance = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 76.dp
-    val topTitle = if (current == AppTab.Home) "HyperCar" else stringResource(current.title)
-    val topDotColor = when (currentLink) {
-        is LinkState.Connected -> MintGreen
-        is LinkState.Negotiating -> ElectricCyan
-        is LinkState.Failed -> CoralError
-        is LinkState.Stopping -> AmberWarning
-        is LinkState.Idle -> TextSecondary
+    val topTitle = if (current == AppTab.Home) stringResource(R.string.app_name) else stringResource(current.title)
+    val connected24g = currentLink is LinkState.Connected && snapshot.wifiFrequencyMhz != null && snapshot.wifiFrequencyMhz < 5000
+    val topDotColor = when {
+        connected24g -> AmberWarning
+        currentLink is LinkState.Connected -> MintGreen
+        currentLink is LinkState.Negotiating -> ElectricCyan
+        currentLink is LinkState.Failed -> CoralError
+        currentLink is LinkState.Stopping -> AmberWarning
+        else -> TextSecondary
     }
     val topStatusText = when (currentLink) {
-        is LinkState.Connected -> currentLink.carName
+        is LinkState.Connected -> {
+            val band = snapshot.wifiFrequencyMhz?.let { freq ->
+                when {
+                    freq > 5925 -> "6GHz · "
+                    freq >= 5000 -> "5GHz · "
+                    else -> "2.4GHz · "
+                }
+            }.orEmpty()
+            "$band${currentLink.carName}"
+        }
         is LinkState.Negotiating -> stringResource(R.string.phone_negotiating)
         is LinkState.Failed -> stringResource(R.string.phone_connection_failed)
         is LinkState.Stopping -> stringResource(R.string.phone_disconnecting_status)
@@ -430,6 +441,14 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                                             }
                                         },
                                         onOpenShizukuSettings = { tabIndex = AppTab.Settings.ordinal },
+                                        onExportLogs = {
+                                            HyperCarRepo.exportLogs()
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                "正在导出日志…",
+                                                android.widget.Toast.LENGTH_SHORT,
+                                            ).show()
+                                        },
                                     )
 
                                     AppTab.Settings -> SettingsScreen(
