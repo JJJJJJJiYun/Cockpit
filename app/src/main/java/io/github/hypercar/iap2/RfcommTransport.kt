@@ -462,6 +462,14 @@ internal class RfcommConnections<S : Closeable> {
     @Synchronized fun register(socket: S): RfcommTransport<S> =
         RfcommTransport(socket, ::removePendingHandshake).also { awaitingHandshake.add(it) }
 
+    /** 存在已建会话、出站拨号中或已接受但尚未正式接入的 RFCOMM 通道时返回 true。 */
+    @Synchronized fun hasActiveOrAwaiting(): Boolean =
+        session.get() != null || pending.get() != null || awaitingHandshake.isNotEmpty()
+
+    /** 在持有 RFCOMM 监视器锁的情况下原子确认无活动/挂起连接并执行临界区动作（如递增监听代次）。 */
+    @Synchronized fun <R> runIfIdle(action: () -> R): R? =
+        if (hasActiveOrAwaiting()) null else action()
+
     @Synchronized private fun removePendingHandshake(owner: RfcommTransport<S>) {
         awaitingHandshake.remove(owner)
     }

@@ -135,20 +135,20 @@ class CarPlayCtrlAdvertiser internal constructor(
             recordLoss()
             proof?.revoke(network)
         }
-        if (proof != null) withdrawRevokedRegistration()
+        if (proof != null) withdrawRevokedRegistration("network-proof-revoked")
     }
 
     /** Publishes a radio observation against the first ACK byte without waiting for mDNS. */
-    internal fun observeNetworkProof(network: Network, invalidates: () -> Boolean) {
+    internal fun observeNetworkProof(network: Network, reason: String = "proof-invalidated", invalidates: () -> Boolean) {
         val proof = networkProof ?: return
         val gate = ackGate ?: return
         val revoked = gate.revokeIf({ invites.current?.network == network && invalidates() }) {
             proof.revokeObservation(network)
         }
-        if (revoked) withdrawRevokedRegistration()
+        if (revoked) withdrawRevokedRegistration(reason)
     }
 
-    internal fun changeProofReceiver(publish: () -> Unit) {
+    internal fun changeProofReceiver(reason: String = "receiver-changed", publish: () -> Unit) {
         val proof = networkProof
         receiverEpoch.change {
             ackGate?.revoke()
@@ -156,15 +156,15 @@ class CarPlayCtrlAdvertiser internal constructor(
                 if (proof == null) publish() else proof.changeReceiver(publish)
             } finally {
                 ackGate?.revoke()
-                withdrawRevokedRegistration()
+                withdrawRevokedRegistration(reason)
             }
         }
     }
 
-    private fun withdrawRevokedRegistration() =
+    private fun withdrawRevokedRegistration(reason: String) =
         enqueueCtrlRegistrationWithdrawal(invitationEffects, this, registration, shouldWithdraw = {
             registrationListener != null && (!proofIsCurrent(registrationProof) || !listenerCredentialsCurrent())
-        }, unregister = ::unregisterMdns)
+        }, unregister = { token -> unregisterMdns(token, reason) })
 
     private fun proofIsCurrent(ticket: CtrlNetworkProof.Ticket<Network>?): Boolean =
         networkProof?.isCurrent(ticket) != false
@@ -283,7 +283,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         if (receiverChanged) inboxReceiverTicket = receiverTicket
         invites.select(network, replace = networkProof != null, receiverChanged = receiverChanged)
         mdnsLocalAddresses = null
-        if (registrationListener != null) unregisterMdns()
+        if (registrationListener != null) unregisterMdns(reason = "network-change")
         registeredNetwork = null
         closeListener()
         if (previousPort != 0 && network != null && networkProof == null) {
@@ -331,7 +331,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         if (epoch.network != effectiveNetwork) return false
         if (inboxReceiverTicket != receiverTicket) {
             closeListener()
-            if (registrationListener != null) unregisterMdns()
+            if (registrationListener != null) unregisterMdns(reason = "receiver-ticket-changed")
             epoch = checkNotNull(invites.select(epoch.network, receiverChanged = true))
             inboxReceiverTicket = receiverTicket
         }
@@ -367,7 +367,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         }
         if (registrationListener != null) {
             logCtrl("$TAG: 更新 mDNS 注册 reason=${if (!same) "network/identity changed" else "registration/listener unavailable"} network=$effectiveNetwork port=$port")
-            unregisterMdns()
+            unregisterMdns(reason = if (!same) "identity-or-network-changed" else "listener-unavailable")
         }
         registeredSsid = ssid
         registeredNetwork = effectiveNetwork
@@ -484,13 +484,19 @@ class CarPlayCtrlAdvertiser internal constructor(
                     override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
                         synchronized(this@CarPlayCtrlAdvertiser) {
                             if (serverSocket !== socket || !listenerCredentialsCurrent() || !commitWithProof(proof)) {
-                                if (registrationListener === this) unregisterMdns(token)
-                                else runCatching { nsdManager.unregisterService(this) }
+                                if (registrationListener === this) unregisterMdns(token, "registered-proof-invalid")
+                                else {
+                                    logCtrl("CTRL-DIAG: NSD unregister-stale token=$token reason=registered-proof-invalid network=$registeredNetwork port=$port")
+                                    runCatching { nsdManager.unregisterService(this) }
+                                }
                                 return
                             }
                             if (!registration.registered(token)) {
                                 // 注销可能与系统注册完成交错；只清理过期 listener，不能撤销当前注册。
-                                if (registrationListener !== this) runCatching { nsdManager.unregisterService(this) }
+                                if (registrationListener !== this) {
+                                    logCtrl("CTRL-DIAG: NSD unregister-stale token=$token reason=stale-registration-callback network=$registeredNetwork port=$port")
+                                    runCatching { nsdManager.unregisterService(this) }
+                                }
                                 return
                             }
                             registeredAtMillis = SystemClock.uptimeMillis()
@@ -532,12 +538,12 @@ class CarPlayCtrlAdvertiser internal constructor(
             registeredMac = mac
             registeredName = name
             if (!listenerCredentialsCurrent() || !commitWithProof(proof)) {
-                unregisterMdns()
+                unregisterMdns(reason = "pre-register-proof-invalid")
                 return false
             }
             nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
             if (!proofIsCurrent(proof) || !listenerCredentialsCurrent()) {
-                unregisterMdns()
+                unregisterMdns(reason = "post-register-proof-invalid")
                 return false
             }
             registeredAtMillis = SystemClock.uptimeMillis()
@@ -556,9 +562,9 @@ class CarPlayCtrlAdvertiser internal constructor(
 
     /** 只注销 mDNS 注册（保留 socket 与 accept 线程，端口不变）。 */
     @Synchronized
-    private fun unregisterMdns(token: Long = registration.currentGeneration) {
+    private fun unregisterMdns(token: Long = registration.currentGeneration, reason: String = "unspecified") {
         if (!registration.invalidateIfCurrent(token)) return
-        logCtrl("CTRL-DIAG: NSD unregister token=$token network=$registeredNetwork port=$port")
+        logCtrl("CTRL-DIAG: NSD unregister token=$token reason=$reason network=$registeredNetwork port=$port")
         val previous = registrationListener
         registrationListener = null
         registrationProof = null
@@ -584,6 +590,7 @@ class CarPlayCtrlAdvertiser internal constructor(
                 continue
             }
             if (!receiverEpoch.isCurrent(receiverTicket) || ackGate != null && ackGate.generation() != acceptedCredentials) {
+                logCtrl("CTRL-TCP: reject-pre-count reason=stale-credentials network=${epoch.network} peer=${client.remoteSocketAddress}")
                 runCatching { client.close() }
                 break
             }
@@ -591,6 +598,7 @@ class CarPlayCtrlAdvertiser internal constructor(
                 CtrlNetworkProof.Connection { runCatching { client.close() } }.takeIf { admission.attach(proof, it) }
             }
             if (networkProof != null && attachment == null) {
+                logCtrl("CTRL-TCP: reject-pre-count reason=proof-revoked network=${epoch.network} peer=${client.remoteSocketAddress}")
                 runCatching { client.close() }
                 continue
             }
@@ -797,7 +805,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         mdnsObserver = null
         invites.select(null)
         mdnsLocalAddresses = null
-        unregisterMdns()
+        unregisterMdns(reason = "stop")
         registeredSsid = null
         registeredNetwork = null
         acceptThread?.interrupt()

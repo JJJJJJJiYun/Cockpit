@@ -289,6 +289,87 @@ internal class DiscoverabilityReservation {
     }
 }
 
+/**
+ * 管理系统弹窗批准的蓝牙可发现窗口定时租约（与 Shell 窗口隔离）。
+ * 蓝牙关闭或系统退出可发现扫描模式时，可立即取消定时器并释放租约，同时唤醒等待中的 watcher。
+ */
+internal class SystemDiscoverableLease(
+    private val reservation: DiscoverabilityReservation,
+    private val scope: CoroutineScope,
+    private val nowElapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
+) {
+    private val lock = Any()
+    private var activeJob: Job? = null
+
+    fun start(seconds: Int): Job {
+        val expiresAt = nowElapsedMs() + seconds * 1_000L
+        val timerJob = synchronized(lock) {
+            reservation.start()
+            activeJob?.cancel()
+            val created = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    delay((expiresAt - nowElapsedMs()).coerceAtLeast(0L))
+                } finally {
+                    val owned = synchronized(lock) {
+                        val isCurrent = activeJob === coroutineContext[Job]
+                        if (isCurrent) activeJob = null
+                        isCurrent
+                    }
+                    if (owned && reservation.phase == DiscoverabilityReservation.Phase.STARTED) {
+                        reservation.release(nowElapsedMs())
+                    }
+                }
+            }
+            activeJob = created
+            created
+        }
+        timerJob.start()
+        return timerJob
+    }
+
+    /** 仅失效当前系统可发现窗口；若当前持仓的是 Shell 窗口（activeJob == null），直接返回 false 不干扰。 */
+    fun invalidate(reason: String, log: ((String) -> Unit)? = null): Boolean {
+        val existing = synchronized(lock) {
+            val job = activeJob ?: return false
+            activeJob = null
+            if (reservation.phase == DiscoverabilityReservation.Phase.STARTED) {
+                reservation.release(nowElapsedMs())
+            }
+            job
+        }
+        existing.cancel()
+        log?.invoke("BT-DISCOVERY: 系统可发现窗口已提前失效（$reason）")
+        return true
+    }
+}
+
+/** 等待系统可发现窗口结束：窗口提前失效时立即退出，不再干等剩余秒数。 */
+internal suspend fun awaitSystemWindow(
+    seconds: Int,
+    timerJob: Job?,
+    keepOpen: () -> Boolean,
+    pollMs: Long = 250L,
+) {
+    if (seconds <= 0) return
+    if (timerJob == null) {
+        withTimeoutOrNull(seconds * 1_000L) {
+            while (keepOpen()) delay(pollMs)
+        }
+        return
+    }
+    val wake = Channel<Unit>(Channel.CONFLATED)
+    val handle = timerJob.invokeOnCompletion { wake.trySend(Unit) }
+    try {
+        withTimeoutOrNull(seconds * 1_000L) {
+            while (timerJob.isActive && keepOpen()) {
+                withTimeoutOrNull(pollMs) { wake.receive() }
+            }
+        }
+    } finally {
+        handle.dispose()
+    }
+}
+
 internal object ReconnectDiscoverability {
     internal fun automaticBmwPreparationKey(
         profileId: String, listening: Boolean, connectionAllowed: Boolean,
@@ -343,9 +424,41 @@ internal object ReconnectDiscoverability {
 
     private val reservation = DiscoverabilityReservation()
     private val windowScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val systemLease = SystemDiscoverableLease(reservation, windowScope)
     private val aclWake = Channel<Unit>(Channel.CONFLATED)
 
     fun wakeFromAcl() { aclWake.trySend(Unit) }
+
+    /** 蓝牙关闭或系统退出可发现扫描模式时立即结束系统可发现窗口，不再等待 120s 定时器到期（不影响 Shell 窗口）。 */
+    fun invalidateSystemWindow(reason: String, log: ((String) -> Unit)? = null) {
+        if (systemLease.invalidate(reason, log)) {
+            wakeFromAcl()
+        }
+    }
+
+    /** 用户在首页主动点击「允许车机搜索手机」时的人工兜底入口（绝不自动循环弹窗）。 */
+    suspend fun requestManualSystemWindow(
+        attempt: Long,
+        stillWaiting: () -> Boolean,
+        prompt: SystemDiscoverabilityPrompt,
+        log: (String) -> Unit,
+        durationSeconds: Int = BMW_SYSTEM_DISCOVERABLE_SECONDS,
+    ): Boolean {
+        if (!stillWaiting()) return false
+        if (!reservation.acquire()) {
+            log("BT-DISCOVERY: attempt=$attempt 手动重开跳过（当前已有进行中的可发现窗口或请求）")
+            return false
+        }
+        log("BT-DISCOVERY: attempt=$attempt 用户手动请求开启蓝牙可发现 ${durationSeconds}s")
+        return try {
+            (confirmReservedWindow(prompt, stillWaiting, log, durationSeconds = durationSeconds).seconds ?: 0) > 0
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            log("BT-DISCOVERY: 手动可发现确认失败：${error.message}")
+            false
+        }
+    }
 
     private val bmwInvitations = BmwInvitationDiscovery(reservation)
     val bmwInvitationOffer = bmwInvitations.offer
@@ -364,7 +477,7 @@ internal object ReconnectDiscoverability {
             log("BT-DISCOVERY: attempt=$attempt 前台请求短暂可发现，保持本轮邀请监听")
             try {
                 confirmReservedWindow(prompt, { job.isActive && stillEligible() }, log,
-                    durationSeconds = if (bmwReconnectRecovery) BMW_SYSTEM_DISCOVERABLE_SECONDS else DISCOVERABLE_WINDOW_SECONDS) != null
+                    durationSeconds = if (bmwReconnectRecovery) BMW_SYSTEM_DISCOVERABLE_SECONDS else DISCOVERABLE_WINDOW_SECONDS).seconds != null
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -374,12 +487,15 @@ internal object ReconnectDiscoverability {
         }
     }
 
+    private data class SystemWindowGrant(val seconds: Int?, val timerJob: Job?)
+
     /** Once the Activity accepts the request it owns the reservation through the system result. */
     private suspend fun confirmReservedWindow(
         prompt: SystemDiscoverabilityPrompt, stillWaiting: () -> Boolean, log: (String) -> Unit,
         durationSeconds: Int = DISCOVERABLE_WINDOW_SECONDS,
         onUnpresented: () -> Unit = {},
-    ): Int? {
+    ): SystemWindowGrant {
+        val timerJobRef = java.util.concurrent.atomic.AtomicReference<Job?>(null)
         val request = SystemDiscoverabilityRequest(onUnpresented, durationSeconds) { seconds ->
             when {
                 seconds == null -> {
@@ -391,15 +507,7 @@ internal object ReconnectDiscoverability {
                     log("BT-DISCOVERY: 未同意系统可发现请求，继续等待车机")
                 }
                 else -> {
-                    reservation.start()
-                    val expiresAt = SystemClock.elapsedRealtime() + seconds * 1_000L
-                    windowScope.launch {
-                        try {
-                            delay((expiresAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
-                        } finally {
-                            reservation.release(SystemClock.elapsedRealtime())
-                        }
-                    }
+                    timerJobRef.set(systemLease.start(seconds))
                     log("BT-DISCOVERY: 系统已允许蓝牙可发现 ${seconds}s，由系统到时关闭")
                 }
             }
@@ -409,7 +517,8 @@ internal object ReconnectDiscoverability {
         } finally {
             request.abandonIfUnowned()
         }
-        return request.await()
+        val grantedSeconds = request.await()
+        return SystemWindowGrant(grantedSeconds, timerJobRef.get())
     }
 
     @Synchronized
@@ -519,16 +628,17 @@ internal object ReconnectDiscoverability {
                     }
                     suspend fun confirmSystemWindow(shellFailed: Boolean) {
                         handedOff = true
-                        val seconds = confirmReservedWindow(checkNotNull(systemPrompt),
+                        val grant = confirmReservedWindow(checkNotNull(systemPrompt),
                             { canConfirm(shellFailed) }, log,
                             if (bmwReconnectRecovery) BMW_SYSTEM_DISCOVERABLE_SECONDS else DISCOVERABLE_WINDOW_SECONDS) {
                             foregroundUnavailable(shellFailed)
                         }
                         if (fromAcl) requestIssued.set(true)
+                        val seconds = grant.seconds
                         if (seconds != null && seconds > 0) {
-                            withTimeoutOrNull(seconds * 1_000L) {
-                                while (!sessionStarted() && (aclPreparation?.let(aclWindowStillCurrent) ?: preparationReady())) delay(250)
-                            }
+                            awaitSystemWindow(seconds, grant.timerJob, keepOpen = {
+                                !sessionStarted() && (aclPreparation?.let(aclWindowStillCurrent) ?: preparationReady())
+                            })
                         }
                     }
                     // Each failure branch leaves this window before the policy admits another edge.

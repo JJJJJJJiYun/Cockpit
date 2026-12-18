@@ -144,6 +144,10 @@ class Iap2Bluetooth internal constructor(
 
     @Volatile
     private var running = false
+    @Volatile
+    private var lastListenerFreshAtElapsedMs = 0L
+    @Volatile
+    private var lastRefreshTriggeredAtElapsedMs = 0L
 
     /** 当前会话占用的 socket（stop/notifyBluetoothLost 关它来打断阻塞读写）。 */
     private val rfcomm = RfcommConnections<BluetoothSocket>()
@@ -481,6 +485,15 @@ class Iap2Bluetooth internal constructor(
                     if (profile.allowOutboundIap2) "（自动：只尝试已配对且声明 iAP2 服务的设备）" else "（等车机发起，不操作其它已配对设备）"
                 },
         )
+        launchListenerLocked(adapter, myGeneration)
+        if (!profile.allowOutboundIap2) {
+            log("BT: 被动监听模式——保留系统蓝牙连接，不扫描、不出站拨号、不主动断开配置文件")
+        }
+        return true
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun launchListenerLocked(adapter: android.bluetooth.BluetoothAdapter, myGeneration: Long) {
         val lastErrorAt = mutableMapOf<RecoveringListener.FailureStage, Long>()
         var lastRegistrationAt: Long? = null
         val newListener = RecoveringListener(
@@ -496,6 +509,7 @@ class Iap2Bluetooth internal constructor(
             accept = { socket: BluetoothServerSocket -> socket.accept() },
             onRegistered = {
                 val now = SystemClock.elapsedRealtime()
+                lastListenerFreshAtElapsedMs = now
                 if (lastRegistrationAt == null || now - lastRegistrationAt!! >= 30_000) {
                     log("BT: SDP 监听已注册 bluetooth_id=$bluetoothId generation=$myGeneration " +
                         "uuid=$IPHONE_IAP2_UUID scope=local peer_sdp_eir=unverified")
@@ -529,10 +543,116 @@ class Iap2Bluetooth internal constructor(
                 clientThread = this
                 start()
             }
-        } else {
-            log("BT: 被动监听模式——保留系统蓝牙连接，不扫描、不出站拨号、不主动断开配置文件")
         }
-        return true
+    }
+
+    /**
+     * 原地软刷新 3 条蓝牙 SDP 监听（Wireless iAP + CarPlay Discovery/Phone 标记）。
+     * 必须在后台 IO 线程调用；绝不重置 [sessionStartCount]、不销毁 [Iap2SessionGate]，
+     * 且在存在任何活动、挂起入站（含 awaitingHandshake / legacyReplacement）或进行中的 BMW 拨号时安全拒绝。
+     */
+    @SuppressLint("MissingPermission")
+    fun refreshListener(
+        reason: String,
+        minAgeMs: Long = io.github.hypercar.bluetooth.BluetoothSdpRefreshPolicy.STALE_LISTENER_AGE_MS,
+        cooldownMs: Long = io.github.hypercar.bluetooth.BluetoothSdpRefreshPolicy.STALE_REFRESH_COOLDOWN_MS,
+        force: Boolean = false,
+        stillValid: () -> Boolean = { true },
+    ): io.github.hypercar.bluetooth.BluetoothSdpRefreshResult {
+        data class RefreshReservation(
+            val adapter: android.bluetooth.BluetoothAdapter,
+            val targetGeneration: Long,
+            val retiringWorker: AcceptWorker?,
+            val retiringClient: Thread?,
+            val ageMs: Long,
+        )
+        val result = io.github.hypercar.bluetooth.BluetoothSdpRefreshPolicy.executeTwoPhaseRefresh(
+            reserve = {
+                synchronized(this) {
+                    if (!running) {
+                        return@synchronized io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.REJECTED_NOT_RUNNING to null
+                    }
+                    if (!stillValid()) {
+                        return@synchronized io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.REJECTED_GUARD to null
+                    }
+                    if (!hasPermission()) {
+                        return@synchronized io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.REJECTED_BT_UNAVAILABLE to null
+                    }
+                    val adapter = adapterOrNull()?.takeIf { it.isEnabled }
+                        ?: return@synchronized io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.REJECTED_BT_UNAVAILABLE to null
+                    val now = SystemClock.elapsedRealtime()
+                    val bmwProbeInFlight = bmwProbe?.let {
+                        io.github.hypercar.bluetooth.BluetoothSdpRefreshPolicy.isBmwProbeInFlight(it.attempted, it.finished)
+                    } == true
+                    val hasLocalBlocking = isSessionActive ||
+                        acceptWorker == null ||
+                        inboundPreparation?.held != null ||
+                        cafeReservations.pending != null ||
+                        legacyReplacement != null ||
+                        bmwProbeInFlight ||
+                        activePrimaryInbound != null
+                    if (hasLocalBlocking) {
+                        return@synchronized io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.REJECTED_ACTIVE_SESSION to null
+                    }
+                    // 在同一临界区内同时持有 Iap2Bluetooth 锁与 rfcomm 锁，防止 acceptSocket 的
+                    // rfcomm.register() 穿插在“空闲检查”与“generation.incrementAndGet()”之间。
+                    rfcomm.runIfIdle {
+                        val decision = io.github.hypercar.bluetooth.BluetoothSdpRefreshPolicy.evaluate(
+                            running = running,
+                            hasBlockingSessionState = false,
+                            lastFreshAtElapsedMs = lastListenerFreshAtElapsedMs,
+                            lastRefreshAtElapsedMs = lastRefreshTriggeredAtElapsedMs,
+                            nowElapsedMs = now,
+                            minAgeMs = minAgeMs,
+                            cooldownMs = cooldownMs,
+                            force = force,
+                        )
+                        if (!decision.shouldRefresh) {
+                            return@runIfIdle decision.result to null
+                        }
+                        val targetGeneration = generation.incrementAndGet()
+                        lastRefreshTriggeredAtElapsedMs = now
+                        val retiringWorker = acceptWorker
+                        acceptWorker = null
+                        val retiringClient = clientThread
+                        clientThread = null
+                        io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.INITIATED to
+                            RefreshReservation(adapter, targetGeneration, retiringWorker, retiringClient, decision.ageMs)
+                    } ?: (io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.REJECTED_ACTIVE_SESSION to null)
+                }
+            },
+            closeAndSettle = { reservation ->
+                reservation.retiringWorker?.listener?.close()
+                reservation.retiringWorker?.thread?.interrupt()
+                reservation.retiringClient?.interrupt()
+                synchronized(markerLock) { closeMarkers() }
+                sleepQuietly(io.github.hypercar.bluetooth.BluetoothSdpRefreshPolicy.REBIND_SETTLE_DELAY_MS)
+            },
+            relaunch = { reservation ->
+                synchronized(this) {
+                    if (!running || generation.get() != reservation.targetGeneration) {
+                        return@synchronized io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.ABORTED_LIFECYCLE
+                    }
+                    targetRevision.incrementAndGet()
+                    iap2ServiceCache.clear()
+                    skippedNoService.clear()
+                    launchListenerLocked(reservation.adapter, reservation.targetGeneration)
+                    if (!stillValid()) {
+                        log("BT: 已恢复蓝牙 SDP 监听，但原触发守卫已失效（reason=$reason bluetooth_id=$bluetoothId " +
+                            "generation=${reservation.targetGeneration}）")
+                        return@synchronized io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.REJECTED_GUARD
+                    }
+                    log("BT: 已发起蓝牙 SDP 监听重建（reason=$reason ageMs=${reservation.ageMs} " +
+                        "bluetooth_id=$bluetoothId generation=${reservation.targetGeneration}）")
+                    io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.INITIATED
+                }
+            },
+        )
+        if (!result.initiated && (force || result != io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.REJECTED_STILL_FRESH)) {
+            log("BT-SDP-REFRESH: skipped reason=$reason result=${result.diagnosticReason} " +
+                "bluetooth_id=$bluetoothId generation=${generation.get()}")
+        }
+        return result
     }
 
     /**
@@ -543,6 +663,7 @@ class Iap2Bluetooth internal constructor(
         val worker = synchronized(this) {
             if (!running) return
             running = false
+            lastListenerFreshAtElapsedMs = 0L
             inboundPreparation?.let { cancelPreparedInbound(it.attempt) }
             sessions.setEnabled(false)
             generation.incrementAndGet()
@@ -1385,6 +1506,7 @@ class Iap2Bluetooth internal constructor(
             activePrimaryInbound = transport.takeIf { profileId == "bmw_id85" && tag == "BT-S" }
             rfcomm.admit(transport)
             sessionStarts.incrementAndGet()
+            lastListenerFreshAtElapsedMs = SystemClock.elapsedRealtime()
             sessionEndpoints = workerEndpoints
             val stamp = captureRfcommStamp(SystemClock.uptimeMillis())
             admitted = if (caffAttempt == 0L) stamp else stamp.copy(attempt = caffAttempt)
@@ -1531,6 +1653,7 @@ class Iap2Bluetooth internal constructor(
                     if (activePrimaryInbound === transport) activePrimaryInbound = null
                     if (activeCaffSocket === transport) activeCaffSocket = null
                     if (profileId == "bmw_id85") cafeReservations.exited(transport)
+                    lastListenerFreshAtElapsedMs = SystemClock.elapsedRealtime()
                 }
                 log("$tag 会话结束（RFCOMM 已关闭；监听与出站循环仍在运行）")
             }

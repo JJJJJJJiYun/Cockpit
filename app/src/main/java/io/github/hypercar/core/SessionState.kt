@@ -49,6 +49,22 @@ data class ReceiverPairingRecovery(val attempt: Long, val receiver: String?, val
     }
 }
 
+/** 闪断自愈告警卡的蓝牙 SDP 刷新来源状态。 */
+enum class BluetoothBounceRefreshState {
+    NONE,
+    AUTO_INITIATED,
+    MANUAL_INITIATED,
+}
+
+/** 车机蓝牙短时连续闪断自愈与防误删提醒。 */
+data class BluetoothBounceAlert(
+    val attempt: Long,
+    val peer: String,
+    val name: String,
+    val count: Int,
+    val refreshState: BluetoothBounceRefreshState = BluetoothBounceRefreshState.NONE,
+)
+
 /** UI 快照：Repo 每次变更推送给 Compose。 */
 data class SessionSnapshot(
     /** Connection attempt rendered by the UI; stop actions must target this exact attempt. */
@@ -83,6 +99,9 @@ data class SessionSnapshot(
     /** 最近日志（环形缓冲，供「诊断」页展示，无需 adb）。 */
     val recentLogs: List<String> = emptyList(),
     val receiverPairingRecovery: ReceiverPairingRecovery? = null,
+    val bluetoothBounceAlert: BluetoothBounceAlert? = null,
+    /** BMW 等待车机邀请/蓝牙配对期间允许用户在首页手动重开系统可发现窗口。 */
+    val manualDiscoverableEligible: Boolean = false,
     /** 最新一行的序号。清空或环形淘汰时不复用，重复文本也能独立定位。 */
     val lastLogId: Long = 0L,
 ) {

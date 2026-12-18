@@ -217,6 +217,7 @@ fun HomeScreen(
                         onExportLogs = onExportLogs,
                     )
                     ReceiverPairingRecoveryCard(snapshot, onStop)
+                    BluetoothBounceAlertCard(snapshot)
                     StatGrid(
                         snapshot = snapshot,
                         onOpenShizuku = onOpenShizukuSettings,
@@ -286,6 +287,7 @@ fun HomeScreen(
                     onExportLogs = onExportLogs,
                 )
                 ReceiverPairingRecoveryCard(snapshot, onStop)
+                BluetoothBounceAlertCard(snapshot)
                 StatGrid(
                     snapshot = snapshot,
                     onOpenShizuku = onOpenShizukuSettings,
@@ -355,6 +357,68 @@ private fun SetupSummaryStrip(expanded: Boolean, onToggle: () -> Unit) {
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary,
             )
+        }
+    }
+}
+
+@Composable
+private fun BluetoothBounceAlertCard(snapshot: SessionSnapshot) {
+    val alert = snapshot.bluetoothBounceAlert ?: return
+    if (alert.attempt != snapshot.connectionAttemptId || snapshot.link is LinkState.Connected) return
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var refreshing by remember(alert.attempt, alert.peer) { mutableStateOf(false) }
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = "车机蓝牙连续闪断（请勿删除配对）",
+            style = MaterialTheme.typography.titleMedium,
+            color = AmberWarning,
+        )
+        val detail = when (alert.refreshState) {
+            io.github.hypercar.core.BluetoothBounceRefreshState.AUTO_INITIATED ->
+                "已检测到「${alert.name}」短时反复断开（${alert.count} 次），已发起自动刷新蓝牙服务，请等待车机重连。若仍无效，请长按车机音量旋钮 30 秒重启车机，切勿直接删除设备配对。"
+            io.github.hypercar.core.BluetoothBounceRefreshState.MANUAL_INITIATED ->
+                "已检测到「${alert.name}」短时反复断开（${alert.count} 次），已发起手动刷新蓝牙服务，请在车机点击连接。若仍无效，请长按车机音量旋钮 30 秒重启车机，切勿直接删除设备配对。"
+            io.github.hypercar.core.BluetoothBounceRefreshState.NONE ->
+                "已检测到「${alert.name}」短时反复断开（${alert.count} 次），请点击下方刷新蓝牙服务；若仍无效请长按车机音量旋钮 30 秒重启车机，切勿直接删除设备配对。"
+        }
+        Text(
+            text = detail,
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CapsuleButton(
+                text = if (refreshing) "正在刷新…" else "手动刷新蓝牙通道",
+                onClick = {
+                    if (refreshing) return@CapsuleButton
+                    refreshing = true
+                    scope.launch {
+                        try {
+                            val msg = HyperCarRepo.manualRefreshBluetoothSdp(context, alert)
+                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                        } finally {
+                            refreshing = false
+                        }
+                    }
+                },
+                enabled = !refreshing,
+                modifier = Modifier.weight(1f),
+                filled = false,
+            )
+            TextButton(
+                onClick = { HyperCarRepo.dismissBluetoothBounceAlert() },
+                enabled = !refreshing,
+            ) {
+                Text("忽略", color = TextSecondary)
+            }
         }
     }
 }

@@ -173,23 +173,55 @@ internal object CarHotspotReconnect {
     class RestoreAttempt(private val autoAcl: AclTrigger?) {
         class Trigger(val receiver: String, val acl: AclTrigger.Edge?)
 
-        private var manualClaimed = false
+        private var activeManualTrigger: Trigger? = null
+        private var submittedManualTrigger: Trigger? = null
 
+        val isManualClaimed: Boolean
+            @Synchronized get() = autoAcl == null && (activeManualTrigger != null || submittedManualTrigger != null)
+
+        @Synchronized
         fun candidate(receiver: String?, now: Long): Trigger? {
             if (autoAcl != null) {
                 val target = receiver ?: autoAcl.currentReceiver(now)
                 return autoAcl.candidate(target, now)?.let { Trigger(it.receiver, it) }
             }
-            if (receiver == null || manualClaimed) return null
-            manualClaimed = true
-            return Trigger(receiver, null)
+            if (receiver == null || activeManualTrigger != null || submittedManualTrigger != null) return null
+            val created = Trigger(receiver, null)
+            activeManualTrigger = created
+            return created
+        }
+
+        /** 仅允许释放同一未提交手动候选；已提交或已被替换的旧候选不可释放。 */
+        @Synchronized
+        fun releaseUnsubmittedManual(trigger: Trigger): Boolean {
+            if (autoAcl != null || trigger.acl != null || submittedManualTrigger != null || activeManualTrigger !== trigger) {
+                return false
+            }
+            activeManualTrigger = null
+            return true
         }
 
         fun submit(trigger: Trigger, now: Long, request: () -> Unit = {}): Boolean {
             val acl = autoAcl
             if (acl != null) return trigger.acl?.let { acl.submit(it, now, request) } == true
-            request()
-            return true
+            val firstSubmission = synchronized(this) {
+                if (trigger.acl != null) return false
+                if (trigger !== activeManualTrigger && trigger !== submittedManualTrigger) return false
+                val first = submittedManualTrigger == null
+                if (first) submittedManualTrigger = trigger
+                first
+            }
+            try {
+                request()
+                return true
+            } catch (failure: Throwable) {
+                if (firstSubmission) {
+                    synchronized(this) {
+                        if (submittedManualTrigger === trigger) submittedManualTrigger = null
+                    }
+                }
+                throw failure
+            }
         }
     }
 

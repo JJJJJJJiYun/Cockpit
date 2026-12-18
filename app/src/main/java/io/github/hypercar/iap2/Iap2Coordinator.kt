@@ -244,6 +244,23 @@ class Iap2Coordinator(
 
     fun diagnosticSummary(): String = bluetooth?.diagnosticSummary() ?: "transport=not-created"
 
+    /** 原地软刷新 3 条蓝牙 SDP 监听（需在后台 IO 线程调用）。 */
+    fun refreshListener(
+        reason: String,
+        minAgeMs: Long = io.github.hypercar.bluetooth.BluetoothSdpRefreshPolicy.STALE_LISTENER_AGE_MS,
+        cooldownMs: Long = io.github.hypercar.bluetooth.BluetoothSdpRefreshPolicy.STALE_REFRESH_COOLDOWN_MS,
+        force: Boolean = false,
+        stillValid: () -> Boolean = { true },
+    ): io.github.hypercar.bluetooth.BluetoothSdpRefreshResult {
+        val bt = bluetooth
+        if (bt == null) {
+            val res = io.github.hypercar.bluetooth.BluetoothSdpRefreshResult.REJECTED_NOT_RUNNING
+            log("BT-SDP-REFRESH: skipped reason=$reason result=${res.diagnosticReason} transport=not-created")
+            return res
+        }
+        return bt.refreshListener(reason, minAgeMs, cooldownMs, force, stillValid)
+    }
+
     internal fun pollBmwProbe(probe: BmwCaffProbe, device: android.bluetooth.BluetoothDevice,
                              since: Long, ctrlReady: Boolean, targetAclOnline: (() -> Boolean?)?,
                              id6TargetCurrent: (() -> Boolean)?,

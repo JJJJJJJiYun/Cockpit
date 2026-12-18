@@ -121,8 +121,11 @@ internal class OppoQuickConnectGuard(
                 }
                 val errSuffix = if ((!outcome.ok || outcome.changed.size < targets.size) && outcome.errorSnippet.isNotEmpty())
                     " err=${outcome.errorSnippet}" else ""
+                val usvcFallbackSuffix = if (outcome.usvcFallbackNote.isNotEmpty())
+                    " usvc_fallback=[${outcome.usvcFallbackNote}]" else ""
                 log("CARPLUS-QC: attempt=$attempt 已确认暂停 ${outcome.changed.size}/${targets.size} 项 [$summary] " +
-                    "code=${outcome.exitCode} elapsedMs=$elapsedMs" +
+                    "code=${outcome.exitCode} elapsedMs=$elapsedMs channel=${outcome.channel}" +
+                    usvcFallbackSuffix +
                     (if (outcome.alreadyTarget.isNotEmpty()) "（已关闭=${outcome.alreadyTarget.size}，断连将自动开启）" else "") +
                     (if (plan.alreadyOffTargets.isNotEmpty()) "（另登记已关闭项断连开启=${plan.alreadyOffTargets.size}）" else "") +
                     (if (outcome.userThirdValue.isNotEmpty()) "（用户改写=${outcome.userThirdValue.size}）" else "") +
@@ -208,9 +211,10 @@ internal class OppoQuickConnectGuard(
         val probeMs = (System.nanoTime() - probeStartNs) / 1_000_000L
         var domesticMissDetail = ""
         val appStderr = appResult.err.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" | ").take(160)
+        val usvcFallbackSuffix = if (usvcNote.isNotEmpty()) " usvc_fallback=[$usvcNote]" else ""
         if (!appResult.ok) {
             val err = appStderr.ifEmpty { appResult.out.lineSequence().firstOrNull()?.trim().orEmpty().take(160) }
-            log("CARPLUS-QC: 国行开关探测失败 code=${appResult.code} elapsedMs=$probeMs" +
+            log("CARPLUS-QC: 国行开关探测失败 code=${appResult.code} elapsedMs=$probeMs channel=shell$usvcFallbackSuffix" +
                 if (err.isNotEmpty()) " err=$err" else "")
         } else {
             val lines = appResult.out.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
@@ -222,7 +226,9 @@ internal class OppoQuickConnectGuard(
                 val kv = domesticLine.substringAfter('/')
                 val key = kv.substringBefore('=')
                 val value = kv.substringAfter('=', "")
-                if (debug) log("CARPLUS-QC: 国行开关=$ns/$key=$value elapsedMs=$probeMs")
+                if (debug || usvcNote.isNotEmpty()) {
+                    log("CARPLUS-QC: 国行开关=$ns/$key=$value elapsedMs=$probeMs channel=shell$usvcFallbackSuffix")
+                }
                 if (isSafeKey(ns, key)) {
                     return if (isActiveSwitchValue(ns, key, value)) {
                         ProbePlan(activeTargets = listOf(SettingEntry(ns, key, value)), alreadyOffTargets = emptyList())
@@ -245,7 +251,9 @@ internal class OppoQuickConnectGuard(
                         if (errLines.isNotEmpty()) add("detail=${errLines.joinToString("; ").take(180)}")
                         if (appStderr.isNotEmpty()) add("err=$appStderr")
                     }.joinToString(" ")
-                    log("CARPLUS-QC: 国行开关探测异常 elapsedMs=$probeMs $detailParts")
+                    log("CARPLUS-QC: 国行开关探测异常 elapsedMs=$probeMs channel=shell$usvcFallbackSuffix $detailParts")
+                } else if (usvcNote.isNotEmpty() && usvcNote != "unbound") {
+                    log("CARPLUS-QC: 国行开关未命中，转海外/旧白名单探测 elapsedMs=$probeMs channel=shell$usvcFallbackSuffix")
                 }
                 domesticMissDetail = lines.filter { it.startsWith("miss:") }.joinToString("; ").take(160)
                     .ifEmpty {
@@ -271,7 +279,7 @@ internal class OppoQuickConnectGuard(
                 scanDynamicCandidates(ns, listedByNs[ns].orEmpty())
             }
             val domesticSuffix = if (domesticMissDetail.isNotEmpty()) " domestic=$domesticMissDetail" else ""
-            val usvcSuffix = if (usvcNote.isNotEmpty() && usvcNote != "unbound") " usvc=$usvcNote" else ""
+            val usvcSuffix = if (usvcNote.isNotEmpty()) " usvc_fallback=[$usvcNote]" else ""
             log("CARPLUS-QC: 候选=" + candidates.take(12).joinToString {
                 "${it.namespace}/${it.key}=${it.originalValue}"
             } + domesticSuffix + usvcSuffix)
@@ -312,8 +320,11 @@ internal class OppoQuickConnectGuard(
         val summary = entries.joinToString { "${it.namespace}/${it.key}->${it.originalValue}" }
         val errSuffix = if ((!outcome.ok || restored.size < entries.size) && outcome.errorSnippet.isNotEmpty())
             " err=${outcome.errorSnippet}" else ""
+        val usvcFallbackSuffix = if (outcome.usvcFallbackNote.isNotEmpty())
+            " usvc_fallback=[${outcome.usvcFallbackNote}]" else ""
         log("CARPLUS-QC: attempt=$attempt 已确认恢复 ${restored.size}/${entries.size} 项 [$summary]（$reason）" +
-            "code=${outcome.exitCode} elapsedMs=$elapsedMs" +
+            "code=${outcome.exitCode} elapsedMs=$elapsedMs channel=${outcome.channel}" +
+            usvcFallbackSuffix +
             (if (outcome.userThirdValue.isNotEmpty()) "，释放用户改写=${outcome.userThirdValue.size}" else "") +
             errSuffix)
         restored.size
@@ -331,6 +342,8 @@ internal class OppoQuickConnectGuard(
         val ok: Boolean = true,
         val exitCode: Int = 0,
         val errorSnippet: String = "",
+        val channel: String = "shell",
+        val usvcFallbackNote: String = "",
     )
 
     // Only literals from KNOWN_CANDIDATES and validated boolean values enter this script.
@@ -339,8 +352,11 @@ internal class OppoQuickConnectGuard(
     // - already:$i : already equalled `to` before our write (user/system already toggled it)
     // - third:$i   : read a third value belonging to the user; leave untouched and release ownership
     private suspend fun change(entries: List<SettingEntry>, restore: Boolean): ChangeOutcome {
+        var usvcFallbackNote = ""
         if (entries.isNotEmpty() && entries.all { appProviderAuthority(it.namespace) != null }) {
-            tryUserServiceChange(entries, restore)?.let { return it }
+            val (usvcOutcome, note) = tryUserServiceChange(entries, restore)
+            if (usvcOutcome != null) return usvcOutcome
+            usvcFallbackNote = note
         }
         val usesContentCall = entries.any { appProviderUri(it.namespace) != null }
         val bodyScript = entries.mapIndexed { index, entry ->
@@ -405,7 +421,11 @@ internal class OppoQuickConnectGuard(
         }
         val result = batch(script, shellSec = shellSec, execMs = execMs)
         val errSnippet = result.err.lineSequence().firstOrNull()?.trim().orEmpty().take(120)
-        if (!result.ok) return ChangeOutcome(emptySet(), emptySet(), emptySet(), ok = false, exitCode = result.code, errorSnippet = errSnippet)
+        if (!result.ok) return ChangeOutcome(
+            emptySet(), emptySet(), emptySet(),
+            ok = false, exitCode = result.code, errorSnippet = errSnippet,
+            channel = "shell", usvcFallbackNote = usvcFallbackNote,
+        )
         val receipts = result.out.lineSequence().toSet()
         return ChangeOutcome(
             changed = entries.filterIndexed { index, _ -> "changed:$index" in receipts || "ok:$index" in receipts }.toSet(),
@@ -414,16 +434,18 @@ internal class OppoQuickConnectGuard(
             ok = true,
             exitCode = result.code,
             errorSnippet = errSnippet,
+            channel = "shell",
+            usvcFallbackNote = usvcFallbackNote,
         )
     }
 
-    /** Fast `<30ms` UserService path for ColorOS domestic AppSettingsProvider; returns null to fall back to shell. */
-    private suspend fun tryUserServiceChange(entries: List<SettingEntry>, restore: Boolean): ChangeOutcome? {
+    /** Fast `<30ms` UserService path for ColorOS domestic AppSettingsProvider; returns null + fallback reason to fall back to shell. */
+    private suspend fun tryUserServiceChange(entries: List<SettingEntry>, restore: Boolean): Pair<ChangeOutcome?, String> {
         val changed = mutableSetOf<SettingEntry>()
         val already = mutableSetOf<SettingEntry>()
         for (entry in entries) {
             require(isSafeKey(entry.namespace, entry.key))
-            val authority = appProviderAuthority(entry.namespace) ?: return null
+            val authority = appProviderAuthority(entry.namespace) ?: return null to "unsupported_ns:${entry.namespace}"
             val off = requireNotNull(offValueFor(entry.namespace, entry.key, entry.originalValue))
             val from = if (restore) off else entry.originalValue
             val to = if (restore) entry.originalValue else off
@@ -431,23 +453,35 @@ internal class OppoQuickConnectGuard(
             val toNorm = if (isTruthySwitch(to)) "1" else "0"
             if (restore) {
                 val currentResp = userServiceGet(authority, entry.key)
-                val currentNorm = parseUserServiceValue(currentResp) ?: return null
+                val currentNorm = parseUserServiceValue(currentResp)
+                    ?: return null to "get:${currentResp.take(90)}"
                 when (currentNorm) {
                     toNorm -> already.add(entry)
                     fromNorm -> {
                         val putResp = userServicePut(authority, entry.key, toNorm)
-                        if (parseUserServiceValue(putResp) != toNorm) return null
+                        if (parseUserServiceValue(putResp) != toNorm) {
+                            return null to "put:${putResp.take(90)}"
+                        }
                         changed.add(entry)
                     }
-                    else -> return null
+                    else -> return null to "unexpected_val:$currentNorm"
                 }
             } else {
                 val putResp = userServicePut(authority, entry.key, toNorm)
-                if (parseUserServiceValue(putResp) != toNorm) return null
+                if (parseUserServiceValue(putResp) != toNorm) {
+                    return null to "put:${putResp.take(90)}"
+                }
                 changed.add(entry)
             }
         }
-        return ChangeOutcome(changed = changed, alreadyTarget = already, userThirdValue = emptySet(), ok = true, exitCode = 0)
+        return ChangeOutcome(
+            changed = changed,
+            alreadyTarget = already,
+            userThirdValue = emptySet(),
+            ok = true,
+            exitCode = 0,
+            channel = "usvc",
+        ) to ""
     }
 
     companion object {

@@ -444,7 +444,10 @@ private fun MainContent(
                                         snapshot = snapshot,
                                         onStart = onStart,
                                         onMakeDiscoverable = discoveryOffer?.takeIf { it.attempt == visibleConnectionAttempt }
-                                            ?.let { offer -> { offer.choose(systemPrompt) } },
+                                            ?.let { offer -> { offer.choose(systemPrompt) } }
+                                            ?: if (snapshot.link is LinkState.Negotiating && snapshot.manualDiscoverableEligible && visibleConnectionAttempt > 0L) {
+                                                { HyperCarRepo.requestManualDiscoverability(visibleConnectionAttempt, systemPrompt) }
+                                            } else null,
                                         onStop = { HyperCarRepo.disconnect(visibleConnectionAttempt) },
                                         onToggleAutoConnect = { HyperCarRepo.setAutoConnect(context, it) },
                                         onRequestDegradedPermission = {
