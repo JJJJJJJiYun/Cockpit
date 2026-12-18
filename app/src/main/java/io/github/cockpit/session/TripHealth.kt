@@ -186,7 +186,7 @@ object TripHealthFormatter {
 
     fun brokerLabel(brokerKind: String): String = when (brokerKind) {
         ShellBrokerKind.BuiltIn.name -> "内置引擎"
-        ShellBrokerKind.ExternalShizuku.name -> "外部 Shizuku"
+        "ExternalShizuku" -> "外部 Shizuku（历史）"
         else -> "未启用"
     }
 

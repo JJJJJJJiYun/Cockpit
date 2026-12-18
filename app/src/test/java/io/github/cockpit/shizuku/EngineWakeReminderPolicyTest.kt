@@ -63,7 +63,7 @@ class EngineWakeReminderPolicyTest {
     }
 
     @Test
-    fun tileStateRespectsAuthorizationAndUnauthorizedExternalShizuku() {
+    fun tileStateReflectsBuiltInReadinessBusyAndPairing() {
         val builtIn = EngineWakeReminderPolicy.resolveTileState(
             brokerKind = ShellBrokerKind.BuiltIn,
             isAuthorizedReady = true,
@@ -73,33 +73,15 @@ class EngineWakeReminderPolicyTest {
         assertEquals(EngineTileKind.ACTIVE, builtIn.kind)
         assertEquals("内置已就绪", builtIn.subtitle)
 
-        val externalGranted = EngineWakeReminderPolicy.resolveTileState(
-            brokerKind = ShellBrokerKind.ExternalShizuku,
-            isAuthorizedReady = true,
-            internalAdbPaired = false,
-            isBusy = false,
-        )
-        assertEquals(EngineTileKind.ACTIVE, externalGranted.kind)
-        assertEquals("Shizuku 已就绪", externalGranted.subtitle)
-
-        // 外部 Shizuku Binder 存活但未授权：绝不能误判为 ACTIVE
-        val externalNotGrantedUnpaired = EngineWakeReminderPolicy.resolveTileState(
-            brokerKind = ShellBrokerKind.ExternalShizuku,
-            isAuthorizedReady = false,
-            internalAdbPaired = false,
-            isBusy = false,
-        )
-        assertEquals(EngineTileKind.INACTIVE, externalNotGrantedUnpaired.kind)
-        assertEquals("Shizuku 待授权", externalNotGrantedUnpaired.subtitle)
-
-        val externalNotGrantedPaired = EngineWakeReminderPolicy.resolveTileState(
-            brokerKind = ShellBrokerKind.ExternalShizuku,
+        // 内置代理存在但尚未通过授权验证：绝不能误判为 ACTIVE
+        val builtInUnverified = EngineWakeReminderPolicy.resolveTileState(
+            brokerKind = ShellBrokerKind.BuiltIn,
             isAuthorizedReady = false,
             internalAdbPaired = true,
             isBusy = false,
         )
-        assertEquals(EngineTileKind.INACTIVE, externalNotGrantedPaired.kind)
-        assertEquals("需唤醒", externalNotGrantedPaired.subtitle)
+        assertEquals(EngineTileKind.INACTIVE, builtInUnverified.kind)
+        assertEquals("需唤醒", builtInUnverified.subtitle)
 
         val busy = EngineWakeReminderPolicy.resolveTileState(
             brokerKind = ShellBrokerKind.None,

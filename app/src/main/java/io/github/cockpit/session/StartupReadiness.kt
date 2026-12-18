@@ -11,17 +11,25 @@ data class StartupReadiness(
     val carWithInstalled: Boolean = false,
     val overlayAllowed: Boolean = false,
     val carPlusInstalled: Boolean = false,
+    val autoEnableWifiOnConnect: Boolean = false,
 ) {
     val carWithSourceProvider: CarWithSourceProvider?
         get() = CarWithSourceProvider.detect(carWithInstalled, carPlusInstalled)
 
+    /** 内置引擎就绪且用户开启「连车自动开 WLAN」时，WLAN 关闭不阻断连接入口。 */
+    val canAutoEnableWifi: Boolean
+        get() = autoEnableWifiOnConnect && shizukuReady
+
+    val effectiveWifiReady: Boolean
+        get() = wifiEnabled || canAutoEnableWifi
+
     val manualIssues: List<String> get() = buildList {
         addAll(missingPermissions)
         if (!bluetoothEnabled) add("开启手机蓝牙")
-        if (!wifiEnabled) add("开启手机 Wi-Fi")
+        if (!effectiveWifiReady) add("开启手机 Wi-Fi")
         if (!locationEnabled) add("开启系统定位服务")
         when (source) {
-            "car_ui" -> if (!shizukuReady) add("安装、启动 Shizuku 并授权 Cockpit")
+            "car_ui" -> if (!shizukuReady) add("启动内置增强引擎")
             "carwith" -> if (carWithSourceProvider == null) add("安装并启用系统 CarWith 或 Car+")
             // User starts the phone's own WLAN connection screen; no Xiaomi dependency.
             "system_carlife" -> Unit
@@ -34,7 +42,8 @@ data class StartupReadiness(
     val automaticReady: Boolean get() = automaticIssues.isEmpty()
     // A short ACL/companion wake can precede delivery of the Shizuku Binder.
     // Only forward the wake; requestConnect still requires full readiness before starting.
-    val waitingOnlyForShizuku: Boolean get() = source == "car_ui" && !shizukuReady &&
+    val waitingOnlyForShizuku: Boolean get() = !shizukuReady &&
+        (source == "car_ui" || (!wifiEnabled && autoEnableWifiOnConnect)) &&
         copy(shizukuReady = true).automaticReady
     val canForwardWake: Boolean get() = automaticReady || waitingOnlyForShizuku
 

@@ -130,13 +130,7 @@ dependencies {
     // UI 用 state-based 切换、设置用 SharedPreferences，两者都是白占 dex。
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // Shizuku：静默连车机热点 / 真实蓝牙 MAC / shell 能力（外部 Shizuku 兼容兜底）
-    // provider 是 ShizukuProvider 的宿主（清单需声明，缺它 binder 收不到）。
-    // 注意：只有 api + provider 两个构件；不存在 dev.rikka.shizuku:support。
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
-
-    // 内置无线调试（Android 11+ ADB over TLS + SPAKE2 配对）：脱离第三方 Shizuku App 自拉起 UID 2000 守护
+    // 内置无线调试（Android 11+ ADB over TLS + SPAKE2 配对）：自有 AIDL + 自拉起 UID 2000 守护
     implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
     implementation("org.conscrypt:conscrypt-android:2.5.3")
 

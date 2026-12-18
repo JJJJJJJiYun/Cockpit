@@ -25,10 +25,8 @@
 # ---- P1：自绘车机首页 / 音乐通知监听（manifest 组件 + Compose） ----
 -keep class io.github.cockpit.carui.** { *; }
 
-# ---- Shizuku（binder 反射 + provider）与内置 UID 2000 Shell / 无线 ADB ----
--keep class dev.rikka.shizuku.** { *; }
--keep class rikka.shizuku.** { *; }
--keep class moe.shizuku.** { *; }
+# ---- 内置 UID 2000 Shell / 自有 AIDL / 无线 ADB ----
+-keep class io.github.cockpit.shizuku.ICockpit* { *; }
 -keep class io.github.cockpit.shizuku.server.** { *; }
 -keep class io.github.cockpit.shizuku.InternalShellProvider { *; }
 -keep class io.github.muntashirakon.** { *; }

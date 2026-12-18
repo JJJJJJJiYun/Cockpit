@@ -234,7 +234,7 @@ fun SettingsScreen(
                         }
                     }
                     SettingsPage.Car -> {
-                        AutoConnectSection(startup)
+                        AutoConnectSection(startup, connected = linkConnected)
                         HeadUnitSection(target = target, connected = linkConnected, onOpenPicker = null)
                         TargetCarSection()
                     }
@@ -243,8 +243,7 @@ fun SettingsScreen(
                         ElectricVehicleProfile.Yadea -> ElectricVehicleSettings(target == ProjectionTarget.Yadea, linkConnected)
                     }
                     SettingsPage.Display -> {
-                        CarSourceSection(startup, onRefreshSetup, connected = linkConnected,
-                            title = stringResource(R.string.phone_oppo_carplus_section), compact = true)
+                        CarPlusDisplaySection(startup = startup, connected = linkConnected)
                         AudioSection()
                         ResolutionSection()
                         ScreenResourceSection()
@@ -332,7 +331,7 @@ private fun SettingsMenuItem(title: String, description: String? = null, onClick
 /* ---------- 内置无线调试 / Shizuku ---------- */
 
 /**
- * 增强权限引擎入口（内置无线调试优先，外部 Shizuku 兼容兜底）。
+ * 内置增强权限引擎入口（无线调试自托管 UID 2000 守护进程）。
  */
 @Composable
 private fun ShizukuSection() {
@@ -350,7 +349,6 @@ private fun ShizukuSection() {
     var oplusShellCheckFailed by remember { mutableStateOf(false) }
     var actionFeedback by remember { mutableStateOf<String?>(null) }
     var showManualDialog by remember { mutableStateOf(false) }
-    var showExternalFallback by remember { mutableStateOf(false) }
 
     val busy = adbProgress.phase == InternalShellPhase.Pairing || adbProgress.phase == InternalShellPhase.Starting
 
@@ -380,20 +378,10 @@ private fun ShizukuSection() {
             "已就绪",
             MintGreen,
         )
-        state == ShizukuState.Ready -> Triple(
-            "外部 Shizuku 兼容模式",
-            stringResource(R.string.phone_shizuku_ready),
-            MintGreen,
-        )
         busy -> Triple(
             "内置无线调试处理中",
             "进行中",
             ElectricCyan,
-        )
-        state == ShizukuState.NotGranted -> Triple(
-            state.label(),
-            stringResource(R.string.phone_running_authorization_required),
-            AmberWarning,
         )
         paired -> Triple(
             "内置无线调试已配对",
@@ -401,7 +389,7 @@ private fun ShizukuSection() {
             AmberWarning,
         )
         else -> Triple(
-            "增强权限引擎未启动",
+            "内置增强引擎未启动",
             "未启动",
             AmberWarning,
         )
@@ -410,17 +398,15 @@ private fun ShizukuSection() {
     val summaryHint = when {
         adbProgress.message != null && busy -> adbProgress.message!!
         state == ShizukuState.Ready && brokerKind == ShellBrokerKind.BuiltIn ->
-            "已脱离第三方 Shizuku 运行（仪表抠层、OPPO 快连避让与 5GHz 热点直连均就绪）。现在可关闭无线调试；只要系统未清理后台守护且未重启手机即可保持生效。"
-        state == ShizukuState.Ready ->
-            "当前通过外部 Shizuku 提供特权通道；如需脱离第三方 Shizuku，可直接点下方按钮切换至内置无线调试。"
+            "内置 UID 2000 引擎运行中（仪表抠层、OPPO 快连避让、连车自动开 WLAN 与 5GHz 热点直连均就绪）。现在可关闭无线调试；未重启手机前持续生效。"
         paired ->
             "手机重启后，连接任意 Wi-Fi 并开启开发者选项「无线调试」，点下方「一键启动」即可免输配对码拉起。"
         else ->
-            "无需安装 Shizuku App：首次在开发者选项开启「无线调试」并完成 6 位配对码配对，之后每次重启只需一键启动。"
+            "首次在开发者选项开启「无线调试」并完成 6 位配对码配对，之后每次重启只需一键启动。"
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(text = "增强权限引擎（内置无线调试 / Shizuku）")
+        SectionLabel(text = "内置增强引擎（无线调试）")
         GlassPanel(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         ) {
@@ -526,18 +512,12 @@ private fun ShizukuSection() {
                     )
                 }
             } else {
-                // 未就绪 或 仅外部 Shizuku 就绪时，均提供内置无线调试配对/一键切换入口（支持老用户平滑迁移）。
-                val migratingFromExternal = state == ShizukuState.Ready && brokerKind == ShellBrokerKind.ExternalShizuku
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     CapsuleButton(
-                        text = when {
-                            paired && migratingFromExternal -> "切至内置 Shell"
-                            paired -> "一键启动内置 Shell"
-                            else -> "无线调试配对"
-                        },
+                        text = if (paired) "一键启动内置 Shell" else "无线调试配对",
                         onClick = {
                             if (paired) {
                                 actionFeedback = null
@@ -551,10 +531,10 @@ private fun ShizukuSection() {
                         },
                         modifier = Modifier.weight(1f),
                         enabled = !busy,
-                        filled = !migratingFromExternal,
+                        filled = true,
                     )
                     CapsuleButton(
-                        text = if (paired) "重新配对" else if (migratingFromExternal) "直接切内置" else "一键启动",
+                        text = if (paired) "重新配对" else "一键启动",
                         onClick = {
                             if (paired) {
                                 launchNotificationPairing()
@@ -583,52 +563,12 @@ private fun ShizukuSection() {
                         enabled = !busy,
                         filled = false,
                     )
-                    if (migratingFromExternal) {
-                        CapsuleButton(
-                            text = stringResource(R.string.phone_refresh),
-                            onClick = { ShizukuTools.refresh(context) },
-                            modifier = Modifier.weight(1f),
-                            filled = false,
-                        )
-                    } else {
-                        CapsuleButton(
-                            text = if (showExternalFallback) "收起外部 Shizuku" else "外部 Shizuku 兜底",
-                            onClick = { showExternalFallback = !showExternalFallback },
-                            modifier = Modifier.weight(1f),
-                            filled = false,
-                        )
-                    }
-                }
-                if (!migratingFromExternal && (showExternalFallback || state == ShizukuState.NotGranted)) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    when (state) {
-                        ShizukuState.NotInstalled -> CapsuleButton(
-                            text = stringResource(R.string.phone_install_shizuku),
-                            onClick = { ShizukuTools.openShizukuSite(context) },
-                            modifier = Modifier.fillMaxWidth(),
-                            filled = false,
-                        )
-
-                        ShizukuState.NotRunning -> CapsuleButton(
-                            text = stringResource(R.string.phone_start_shizuku_service),
-                            onClick = {
-                                if (!ShizukuTools.openShizukuApp(context)) {
-                                    ShizukuTools.openShizukuSite(context)
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            filled = false,
-                        )
-
-                        ShizukuState.NotGranted -> CapsuleButton(
-                            text = stringResource(R.string.phone_request_authorization),
-                            onClick = { ShizukuTools.requestPermissionIfNeeded() },
-                            modifier = Modifier.fillMaxWidth(),
-                            filled = true,
-                        )
-
-                        ShizukuState.Ready -> Unit
-                    }
+                    CapsuleButton(
+                        text = stringResource(R.string.phone_refresh),
+                        onClick = { ShizukuTools.refresh(context) },
+                        modifier = Modifier.weight(1f),
+                        filled = false,
+                    )
                 }
             }
         }
@@ -752,25 +692,6 @@ private fun ManualWirelessAdbDialog(
             }
         },
     )
-}
-
-@Composable
-private fun ShizukuState.label(): String = when (this) {
-    ShizukuState.Ready -> stringResource(R.string.phone_shizuku_authorized)
-    ShizukuState.NotGranted -> stringResource(R.string.phone_shizuku_service_running)
-    ShizukuState.NotRunning -> stringResource(R.string.phone_shizuku_installed_service_stopped)
-    ShizukuState.NotInstalled -> stringResource(R.string.phone_shizuku_not_detected)
-}
-
-@Composable
-private fun ShizukuState.hint(): String = when (this) {
-    ShizukuState.Ready -> stringResource(R.string.phone_shizuku_authorized_hint)
-    ShizukuState.NotGranted ->
-        stringResource(R.string.phone_shizuku_request_hint)
-    ShizukuState.NotRunning ->
-        stringResource(R.string.phone_shizuku_start_hint)
-    ShizukuState.NotInstalled ->
-        stringResource(R.string.phone_shizuku_install_hint)
 }
 
 /* ---------- 设备身份（蓝牙 MAC） ---------- */
@@ -1595,11 +1516,16 @@ private fun FpsSegment(fps: Int, onFpsChanged: (Int) -> Unit) {
 /* ---------- 开关组 ---------- */
 
 @Composable
-private fun AutoConnectSection(startup: io.github.cockpit.session.StartupReadiness) {
+private fun AutoConnectSection(
+    startup: io.github.cockpit.session.StartupReadiness,
+    connected: Boolean = false,
+) {
     val context = LocalContext.current
     val revision = SettingsRevision.value
     val scope = rememberCoroutineScope()
     var autoConnect by remember(revision) { mutableStateOf(SettingsStore.autoConnect) }
+    var autoEnableWifi by remember(revision) { mutableStateOf(SettingsStore.autoEnableWifiOnConnect) }
+    var autoPauseQuickConnect by remember(revision) { mutableStateOf(SettingsStore.oppoAutoPauseQuickConnect) }
     val profile = remember(revision) { HeadUnitProfiles.selection().profile }
     val target = SettingsStore.targetCarMac
     val supportsCompatibility = profile?.offersCompatibilityCaff == true
@@ -1621,6 +1547,31 @@ private fun AutoConnectSection(startup: io.github.cockpit.session.StartupReadine
                         autoConnect = SettingsStore.autoConnect
                     }
                 },
+            )
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
+            SwitchRow(
+                title = stringResource(R.string.phone_auto_enable_wifi_title),
+                subtitle = stringResource(
+                    if (startup.shizukuReady) R.string.phone_auto_enable_wifi_ready_hint
+                    else R.string.phone_auto_enable_wifi_engine_hint
+                ),
+                checked = autoEnableWifi,
+                onCheckedChange = { enabled ->
+                    SettingsStore.autoEnableWifiOnConnect = enabled
+                    autoEnableWifi = SettingsStore.autoEnableWifiOnConnect
+                    CockpitRepo.log("AUTO-WIFI: 连车自动开启 WLAN 开关=${if (enabled) "开" else "关"}")
+                },
+            )
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
+            SwitchRow(
+                title = stringResource(R.string.phone_oppo_auto_pause_quick_connect),
+                subtitle = stringResource(R.string.phone_oppo_auto_pause_quick_connect_hint),
+                checked = autoPauseQuickConnect,
+                onCheckedChange = { enabled ->
+                    SettingsStore.oppoAutoPauseQuickConnect = enabled
+                    autoPauseQuickConnect = enabled
+                },
+                enabled = !connected,
             )
             if (supportsCompatibility) {
                 HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
@@ -1815,89 +1766,69 @@ private fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpen
 }
 
 @Composable
-fun CarSourceSection(
+private fun CarPlusDisplaySection(
     startup: io.github.cockpit.session.StartupReadiness,
-    onRefreshSetup: () -> Unit,
-    connected: Boolean = false,
-    title: String = stringResource(R.string.phone_oppo_carplus_section),
-    compact: Boolean = false,
+    connected: Boolean,
 ) {
-    val ctx = LocalContext.current
-    val current = startup.source
-    val carWithProvider = startup.carWithSourceProvider
+    val revision = SettingsRevision.value
     val shizukuState by ShizukuTools.status.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
-    val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
-    fun selectSource(source: String) = scope.launch {
-        if (connectedNow || CockpitRepo.hasCurrentSession) return@launch
-        if (source == "carwith" && StartupRequirements.carWithSourceProvider(ctx) == null) return@launch
-        if (source != current) CockpitRepo.clearVideoAssessment()
-        SettingsStore.carSource = source
-        io.github.cockpit.settings.SettingsRevision.bump()
-        CockpitRepo.log("STARTUP: 画面来源=$source，重新检查启动条件")
-        onRefreshSetup()
-    }
-    val oppoReady = carWithProvider == CarWithSourceProvider.Oppo
-    val oppoSelected = current == "carwith" && oppoReady
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(text = title)
-        GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
-            if (!oppoSelected) {
-                Text(
-                    text = if (oppoReady) stringResource(R.string.phone_oppo_carplus_enable_hint)
-                        else stringResource(R.string.phone_carwith_unavailable),
-                    color = if (oppoReady) TextSecondary else AmberWarning,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                if (oppoReady) {
-                    Spacer(Modifier.height(10.dp))
-                    CapsuleButton(
-                        text = stringResource(R.string.phone_oppo_carplus_enable_button),
-                        onClick = { selectSource("carwith") },
-                        enabled = !connected,
-                        modifier = Modifier.fillMaxWidth(),
-                        filled = true,
-                    )
-                }
-            } else {
-                Text(
-                    text = if (connected) stringResource(R.string.phone_disconnect_to_switch_projection_sources)
-                        else stringResource(R.string.phone_oppo_carplus_active_hint),
-                    color = TextSecondary,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-            if (oppoSelected) {
-                OppoCarPlusOptions(enabled = !connected)
-                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
-                InstrumentMapSwitch("carwith", connected, shizukuState)
-            }
-        }
+    var syncNightMode by remember(revision) { mutableStateOf(SettingsStore.carPlusSyncNightMode) }
+    val carPlusActive = startup.source == "carwith" && startup.carWithSourceProvider == CarWithSourceProvider.Oppo
+    GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
+        InstrumentMapSwitch("carwith", connected, shizukuState, sourceReady = carPlusActive)
+        HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
+        SwitchRow(
+            title = stringResource(R.string.phone_carplus_sync_night_mode),
+            subtitle = stringResource(R.string.phone_carplus_sync_night_mode_hint),
+            checked = syncNightMode,
+            onCheckedChange = {
+                SettingsStore.carPlusSyncNightMode = it
+                syncNightMode = it
+                if (!it) CockpitRepo.restoreCarPlusNightModeNow()
+            },
+            enabled = true,
+        )
+        HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
+        CarPlusSettingsShortcut(enabled = !connected)
     }
 }
 
-internal class ShizukuSwitchState(saved: Boolean, connected: Boolean, shizukuReady: Boolean) {
+internal class ShizukuSwitchState(
+    saved: Boolean,
+    connected: Boolean,
+    shizukuReady: Boolean,
+    sourceReady: Boolean = true,
+) {
     // Keep the user's opt-in across a temporary service stop without showing it as active.
-    val checked = saved && shizukuReady
-    val enabled = !connected && shizukuReady
+    val checked = saved && shizukuReady && sourceReady
+    val enabled = !connected && shizukuReady && sourceReady
 
     fun canChange(readyNow: Boolean, connectedNow: Boolean = false, sameSource: Boolean = true) =
         enabled && readyNow && !connectedNow && sameSource
 }
 
-internal fun instrumentMapHint(system: Boolean, connected: Boolean, permission: ShizukuState): Int = when (permission) {
-    ShizukuState.NotInstalled -> R.string.phone_instrument_map_install_shizuku
-    ShizukuState.NotRunning -> R.string.phone_instrument_map_start_shizuku
-    ShizukuState.NotGranted -> R.string.phone_instrument_map_authorize_shizuku
-    ShizukuState.Ready -> when {
-        connected -> R.string.phone_instrument_map_disconnect
-        system -> R.string.phone_system_instrument_map_hint
-        else -> R.string.phone_instrument_map_hint
-    }
+internal fun instrumentMapHint(
+    system: Boolean,
+    connected: Boolean,
+    permission: ShizukuState,
+    sourceReady: Boolean = true,
+): Int = when {
+    !sourceReady -> R.string.phone_carwith_unavailable
+    permission == ShizukuState.NotInstalled -> R.string.phone_instrument_map_install_shizuku
+    permission == ShizukuState.NotRunning -> R.string.phone_instrument_map_start_shizuku
+    permission == ShizukuState.NotGranted -> R.string.phone_instrument_map_authorize_shizuku
+    connected -> R.string.phone_instrument_map_disconnect
+    system -> R.string.phone_system_instrument_map_hint
+    else -> R.string.phone_instrument_map_hint
 }
 
 @Composable
-private fun InstrumentMapSwitch(source: String, connected: Boolean, shizukuState: ShizukuState) {
+private fun InstrumentMapSwitch(
+    source: String,
+    connected: Boolean,
+    shizukuState: ShizukuState,
+    sourceReady: Boolean = true,
+) {
     val shizukuReady = shizukuState == ShizukuState.Ready
     val scope = rememberCoroutineScope()
     val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
@@ -1905,10 +1836,10 @@ private fun InstrumentMapSwitch(source: String, connected: Boolean, shizukuState
     val saved = remember(source, SettingsRevision.value) {
         if (system) SettingsStore.systemCarLifeInstrumentMap else SettingsStore.carWithInstrumentMap
     }
-    val state = ShizukuSwitchState(saved, connected, shizukuReady)
+    val state = ShizukuSwitchState(saved, connected, shizukuReady, sourceReady)
     SwitchRow(
         title = stringResource(R.string.phone_instrument_map),
-        subtitle = stringResource(instrumentMapHint(system, connected, shizukuState)),
+        subtitle = stringResource(instrumentMapHint(system, connected, shizukuState, sourceReady)),
         dimDisabledSubtitle = false,
         checked = state.checked,
         enabled = state.enabled,
@@ -2019,48 +1950,6 @@ internal fun CarWithSettingsShortcut() {
     }) {
         Text(stringResource(R.string.phone_open_carwith_settings), color = ElectricCyan)
     }
-}
-
-@Composable
-internal fun OppoCarPlusOptions(enabled: Boolean) {
-    val revision = SettingsRevision.value
-    var autoPauseQuickConnect by remember(revision) { mutableStateOf(SettingsStore.oppoAutoPauseQuickConnect) }
-    var syncNightMode by remember(revision) { mutableStateOf(SettingsStore.carPlusSyncNightMode) }
-    var autoScreenOff by remember(revision) { mutableStateOf(SettingsStore.carPlusAutoScreenOff) }
-    Spacer(Modifier.height(6.dp))
-    SwitchRow(
-        title = stringResource(R.string.phone_oppo_auto_pause_quick_connect),
-        subtitle = stringResource(R.string.phone_oppo_auto_pause_quick_connect_hint),
-        checked = autoPauseQuickConnect,
-        onCheckedChange = {
-            SettingsStore.oppoAutoPauseQuickConnect = it
-            autoPauseQuickConnect = it
-        },
-        enabled = enabled,
-    )
-    SwitchRow(
-        title = stringResource(R.string.phone_carplus_sync_night_mode),
-        subtitle = stringResource(R.string.phone_carplus_sync_night_mode_hint),
-        checked = syncNightMode,
-        onCheckedChange = {
-            SettingsStore.carPlusSyncNightMode = it
-            syncNightMode = it
-            if (!it) CockpitRepo.restoreCarPlusNightModeNow()
-        },
-        enabled = true,
-    )
-    SwitchRow(
-        title = stringResource(R.string.phone_carplus_auto_screen_off),
-        subtitle = stringResource(R.string.phone_carplus_auto_screen_off_hint),
-        checked = autoScreenOff,
-        onCheckedChange = {
-            SettingsStore.carPlusAutoScreenOff = it
-            autoScreenOff = it
-            if (!it) CockpitRepo.restoreCarPlusScreenPowerNow()
-        },
-        enabled = true,
-    )
-    CarPlusSettingsShortcut(enabled)
 }
 
 @Composable

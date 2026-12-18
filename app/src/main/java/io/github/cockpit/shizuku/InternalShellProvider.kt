@@ -32,7 +32,8 @@ class InternalShellProvider : ContentProvider() {
                 val binder = extras.getBinder(ShellBrokerHub.EXTRA_BINDER) ?: return null
                 val pid = extras.getInt(ShellBrokerHub.EXTRA_PID, -1)
                 val versionCode = extras.getInt(ShellBrokerHub.EXTRA_VERSION_CODE, 0)
-                val clientToken = ShellBrokerHub.onBuiltInBinderReceived(binder, pid, versionCode)
+                val protocolVersion = extras.getInt(ShellBrokerHub.EXTRA_IPC_PROTOCOL_VERSION, 0)
+                val clientToken = ShellBrokerHub.onBuiltInBinderReceived(binder, pid, versionCode, protocolVersion)
                     ?: return null
                 Bundle().apply {
                     putBinder(ShellBrokerHub.EXTRA_CLIENT_TOKEN, clientToken)

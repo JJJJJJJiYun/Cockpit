@@ -96,7 +96,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
 
     private fun retireIfIdle() {
         val checkStarted = SystemClock.elapsedRealtime()
-        val displayInUse = synchronized(lock) { displays.isNotEmpty() || physicalScreenOff }
+        val displayInUse = synchronized(lock) { displays.isNotEmpty() }
         if (displayInUse || playbackAudio.hasActiveCapture() || splitPlaybackAudio.hasActiveCapture() ||
             wifiSelection.hasActiveLease() || bluetoothDiscovery.hasActiveLease() ||
             (callAudio.isInitialized() && callAudio.value.hasActiveResources())) {
@@ -564,9 +564,6 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     override fun releaseDisplay(): String = synchronized(lock) {
         val had = displays.size
         releaseDisplaysLocked()
-        if (physicalScreenOff) {
-            runCatching { setPhysicalScreenPower(true) }
-        }
         "OK released=$had"
     }
 
@@ -649,119 +646,6 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         vd.surface = null
         val size = displaySizes.getValue(retained)
         "OK id=$retained width=${size.first} height=${size.second} dpi=${size.third}"
-    }
-
-    // ---- 物理主屏电源（真息屏；系统保持唤醒，虚拟屏继续渲染） ----
-
-    /**
-     * 对物理主屏做硬件级断电/点亮（scrcpy `-S/--turn-screen-off` 同款）：
-     * 不按电源键（那会锁屏 + Doze），只切断面板电源。框架仍认为亮屏，
-     * 独立显示组的虚拟屏继续 60fps，Keyguard 也不会画到它上面。
-     */
-    override fun setPhysicalScreenPower(on: Boolean): Boolean {
-        val token = internalDisplayToken()
-        if (token == null) {
-            SpikeReport.add("SHELL", "setPhysicalScreenPower($on) 失败：拿不到物理屏 token")
-            Log.w(TAG, "setPhysicalScreenPower($on): no physical display token")
-            return false
-        }
-        val ok = setDisplayPowerMode(token, if (on) POWER_MODE_NORMAL else POWER_MODE_OFF)
-        if (ok) physicalScreenOff = !on
-        SpikeReport.add("SHELL", "setPhysicalScreenPower($on) ok=$ok")
-        Log.i(TAG, "setPhysicalScreenPower($on) ok=$ok")
-        return ok
-    }
-
-    private fun setDisplayPowerMode(token: IBinder, mode: Int): Boolean = try {
-        Class.forName("android.view.SurfaceControl")
-            .getMethod("setDisplayPowerMode", IBinder::class.java, Integer.TYPE)
-            .invoke(null, token, mode)
-        true
-    } catch (t: Throwable) {
-        Log.w(TAG, "SurfaceControl.setDisplayPowerMode($mode) 失败: $t")
-        false
-    }
-
-    /**
-     * 物理主屏 token。Android 14（SDK 34）删除了 SurfaceControl.getInternalDisplayToken /
-     * getPhysicalDisplayToken，只剩 services.jar 里的 DisplayControl——必须用
-     * ClassLoaderFactory + SYSTEMSERVERCLASSPATH 造类加载器并注册 libandroid_servers.so
-     * （scrcpy / cardeck 同款）。
-     */
-    private fun internalDisplayToken(): IBinder? {
-        if (Build.VERSION.SDK_INT >= 34) {
-            displayControlClass?.let { cls ->
-                try {
-                    val ids = cls.getMethod("getPhysicalDisplayIds").invoke(null) as LongArray
-                    if (ids.isNotEmpty()) {
-                        return cls
-                            .getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType!!)
-                            .invoke(null, ids[0]) as? IBinder
-                    }
-                } catch (t: Throwable) {
-                    Log.w(TAG, "DisplayControl 取 token 失败: $t")
-                }
-            }
-        }
-        try {
-            val sc = Class.forName("android.view.SurfaceControl")
-            val token = runCatching { sc.getMethod("getInternalDisplayToken").invoke(null) }
-                .getOrElse {
-                    val ids = sc.getMethod("getPhysicalDisplayIds").invoke(null) as LongArray
-                    sc.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType!!)
-                        .invoke(null, ids[0])
-                }
-            return token as? IBinder
-        } catch (t: Throwable) {
-            Log.w(TAG, "SurfaceControl 取 token 失败: $t")
-        }
-        return null
-    }
-
-    private val displayControlClass: Class<*>? by lazy {
-        try {
-            val factory = Class.forName("com.android.internal.os.ClassLoaderFactory")
-            val create = factory.getDeclaredMethod(
-                "createClassLoader",
-                String::class.java,
-                String::class.java,
-                String::class.java,
-                ClassLoader::class.java,
-                Integer.TYPE,
-                java.lang.Boolean.TYPE,
-                String::class.java,
-            )
-            val classpath = System.getenv("SYSTEMSERVERCLASSPATH")
-            if (classpath.isNullOrEmpty()) {
-                Log.w(TAG, "SYSTEMSERVERCLASSPATH 为空——无法加载 DisplayControl")
-                return@lazy null
-            }
-            val loader = create.invoke(
-                null,
-                classpath,
-                null,
-                null,
-                ClassLoader.getSystemClassLoader(),
-                0,
-                true,
-                null,
-            ) as ClassLoader
-            val cls = loader.loadClass("com.android.server.display.DisplayControl")
-            registerAndroidServersLibrary(cls)
-            Log.i(TAG, "DisplayControl 已就绪")
-            cls
-        } catch (t: Throwable) {
-            Log.w(TAG, "DisplayControl 加载失败（SDK ${Build.VERSION.SDK_INT}）: $t")
-            null
-        }
-    }
-
-    @SuppressLint("BlockedPrivateApi")
-    private fun registerAndroidServersLibrary(cls: Class<*>) {
-        val loadLibrary0 =
-            Runtime::class.java.getDeclaredMethod("loadLibrary0", Class::class.java, String::class.java)
-        loadLibrary0.isAccessible = true
-        loadLibrary0.invoke(Runtime.getRuntime(), cls, "android_servers")
     }
 
     override fun status(): String = synchronized(lock) {
@@ -1219,12 +1103,6 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             mapTouches.clear()
             display = null
         }
-
-        /** SurfaceControl 显示电源模式：OFF=硬件断电，NORMAL=正常点亮。 */
-        private const val POWER_MODE_OFF = 0
-        private const val POWER_MODE_NORMAL = 2
-
-        private var physicalScreenOff = false
     }
 }
 

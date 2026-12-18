@@ -64,7 +64,7 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "开启手机蓝牙" -> R.string.status_enable_bt
         "开启手机 Wi-Fi" -> R.string.status_enable_wifi
         "开启系统定位服务" -> R.string.status_enable_location
-        "安装、启动 Shizuku 并授权 Cockpit" -> R.string.status_enable_shizuku
+        "启动内置增强引擎", "安装、启动 Shizuku 并授权 Cockpit" -> R.string.status_enable_shizuku
         "安装并启用系统 CarWith 或 Car+" -> R.string.status_enable_carwith
         "本轮车联启动入口已不可用" -> R.string.status_vehicle_projection_entry_unavailable
         "选择车机画面来源" -> R.string.status_source
@@ -100,7 +100,7 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "雅迪仪表" -> R.string.status_yadea
         "手动 IP" -> R.string.status_manual
         "P2P 扫描" -> R.string.status_scan
-        "检查 Shizuku" -> R.string.status_checking
+        "检查内置引擎", "检查 Shizuku" -> R.string.status_checking
         "解析本机蓝牙身份" -> R.string.status_identity
         "等待车机蓝牙 iAP2 协商" -> R.string.status_bt_wait
         "等待车机开启 CarPlay" -> R.string.status_wait_car

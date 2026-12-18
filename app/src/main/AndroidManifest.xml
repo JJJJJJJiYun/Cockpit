@@ -91,7 +91,6 @@
         <package android:name="com.hihonor.auto" />
         <package android:name="com.baidu.carlife" />
         <package android:name="com.miui.voiceassist" />
-        <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.autonavi.minimap" />
         <package android:name="com.baidu.BaiduMap" />
         <package android:name="com.google.android.apps.maps" />
@@ -127,15 +126,6 @@
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_paths" />
         </provider>
-
-        <!-- Shizuku binder 接收器（外部 Shizuku 兜底通道） -->
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="${applicationId}.shizuku"
-            android:multiprocess="false"
-            android:enabled="true"
-            android:exported="true"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <!-- 内置 UID 2000 Shell Binder 接收器（权限 + call() 双重限制仅放行 UID 2000 shell / UID 0 root） -->
         <provider

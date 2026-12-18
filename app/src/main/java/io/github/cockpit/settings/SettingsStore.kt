@@ -49,11 +49,14 @@ object SettingsStore {
                         var changed = false
                         // Retired Wi-Fi and mixed-nav slider experiments must not survive an upgrade as saved opt-ins.
                         if (it.contains("proactive_wifi_reconnect") || it.contains("proactive_wifi_session") ||
-                            it.contains("mixed_nav_media_pct") || it.contains("mixed_nav_voice_pct")) {
+                            it.contains("mixed_nav_media_pct") || it.contains("mixed_nav_voice_pct") ||
+                            it.contains("carplus_auto_screen_off") || it.contains("carplus_screen_restore_pending")) {
                             edit.remove("proactive_wifi_reconnect")
                                 .remove("proactive_wifi_session")
                                 .remove("mixed_nav_media_pct")
                                 .remove("mixed_nav_voice_pct")
+                                .remove("carplus_auto_screen_off")
+                                .remove("carplus_screen_restore_pending")
                             changed = true
                         }
                         // Pure BMW M2 private edition hides Yadea / head-unit picker / remote profiles UI;
@@ -94,6 +97,7 @@ object SettingsStore {
     private const val KEY_TARGET_MAC = "target_car_mac"
     private const val KEY_TARGET_NAME = "target_car_name"
     private const val KEY_AUTO_CONNECT = "auto_connect_on_bt"
+    private const val KEY_AUTO_ENABLE_WIFI = "auto_enable_wifi_on_connect"
     private const val KEY_COMPATIBILITY_CAFF = "compatibility_caff."
     private const val KEY_MANUAL_BT_MAC = "manual_bt_mac"
     private const val KEY_MANUAL_BT_MAC_EXPLICIT = "manual_bt_mac_explicit"
@@ -119,7 +123,6 @@ object SettingsStore {
     private const val KEY_OPPO_QUICK_CONNECT_BACKUP = "oppo_quick_connect_backup"
     private const val KEY_CARPLUS_SYNC_NIGHT_MODE = "carplus_sync_night_mode"
     private const val KEY_CARPLUS_NIGHT_MODE_BACKUP = "carplus_night_mode_backup"
-    private const val KEY_CARPLUS_AUTO_SCREEN_OFF = "carplus_auto_screen_off"
 
     /** The retired manual target field could leave malformed addresses in existing installs. */
     val targetCarMac: String?
@@ -189,6 +192,14 @@ object SettingsStore {
     var autoConnect: Boolean
         get() = p().getBoolean(KEY_AUTO_CONNECT, true)
         set(v) = p().edit().putBoolean(KEY_AUTO_CONNECT, v).apply()
+
+    /** 默认开启：内置引擎就绪且检测到车机蓝牙连上/手动启动时，若 WLAN 关闭则自动开启（下车不关）。 */
+    var autoEnableWifiOnConnect: Boolean
+        get() = p().getBoolean(KEY_AUTO_ENABLE_WIFI, true)
+        set(v) {
+            p().edit().putBoolean(KEY_AUTO_ENABLE_WIFI, v).apply()
+            SettingsRevision.bump()
+        }
 
     /** 是否已通过 Cockpit 内置无线调试完成一次本机 6 位配对码互信。 */
     var internalAdbPaired: Boolean
@@ -637,9 +648,9 @@ object SettingsStore {
         get() = p().getBoolean(KEY_DEGRADED_FIRST_CONNECT, false)
         set(v) = p().edit().putBoolean(KEY_DEGRADED_FIRST_CONNECT, v).apply()
 
-    /** OPPO/ColorOS：连车机前通过 Shizuku 自动暂停「设备快连」，断开后恢复。 */
+    /** OPPO/ColorOS：连车机前通过内置引擎自动暂停「设备快连」，断开后恢复（默认开启）。 */
     var oppoAutoPauseQuickConnect: Boolean
-        get() = p().getBoolean(KEY_OPPO_AUTO_PAUSE_QUICK_CONNECT, false)
+        get() = p().getBoolean(KEY_OPPO_AUTO_PAUSE_QUICK_CONNECT, true)
         set(v) {
             p().edit().putBoolean(KEY_OPPO_AUTO_PAUSE_QUICK_CONNECT, v).apply()
             SettingsRevision.bump()
@@ -652,9 +663,9 @@ object SettingsStore {
     internal fun commitOppoQuickConnectBackup(value: String): Boolean =
         p().edit().putString(KEY_OPPO_QUICK_CONNECT_BACKUP, value).commit()
 
-    /** Car+ 投屏期间同步宝马车机大灯日夜模式到手机深浅色（Shizuku，断开后恢复原状）。 */
+    /** Car+ 投屏期间同步宝马车机大灯日夜模式到手机深浅色（内置引擎，断开后恢复原状，默认开启）。 */
     var carPlusSyncNightMode: Boolean
-        get() = p().getBoolean(KEY_CARPLUS_SYNC_NIGHT_MODE, false)
+        get() = p().getBoolean(KEY_CARPLUS_SYNC_NIGHT_MODE, true)
         set(v) {
             p().edit().putBoolean(KEY_CARPLUS_SYNC_NIGHT_MODE, v).apply()
             SettingsRevision.bump()
@@ -666,20 +677,6 @@ object SettingsStore {
 
     internal fun commitCarPlusNightModeBackup(value: String): Boolean =
         p().edit().putString(KEY_CARPLUS_NIGHT_MODE_BACKUP, value).commit()
-
-    internal val carPlusScreenRestorePending: Boolean
-        get() = p().getBoolean("carplus_screen_restore_pending", false)
-
-    internal fun commitCarPlusScreenRestorePending(value: Boolean): Boolean =
-        p().edit().putBoolean("carplus_screen_restore_pending", value).commit()
-
-    /** Car+ 投屏稳定后自动关闭手机物理屏电源省电控温（Shizuku，断开后自动恢复）。 */
-    var carPlusAutoScreenOff: Boolean
-        get() = p().getBoolean(KEY_CARPLUS_AUTO_SCREEN_OFF, false)
-        set(v) {
-            p().edit().putBoolean(KEY_CARPLUS_AUTO_SCREEN_OFF, v).apply()
-            SettingsRevision.bump()
-        }
 
     /**
      * 引擎配置 JSON（Rust `EngineConfig::from_json` 消费）。

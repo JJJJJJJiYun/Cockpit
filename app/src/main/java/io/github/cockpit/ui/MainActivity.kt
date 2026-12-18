@@ -328,7 +328,13 @@ private fun MainContent(
             }
         }
     }
-    LaunchedEffect(startup) {
+    LaunchedEffect(startup, projectionBusy) {
+        if (!projectionBusy &&
+            startup.carWithSourceProvider == io.github.cockpit.session.CarWithSourceProvider.Oppo &&
+            startup.source != "carwith"
+        ) {
+            CockpitRepo.autoLockOppoCarPlusSourceIfIdle(context)
+        }
         CockpitRepo.refreshSystemState()
     }
     LaunchedEffect(startup.automaticReady) {

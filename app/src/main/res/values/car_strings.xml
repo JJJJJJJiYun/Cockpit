@@ -141,14 +141,14 @@
     <string name="car_speech_service_error">Service error %1$d</string>
     <string name="car_projection_create_failed">Could not create the app display</string>
     <string name="car_projection_launch_failed">App cannot start right now</string>
-    <string name="car_projection_task_failed">Could not read app tasks. Check Shizuku.</string>
-    <string name="car_projection_shizuku_failed">Could not create the app display. Check Shizuku.</string>
+    <string name="car_projection_task_failed">Could not read app tasks. Check the built-in engine.</string>
+    <string name="car_projection_shizuku_failed">Could not create the app display. Check the built-in engine.</string>
     <string name="car_projection_app_closed">The app closed during projection</string>
     <string name="car_projection_app_failed">Could not open the app in the card</string>
     <string name="car_projection_landscape_failed">Could not open the app in landscape on the head unit</string>
     <string name="car_map_loading">Opening map…</string>
     <string name="car_map_opening">Opening %1$s…</string>
-    <string name="car_map_shizuku_failed">Could not connect to Shizuku. Check that it is running and Cockpit has access.</string>
+    <string name="car_map_shizuku_failed">Could not connect to the built-in engine. Check that it is running.</string>
     <string name="car_map_fullscreen">Full-screen map</string>
     <string name="car_map_source_changed">Map provider changed</string>
     <string name="car_map_layout_error">Could not switch the map layout</string>

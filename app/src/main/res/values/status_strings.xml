@@ -33,7 +33,7 @@
     <string name="status_enable_bt">Turn on Bluetooth</string>
     <string name="status_enable_wifi">Turn on Wi-Fi</string>
     <string name="status_enable_location">Turn on location services</string>
-    <string name="status_enable_shizuku">Install and start Shizuku, then grant access to Cockpit</string>
+    <string name="status_enable_shizuku">Start the built-in engine</string>
     <string name="status_enable_carwith">Install and enable CarWith or Car+</string>
     <string name="status_vehicle_projection_entry_unavailable">The projection entry for this connection is unavailable</string>
     <string name="status_source">Choose a display source</string>
@@ -54,7 +54,7 @@
     <string name="status_yadea">Yadea instrument cluster</string>
     <string name="status_manual">Manual IP</string>
     <string name="status_scan">P2P scan</string>
-    <string name="status_checking">Checking Shizuku</string>
+    <string name="status_checking">Checking built-in engine</string>
     <string name="status_identity">Resolving the phone Bluetooth identity</string>
     <string name="status_bt_wait">Waiting for Bluetooth iAP2 negotiation</string>
     <string name="status_wait_car">Waiting for the receiver to start CarPlay</string>

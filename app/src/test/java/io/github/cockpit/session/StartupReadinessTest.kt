@@ -112,4 +112,49 @@ class StartupReadinessTest {
         assertFalse(foregroundOnly.automaticReady)
         assertEquals(1, foregroundOnly.automaticIssues.size)
     }
+
+    @Test fun autoEnableWifiUnblocksWhenBuiltInEngineIsReady() {
+        val carPlusWifiOff = StartupReadiness(
+            source = "carwith",
+            carPlusInstalled = true,
+            overlayAllowed = true,
+            shizukuReady = true,
+            wifiEnabled = false,
+            autoEnableWifiOnConnect = true,
+        )
+        assertTrue(carPlusWifiOff.canAutoEnableWifi)
+        assertTrue(carPlusWifiOff.effectiveWifiReady)
+        assertTrue(carPlusWifiOff.manualReady)
+        assertTrue(carPlusWifiOff.automaticReady)
+        assertTrue(carPlusWifiOff.canForwardWake)
+        assertTrue(carPlusWifiOff.automaticStandbyIssues.isEmpty())
+
+        // Disabling the setting restores the Wi-Fi block
+        val disabled = carPlusWifiOff.copy(autoEnableWifiOnConnect = false)
+        assertFalse(disabled.canAutoEnableWifi)
+        assertFalse(disabled.manualReady)
+        assertFalse(disabled.automaticReady)
+        assertFalse(disabled.canForwardWake)
+    }
+
+    @Test fun coldAclWakeWithWifiOffAndAutoEnableWaitsForShizukuBinderOnly() {
+        val cold = StartupReadiness(
+            source = "carwith",
+            carPlusInstalled = true,
+            overlayAllowed = true,
+            shizukuReady = false,
+            wifiEnabled = false,
+            autoEnableWifiOnConnect = true,
+        )
+        assertFalse(cold.canAutoEnableWifi)
+        assertFalse(cold.automaticReady)
+        assertFalse(cold.manualReady)
+        assertTrue(cold.waitingOnlyForShizuku)
+        assertTrue(cold.canForwardWake)
+        assertTrue(cold.waitingForStandbyGrant)
+        // Other missing prerequisites still block wake forwarding
+        assertFalse(cold.copy(overlayAllowed = false).canForwardWake)
+        assertFalse(cold.copy(bluetoothEnabled = false).canForwardWake)
+        assertFalse(cold.copy(missingPermissions = listOf("nearby")).canForwardWake)
+    }
 }

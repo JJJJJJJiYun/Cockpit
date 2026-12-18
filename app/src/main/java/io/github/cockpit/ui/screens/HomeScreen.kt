@@ -170,9 +170,6 @@ fun HomeScreen(
             Text(stringResource(R.string.phone_first_setup_title), color = TextPrimary,
                 style = MaterialTheme.typography.titleMedium)
             Checklist()
-            CarSourceSection(startup = startup, onRefreshSetup = onRefreshSetup,
-                connected = snapshot.link is io.github.cockpit.core.LinkState.Connected ||
-                    snapshot.link is io.github.cockpit.core.LinkState.Negotiating)
             for ((label, action) in startup.radioSettingsEntries()) {
                 CapsuleButton(stringResource(label), onClick = {
                     runCatching { context.startActivity(Intent(action)) }
@@ -532,7 +529,7 @@ private fun PhoneVideoPerformance(source: String?, snapshot: SessionSnapshot, pr
  */
 internal fun StartupReadiness.radioSettingsEntries(): List<Pair<Int, String>> = buildList {
     if (!bluetoothEnabled) add(R.string.phone_open_bluetooth_settings to Settings.ACTION_BLUETOOTH_SETTINGS)
-    if (!wifiEnabled) add(R.string.phone_open_wifi_settings to Settings.ACTION_WIFI_SETTINGS)
+    if (!effectiveWifiReady) add(R.string.phone_open_wifi_settings to Settings.ACTION_WIFI_SETTINGS)
 }
 
 @Composable

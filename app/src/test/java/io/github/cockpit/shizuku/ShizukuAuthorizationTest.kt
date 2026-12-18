@@ -316,4 +316,45 @@ class ShizukuAuthorizationTest {
             worker.shutdownNow()
         }
     }
+
+    @Test fun staleRefreshInterleavedWithNewBinderGrantNeverClearsAuthorization() {
+        val workers = Executors.newFixedThreadPool(2)
+        val caller = Executors.newSingleThreadExecutor()
+        val staleEntered = CountDownLatch(1)
+        val releaseStale = CountDownLatch(1)
+        val binder = java.util.concurrent.atomic.AtomicReference<Any?>(null)
+        val freshBinder = Any()
+        val auth = ShizukuAuthorization(workers, { binder.get() }, { candidate ->
+            candidate === freshBinder
+        }, timeoutMs = 3_000)
+
+        try {
+            // Simulate old refresh observing null binder, then pausing before calling auth.refresh()
+            val staleTask = caller.submit {
+                assertNull(binder.get())
+                staleEntered.countDown()
+                assertTrue(releaseStale.await(2, TimeUnit.SECONDS))
+                auth.refresh()
+            }
+            assertTrue(staleEntered.await(1, TimeUnit.SECONDS))
+
+            // Meanwhile a brand new built-in binder is delivered and authorized
+            binder.set(freshBinder)
+            assertTrue(auth.syncBroker())
+            auth.refresh()
+            val granted = requireNotNull(auth.currentGrant)
+            assertSame(freshBinder, granted.binder)
+            assertEquals(ShizukuState.Ready, auth.state.value)
+
+            // Now let the interleaved stale refresh run; it must NOT clear Ready or currentGrant
+            releaseStale.countDown()
+            staleTask.get(2, TimeUnit.SECONDS)
+            assertSame(granted, auth.currentGrant)
+            assertEquals(ShizukuState.Ready, auth.state.value)
+        } finally {
+            releaseStale.countDown()
+            caller.shutdownNow()
+            workers.shutdownNow()
+        }
+    }
 }

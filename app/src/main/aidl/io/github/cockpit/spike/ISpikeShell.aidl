@@ -24,12 +24,6 @@ interface ISpikeShell {
 
     String status();
 
-    /**
-     * 物理主屏硬件断电/点亮（scrcpy -S 同款）：系统仍认为亮屏，不锁屏/不进 Doze，
-     * 独立显示组的虚拟屏继续渲染。返回是否成功。
-     */
-    boolean setPhysicalScreenPower(boolean on);
-
     /** 实时流式注入单条 DOWN(0)/UP(1)/MOVE(2)/CANCEL(3) 事件（异步模式，跟手拖动用）。 */
     String motion(int displayId, int action, int x, int y, long downTimeMs);
 

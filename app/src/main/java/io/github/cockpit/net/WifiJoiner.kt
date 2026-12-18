@@ -172,8 +172,31 @@ class WifiJoiner(
             lastFailureReason = blocked
             return JoinResult.Failed
         }
-        if (ShizukuTools.isReady) withContext(Dispatchers.IO) {
-            if (!isWifiEnabled()) ShizukuTools.exec("cmd wifi set-wifi-enabled enabled")
+        val autoEnableSetting: () -> Boolean = {
+            runCatching { io.github.cockpit.settings.SettingsStore.autoEnableWifiOnConnect }.getOrDefault(true)
+        }
+        val (wifiReady, wifiFailReason) = AutoWifiEnabler.ensureReadyForJoin(
+            isWifiEnabled = ::isWifiEnabled,
+            shizukuReady = { ShizukuTools.isReady },
+            autoEnableEnabled = autoEnableSetting,
+            ensureEnabled = {
+                withContext(Dispatchers.IO) {
+                    AutoWifiEnabler.ensureEnabled(
+                        enabled = autoEnableSetting,
+                        isWifiEnabled = ::isWifiEnabled,
+                        shizukuReady = { ShizukuTools.isReady },
+                        log = ::diagnose,
+                        stillCurrent = { credentialsCurrent() && maySubmitRequest() },
+                        source = "wifi-join",
+                        attemptKey = initialAttempt,
+                    )
+                }
+            },
+        )
+        if (!wifiReady) {
+            lastFailureReason = wifiFailReason ?: "Wi-Fi 开关未就绪，已跳过扫网与入网请求"
+            diagnose("wifi_not_ready_abort reason=$lastFailureReason")
+            return JoinResult.Failed
         }
         Log.i(TAG, "申请 Cockpit 专用局域网；不保存系统热点，不接管其它 App 默认网络")
         // Scan hints help ROMs that abandon SSID-only scans. They are optional evidence,
@@ -310,7 +333,14 @@ class WifiJoiner(
                                 SystemClock.uptimeMillis() < budget.deadlineMillis && admission.submit(request)
                         }
                     }
-                    else -> admission::submit
+                    else -> { request ->
+                        if (!isWifiEnabled()) {
+                            lastFailureReason = "Wi-Fi 开关已关闭；请开启 Wi-Fi 后重试"
+                            false
+                        } else {
+                            admission.submit(request)
+                        }
+                    }
                 }
                 if (!firstAttempt) {
                     if (!budget.repeatedFullScan) diagnose("hint_fallback=${target.source} reason=hint_request_failed; no live association replaced")
@@ -513,7 +543,8 @@ class WifiJoiner(
             // （该重载的 timeout 参数是 Int，需从 Long 转换）
             currentCoroutineContext().ensureActive()
             synchronized(bindLock) {
-                if (!maySubmitRequest() || !credentialsCurrent() || !hintCurrent() || !association.register(cb) ||
+                if (!maySubmitRequest() || !credentialsCurrent() || !hintCurrent() || !isWifiEnabled() ||
+                    !association.register(cb) ||
                     !submitRequest {
                         trace.log("request_submit_start")
                         val androidWait = (budget.deadlineMillis - SystemClock.uptimeMillis()).coerceIn(1, timeoutMs)

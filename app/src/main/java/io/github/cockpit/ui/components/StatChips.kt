@@ -419,13 +419,10 @@ private fun ShizukuQuickConnectStrip(
         label = "shizuku-strip-press",
     )
 
-    val brokerKind by ShellBrokerHub.activeKind.collectAsStateWithLifecycle()
-    val engineName = if (brokerKind == ShellBrokerKind.BuiltIn) "内置引擎" else "Shizuku"
     val statusText = when {
-        ready && quickConnectSuppressed -> "$engineName 已就绪 · 快连已避让"
-        ready && quickConnectEnabled -> "$engineName 已就绪 · 快连守卫就绪"
-        ready && brokerKind == ShellBrokerKind.BuiltIn -> "内置引擎已就绪"
-        ready -> stringResource(R.string.phone_shizuku_enhanced_mode)
+        ready && quickConnectSuppressed -> "内置引擎已就绪 · 快连已避让"
+        ready && quickConnectEnabled -> "内置引擎已就绪 · 快连守卫就绪"
+        ready -> "内置引擎已就绪"
         !degradedHint.isNullOrBlank() -> degradedHint
         else -> "未启动内置增强引擎 · 点此设置"
     }

@@ -9,8 +9,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
-import moe.shizuku.server.IShizukuService
-import rikka.shizuku.Shizuku
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
@@ -19,11 +17,8 @@ enum class ShellBrokerKind {
     /** 无可用特权代理。 */
     None,
 
-    /** Cockpit 内置无线调试自拉起的 UID 2000 守护进程（优先）。 */
+    /** Cockpit 内置无线调试自拉起的 UID 2000 守护进程。 */
     BuiltIn,
-
-    /** 第三方外部 Shizuku 服务（兼容兜底）。 */
-    ExternalShizuku,
 }
 
 /**
@@ -33,7 +28,6 @@ enum class ShellBrokerKind {
  */
 internal class BrokerArbitrator<B : Any>(
     private val isAlive: (B) -> Boolean,
-    private val externalProvider: () -> B?,
 ) {
     internal data class Snapshot<B : Any>(
         val version: Long,
@@ -84,12 +78,10 @@ internal class BrokerArbitrator<B : Any>(
             builtInPid = null
             builtInVersionCode = null
         }
-        val (nextKind, nextBinder) = when {
-            builtIn != null -> ShellBrokerKind.BuiltIn to builtIn
-            else -> {
-                val ext = externalProvider()?.takeIf(isAlive)
-                if (ext != null) ShellBrokerKind.ExternalShizuku to ext else ShellBrokerKind.None to null
-            }
+        val (nextKind, nextBinder) = if (builtIn != null) {
+            ShellBrokerKind.BuiltIn to builtIn
+        } else {
+            ShellBrokerKind.None to null
         }
         val changed = (nextKind != publishedKind) || (nextBinder !== publishedBinder)
         publishedKind = nextKind
@@ -133,9 +125,8 @@ internal class MonotonicSnapshotPublisher<B : Any>(
 }
 
 /**
- * 双通道 Shell Binder 中枢：
- * - 优先使用内置无线调试启动的 [io.github.cockpit.shizuku.server.CockpitShellServer]；
- * - 未启动内置引擎或内置引擎失活时无缝回落到外部 Shizuku；
+ * 内置 Shell Binder 中枢：
+ * - 统一管理内置无线调试启动的 [io.github.cockpit.shizuku.server.CockpitShellServer] 活体代理；
  * - 通过 [MonotonicSnapshotPublisher] 保证所有公开 StateFlow 严格按版本单调递增发布；
  * - 仅在新 Binder 成功注册 `linkToDeath` 后才替换旧实例并返回活体 `clientDeathToken`，失败返回 `null`。
  */
@@ -146,13 +137,27 @@ object ShellBrokerHub {
     internal const val EXTRA_CLIENT_TOKEN = "cockpit.internal_shell.CLIENT_TOKEN"
     internal const val EXTRA_PID = "cockpit.internal_shell.PID"
     internal const val EXTRA_VERSION_CODE = "cockpit.internal_shell.VERSION_CODE"
+    internal const val EXTRA_IPC_PROTOCOL_VERSION = "cockpit.internal_shell.IPC_PROTOCOL_VERSION"
     internal const val EXTRA_USER_SERVICE_TAG = "cockpit.internal_shell.USER_SERVICE_TAG"
     internal const val EXTRA_USER_SERVICE_TOKEN = "cockpit.internal_shell.USER_SERVICE_TOKEN"
+
+    /** 自有 AIDL（ICockpitShellService）协议代次：拒绝未携带或旧版 Shizuku 协议的残留守护进程交付。 */
+    internal const val IPC_PROTOCOL_VERSION = 2
+
+    internal fun isCompatibleProtocolVersion(protocolVersion: Int): Boolean =
+        protocolVersion == IPC_PROTOCOL_VERSION
+
+    internal const val USER_SERVICE_ARG_COMPONENT = "cockpit.user_service.component"
+    internal const val USER_SERVICE_ARG_TAG = "cockpit.user_service.tag"
+    internal const val USER_SERVICE_ARG_VERSION_CODE = "cockpit.user_service.version_code"
+    internal const val USER_SERVICE_ARG_PROCESS_NAME = "cockpit.user_service.process_name"
+    internal const val USER_SERVICE_ARG_DAEMON = "cockpit.user_service.daemon"
+    internal const val USER_SERVICE_ARG_DEBUGGABLE = "cockpit.user_service.debuggable"
+    internal const val USER_SERVICE_ARG_REMOVE = "cockpit.user_service.remove"
 
     private val deathLock = Any()
     private val arbitrator = BrokerArbitrator<IBinder>(
         isAlive = { it.isBinderAlive },
-        externalProvider = { runCatching { Shizuku.getBinder() }.getOrNull() },
     )
     private var builtInDeath: Pair<IBinder, IBinder.DeathRecipient>? = null
     private val clientDeathToken: IBinder = Binder()
@@ -196,7 +201,16 @@ object ShellBrokerHub {
      * 由 [InternalShellProvider] 在收到 UID 2000 守护进程的 deliverBinder 回调时调用。
      * 先完成新 Binder 的存活与 `linkToDeath` 注册，再解除旧监听并接管；任何失败均返回 `null` 拒绝交付。
      */
-    internal fun onBuiltInBinderReceived(binder: IBinder, pid: Int, versionCode: Int): IBinder? {
+    internal fun onBuiltInBinderReceived(
+        binder: IBinder,
+        pid: Int,
+        versionCode: Int,
+        protocolVersion: Int = 0,
+    ): IBinder? {
+        if (!isCompatibleProtocolVersion(protocolVersion)) {
+            Log.w(TAG, "deliverBinder rejected: incompatible ipc protocol=$protocolVersion expected=$IPC_PROTOCOL_VERSION pid=$pid ver=$versionCode")
+            return null
+        }
         if (!binder.isBinderAlive) {
             Log.w(TAG, "deliverBinder rejected: incoming binder already dead pid=$pid")
             return null
@@ -246,7 +260,7 @@ object ShellBrokerHub {
                 putString(EXTRA_USER_SERVICE_TAG, tag)
                 putInt(EXTRA_VERSION_CODE, versionCode)
             }
-            IShizukuService.Stub.asInterface(broker).attachUserService(serviceBinder, bundle)
+            ICockpitShellService.Stub.asInterface(broker).attachUserService(serviceBinder, bundle)
             true
         }.onFailure {
             Log.w(TAG, "attachUserService failed tag=$tag err=${it.javaClass.simpleName}: ${it.message}")
@@ -274,7 +288,7 @@ object ShellBrokerHub {
             return false
         }
         return runCatching {
-            IShizukuService.Stub.asInterface(broker).exit()
+            ICockpitShellService.Stub.asInterface(broker).exit()
             Log.i(TAG, "stopBuiltInServer: exit sent pid=${_builtInPid.value}")
             true
         }.onFailure {

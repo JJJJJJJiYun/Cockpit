@@ -11,6 +11,8 @@ import android.provider.Settings
 import android.view.Surface
 import android.view.MotionEvent
 import io.github.cockpit.BuildConfig
+import io.github.cockpit.shizuku.ICockpitShellService
+import io.github.cockpit.shizuku.ICockpitUserServiceConnection
 import io.github.cockpit.shizuku.ShellBrokerHub
 import io.github.cockpit.carui.AmapEntry
 import io.github.cockpit.carui.MapPresentation
@@ -31,10 +33,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import moe.shizuku.server.IShizukuService
-import moe.shizuku.server.IShizukuServiceConnection
-import rikka.shizuku.Shizuku
-import rikka.shizuku.ShizukuApiConstants
 import java.io.File
 
 /**
@@ -146,7 +144,7 @@ object SpikeShell {
     }
 
     /**
-     * 仅在代理跨通道热迁移时调用：显式向旧代理下发 `USER_SERVICE_ARG_REMOVE=true`，
+     * 仅在内置守护重启替换时调用：显式向旧代理下发 `USER_SERVICE_ARG_REMOVE=true`，
      * 促发旧 `SpikeShellService` 执行 `stopForServiceExit` 释放 `call-output-recovery` OFD 文件锁、
      * 虚拟屏和音频采集句柄，避免新代理接管通话恢复日志失败。
      */
@@ -155,14 +153,17 @@ object SpikeShell {
         runCatching { oldService?.releaseDisplay() }
         if (context != null && oldBroker.isBinderAlive) {
             runCatching {
-                val remote = IShizukuService.Stub.asInterface(oldBroker)
+                val remote = ICockpitShellService.Stub.asInterface(oldBroker)
                 val component = ComponentName(context.packageName, SpikeShellService::class.java.name)
                 val removeBundle = Bundle().apply {
-                    putParcelable(ShizukuApiConstants.USER_SERVICE_ARG_COMPONENT, component)
-                    userServiceTag(Process.myUid())?.let { putString(ShizukuApiConstants.USER_SERVICE_ARG_TAG, it) }
-                    putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_REMOVE, true)
+                    putParcelable(ShellBrokerHub.USER_SERVICE_ARG_COMPONENT, component)
+                    userServiceTag(Process.myUid())?.let { putString(ShellBrokerHub.USER_SERVICE_ARG_TAG, it) }
+                    putBoolean(ShellBrokerHub.USER_SERVICE_ARG_REMOVE, true)
                 }
-                remote.removeUserService(null, removeBundle)
+                val rc = remote.removeUserService(null, removeBundle)
+                if (rc != 0) {
+                    SpikeReport.add("SHELL", "旧代理退役 removeUserService 拒绝 rc=$rc")
+                }
             }.onFailure {
                 SpikeReport.add("SHELL", "旧代理退役 removeUserService 异常: ${it.javaClass.simpleName}")
             }
@@ -444,7 +445,7 @@ object SpikeShell {
         val deferred = CompletableDeferred<String>()
         val attempt = UserServiceBinding()
         val started = android.os.SystemClock.elapsedRealtime()
-        val conn = object : IShizukuServiceConnection.Stub() {
+        val conn = object : ICockpitUserServiceConnection.Stub() {
             private var callbackVersion = 0L
 
             override fun connected(binder: IBinder?) {
@@ -526,53 +527,51 @@ object SpikeShell {
     }
 
     private fun register(context: Context, broker: IBinder, attempt: UserServiceBinding,
-                         conn: IShizukuServiceConnection, isolated: Boolean) {
-        val remote = IShizukuService.Stub.asInterface(broker)
+                         conn: ICockpitUserServiceConnection, isolated: Boolean) {
+        val remote = ICockpitShellService.Stub.asInterface(broker)
         val component = ComponentName(context.packageName, SpikeShellService::class.java.name)
         val identity = Bundle().apply {
-            putParcelable(ShizukuApiConstants.USER_SERVICE_ARG_COMPONENT, component)
+            putParcelable(ShellBrokerHub.USER_SERVICE_ARG_COMPONENT, component)
             val tag = if (isolated) "map-u${Process.myUid() / 100_000}" else userServiceTag(Process.myUid())
-            tag?.let { putString(ShizukuApiConstants.USER_SERVICE_ARG_TAG, it) }
+            tag?.let { putString(ShellBrokerHub.USER_SERVICE_ARG_TAG, it) }
         }
         val options = Bundle(identity).apply {
-            putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DAEMON, false)
-            putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, if (isolated) "spike_map" else "spike")
-            putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
+            putBoolean(ShellBrokerHub.USER_SERVICE_ARG_DAEMON, false)
+            putString(ShellBrokerHub.USER_SERVICE_ARG_PROCESS_NAME, if (isolated) "spike_map" else "spike")
+            putBoolean(ShellBrokerHub.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 40)
+            putInt(ShellBrokerHub.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 40)
         }
-        SpikeReport.add("SHELL", "bindUserService lane=${if (isolated) "map" else "shared"}")
-        // The SDK caches callbacks by component and unbind(false) clears the whole set. Use the
-        // same AIDL and service identity, but keep both transactions on this broker and callback.
+        val lane = if (isolated) "map" else "shared"
+        SpikeReport.add("SHELL", "bindUserService lane=$lane")
+        // Keep both add/remove transactions bound to this broker and callback.
         var canDetach = false
         val rpcs = if (isolated) mapRpcs else bindingRpcs
         rpcs.start(broker, attempt, bind = {
             runCatching {
                 if (ShellBrokerHub.activeBinder() != broker) return@runCatching false
-                val supportsDetach = if (ShellBrokerHub.isBuiltInActive()) {
-                    true
-                } else {
-                    val version = Shizuku.getVersion()
-                    // Match the pinned 13.1.5 SDK's unbind(false) gate. Earlier servers
-                    // do not support detaching just this callback.
-                    @android.annotation.SuppressLint("RestrictedApi")
-                    val externalDetach = version >= 14 || (version == 13 && Shizuku.getServerPatchVersion() >= 4)
-                    externalDetach
-                }
                 if (attempt.closed.isCompleted || ShellBrokerHub.activeBinder() != broker) return@runCatching false
-                if (isolated && !supportsDetach) return@runCatching false
-                canDetach = supportsDetach
-                remote.addUserService(conn, options)
+                val rc = remote.addUserService(conn, options)
+                if (rc != 0) {
+                    SpikeReport.add("SHELL", "bindUserService 拒绝 lane=$lane rc=$rc")
+                    return@runCatching false
+                }
+                canDetach = true
                 true
             }
-                .onFailure { SpikeReport.add("SHELL", "bindUserService 异常: ${it.javaClass.simpleName}: ${it.message}") }
+                .onFailure { SpikeReport.add("SHELL", "bindUserService 异常 lane=$lane: ${it.javaClass.simpleName}: ${it.message}") }
                 .getOrDefault(false)
         }, unbind = {
             if (canDetach && broker.isBinderAlive) runCatching {
                 val remove = Bundle(identity).apply {
-                    putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_REMOVE, false)
+                    putBoolean(ShellBrokerHub.USER_SERVICE_ARG_REMOVE, false)
                 }
-                remote.removeUserService(conn, remove)
+                val rc = remote.removeUserService(conn, remove)
+                if (rc != 0) {
+                    SpikeReport.add("SHELL", "unbindUserService 拒绝 lane=$lane rc=$rc")
+                }
+            }.onFailure {
+                SpikeReport.add("SHELL", "unbindUserService 异常 lane=$lane: ${it.javaClass.simpleName}: ${it.message}")
             }
         })
     }
@@ -591,7 +590,7 @@ object SpikeShell {
         if (!current() || isConnected()) return "expired"
         val attempt = UserServiceBinding()
         val callback = CompletableDeferred<IBinder?>()
-        val conn = object : IShizukuServiceConnection.Stub() {
+        val conn = object : ICockpitUserServiceConnection.Stub() {
             override fun connected(binder: IBinder?) { callback.complete(binder) }
             override fun died() {
                 callback.complete(null)
@@ -691,11 +690,6 @@ object SpikeShell {
     fun status(): String = runCatching {
         liveService()?.status() ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
-
-    /** 真息屏：物理面板断电（系统保持唤醒），false=断电，true=点亮。 */
-    fun setPhysicalScreenPower(on: Boolean): Boolean = runCatching {
-        liveService()?.setPhysicalScreenPower(on) ?: false
-    }.getOrDefault(false)
 
     fun motion(displayId: Int, action: Int, x: Int, y: Int, downTimeMs: Long): String =
         call("motion") { it.motion(displayId, action, x, y, downTimeMs) }

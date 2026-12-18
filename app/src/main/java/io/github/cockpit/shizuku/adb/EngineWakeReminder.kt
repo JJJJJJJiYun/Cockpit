@@ -51,9 +51,9 @@ internal data class EngineTileState(
 
 /**
  * 「重启后零忘开」纯逻辑决策与冷却防抖策略（支持 JVM 单元测试）：
- * - 以经过授权验证的就绪态 `isAuthorizedReady` 为准（避免外部 Shizuku 未授权时误判就绪）；
+ * - 以经过授权验证的就绪态 `isAuthorizedReady` 为准；
  * - 车机蓝牙 ACL 抖动施加冷却窗口（默认 120s），避免连续重连刷屏；
- * - 磁贴展示状态与授权就绪态、代理来源、配对状态、唤醒忙碌态严格对应。
+ * - 磁贴展示状态与授权就绪态、内置代理状态、配对状态、唤醒忙碌态严格对应。
  */
 internal object EngineWakeReminderPolicy {
     const val DEFAULT_CAR_ACL_COOLDOWN_MS = 120_000L
@@ -95,11 +95,6 @@ internal object EngineWakeReminderPolicy {
             label = "Cockpit 引擎",
             subtitle = "内置已就绪",
         )
-        isAuthorizedReady && brokerKind == ShellBrokerKind.ExternalShizuku -> EngineTileState(
-            kind = EngineTileKind.ACTIVE,
-            label = "Cockpit 引擎",
-            subtitle = "Shizuku 已就绪",
-        )
         isBusy -> EngineTileState(
             kind = EngineTileKind.BUSY,
             label = "Cockpit 引擎",
@@ -109,11 +104,6 @@ internal object EngineWakeReminderPolicy {
             kind = EngineTileKind.INACTIVE,
             label = "Cockpit 引擎",
             subtitle = "需唤醒",
-        )
-        brokerKind == ShellBrokerKind.ExternalShizuku -> EngineTileState(
-            kind = EngineTileKind.INACTIVE,
-            label = "Cockpit 引擎",
-            subtitle = "Shizuku 待授权",
         )
         else -> EngineTileState(
             kind = EngineTileKind.INACTIVE,

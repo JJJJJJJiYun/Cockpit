@@ -2,7 +2,7 @@ package io.github.cockpit.shizuku.server
 
 import android.os.ParcelFileDescriptor
 import android.util.Log
-import moe.shizuku.server.IRemoteProcess
+import io.github.cockpit.shizuku.ICockpitRemoteProcess
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Collections
@@ -66,14 +66,14 @@ internal class ActiveProcessRegistry<P : Any>(
 }
 
 /**
- * 将 `java.lang.Process` 桥接为 Shizuku AIDL [IRemoteProcess]（运行在 UID 2000 守护进程中）。
+ * 将 `java.lang.Process` 桥接为自有 AIDL [ICockpitRemoteProcess]（运行在 UID 2000 守护进程中）。
  * 注意：构造阶段不启动回收线程，调用方必须先向 [ActiveProcessRegistry] 完成登记后再调用 [startReaper]，
  * 消除快速退出命令先于登记完成而残留在进程表的竞态。
  */
 internal class RemoteProcessHolder(
     private val process: Process,
     private val onFinished: () -> Unit = {},
-) : IRemoteProcess.Stub() {
+) : ICockpitRemoteProcess.Stub() {
     private val lock = Any()
     private var stdinExported = false
     private var stdoutExported = false

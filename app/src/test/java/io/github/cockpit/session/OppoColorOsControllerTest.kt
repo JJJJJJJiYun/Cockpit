@@ -777,128 +777,6 @@ class OppoColorOsControllerTest {
         }
     }
 
-    private class Screen(scope: CoroutineScope) {
-        val calls = mutableListOf<Boolean>()
-        var ready = true
-        var pending = false
-        var requestedShell = 0
-        var allow = true
-        var persist = true
-        var beforeOff: () -> Unit = {}
-        var result: (Boolean) -> Boolean = { true }
-        val guard = CarPlusScreenPowerGuard(scope, {}, setPower = {
-            assertTrue(pending)
-            calls.add(it)
-            result(it)
-        }, shellReady = { ready }, readPending = { pending }, writePending = {
-            if (persist) pending = it
-            if (it) beforeOff()
-            persist
-        }, graceDelayMs = 100, onShellNeeded = { requestedShell++ })
-        fun off(video: Long = 1) = guard.scheduleOff(video) { allow }
-    }
-
-    @Test fun repeatedFramesDoNotResetDelayAndResourceLossRestoresOnce() = runTest {
-        val s = Screen(backgroundScope)
-        s.off()
-        testScheduler.advanceTimeBy(80)
-        s.off()
-        assertTrue(s.calls.isEmpty())
-        testScheduler.advanceTimeBy(21)
-        assertEquals(listOf(false), s.calls)
-        s.guard.retryPending("refresh while projecting")
-        testScheduler.runCurrent()
-        assertEquals(listOf(false), s.calls)
-        s.guard.videoLost()
-        s.guard.restore("disconnect")
-        testScheduler.runCurrent()
-        assertEquals(listOf(false, true), s.calls)
-        assertFalse(s.pending)
-    }
-
-    @Test fun cancellationAndFinalGenerationCheckPreventLateOff() = runTest {
-        val s = Screen(backgroundScope)
-        s.off()
-        testScheduler.advanceTimeBy(50)
-        s.guard.restore("disconnect")
-        testScheduler.advanceTimeBy(100)
-        s.beforeOff = { s.guard.restore("off during persistence") }
-        s.off(2)
-        testScheduler.advanceTimeBy(101)
-        s.beforeOff = { s.allow = false }
-        s.off(3)
-        testScheduler.advanceTimeBy(101)
-        s.allow = true
-        s.persist = false
-        s.off(4)
-        testScheduler.advanceTimeBy(101)
-        assertTrue(s.calls.isEmpty())
-        assertFalse(s.pending)
-    }
-
-    @Test fun restoreDuringBlockingOffIsNonBlockingAndSerializesOnAfterOff() = runBlocking {
-        val caller = Thread.currentThread()
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        val restored = CountDownLatch(1)
-        val calls = mutableListOf<Boolean>()
-        val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val guard = CarPlusScreenPowerGuard(worker, {}, setPower = { on ->
-            assertNotSame(caller, Thread.currentThread())
-            calls.add(on)
-            if (!on) {
-                entered.countDown()
-                assertTrue(release.await(3, TimeUnit.SECONDS))
-            } else restored.countDown()
-            true
-        }, shellReady = { true }, readPending = { false }, writePending = { true }, graceDelayMs = 0)
-        try {
-            guard.scheduleOff(1) { true }
-            assertTrue(entered.await(3, TimeUnit.SECONDS))
-            guard.restore("disconnect while in Binder")
-            assertEquals(listOf(false), calls)
-            release.countDown()
-            assertTrue(restored.await(3, TimeUnit.SECONDS))
-            assertEquals(listOf(false, true), calls)
-        } finally {
-            release.countDown()
-            worker.cancel()
-        }
-    }
-
-    @Test fun offErrorAfterInvocationRetainsPendingUntilRebind() = runTest {
-        val s = Screen(backgroundScope)
-        s.result = { on -> if (!on) { s.ready = false; error("binder died") }; true }
-        s.off()
-        testScheduler.advanceTimeBy(101)
-        assertTrue(s.pending)
-        s.guard.restore("disconnect")
-        testScheduler.runCurrent()
-        assertTrue(s.pending)
-        s.ready = true
-        s.guard.retryPending("bound")
-        testScheduler.runCurrent()
-        assertEquals(listOf(false, true), s.calls)
-        assertFalse(s.pending)
-    }
-
-    @Test fun failedOnAndProcessRestartKeepPendingUntilSuccessfulRetry() = runTest {
-        val s = Screen(backgroundScope)
-        s.off()
-        testScheduler.advanceTimeBy(101)
-        s.result = { s.ready = false; false }
-        s.guard.restore("disconnect")
-        testScheduler.runCurrent()
-        assertEquals(listOf(false, true), s.calls)
-        assertTrue(s.pending)
-        val restarted = Screen(backgroundScope)
-        restarted.pending = s.pending
-        restarted.guard.retryPending("startup")
-        testScheduler.runCurrent()
-        assertEquals(listOf(true), restarted.calls)
-        assertFalse(restarted.pending)
-    }
-
     @Test fun zeroFrameTimerReportsOnceAndIgnoresRetiredEngine() = runTest {
         val logs = mutableListOf<String>()
         scheduleCarPlusVideoDiagnostic({ VideoStats() }, logs::add)
@@ -927,31 +805,6 @@ class OppoColorOsControllerTest {
         job.cancelAndJoin()
         assertEquals(listOf(5L), cancelled)
         assertEquals(0L, connecting.get())
-    }
-
-    @Test fun failedOffWithLiveBinderIsCompensatedImmediately() = runTest {
-        val s = Screen(backgroundScope)
-        s.result = { on -> on }
-        s.off()
-        testScheduler.advanceTimeBy(101)
-        assertEquals(listOf(false, true), s.calls)
-        assertFalse(s.pending)
-    }
-
-    @Test fun offlineAtRestoreDoesNotDiscardPendingOn() = runTest {
-        val s = Screen(backgroundScope)
-        s.off()
-        testScheduler.advanceTimeBy(101)
-        s.ready = false
-        s.guard.restore("binder died")
-        testScheduler.runCurrent()
-        assertTrue(s.pending)
-        assertEquals(1, s.requestedShell)
-        s.ready = true
-        s.guard.retryPending("rebound")
-        testScheduler.runCurrent()
-        assertEquals(listOf(false, true), s.calls)
-        assertFalse(s.pending)
     }
 
     @Test fun nightModeSecondSwitchDropStillRestoresOriginalMode() = runTest {
@@ -995,21 +848,6 @@ class OppoColorOsControllerTest {
         testScheduler.runCurrent()
         assertEquals("auto", mode)
         assertEquals("", backup)
-    }
-
-    @Test fun screenOffDeferredWhenShellOfflineRetriesOnceShellRebinds() = runTest {
-        val s = Screen(backgroundScope)
-        s.ready = false
-        s.off()
-        testScheduler.advanceTimeBy(101)
-        assertTrue(s.calls.isEmpty())
-        assertEquals(1, s.requestedShell)
-
-        s.ready = true
-        s.guard.retryPending("rebound")
-        testScheduler.advanceTimeBy(101)
-        assertEquals(listOf(false), s.calls)
-        assertTrue(s.pending)
     }
 
     @Test fun voiceFallbackPreservesSuccessStderrAndNonOppoUsesOnlyKeyEvent() = runBlocking {

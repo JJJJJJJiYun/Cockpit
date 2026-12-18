@@ -2,7 +2,6 @@ package io.github.cockpit.shizuku.server
 
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.Bundle
@@ -14,13 +13,11 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import io.github.cockpit.BuildConfig
+import io.github.cockpit.shizuku.ICockpitRemoteProcess
+import io.github.cockpit.shizuku.ICockpitShellService
+import io.github.cockpit.shizuku.ICockpitUserServiceConnection
 import io.github.cockpit.shizuku.InternalShellProvider
 import io.github.cockpit.shizuku.ShellBrokerHub
-import moe.shizuku.server.IRemoteProcess
-import moe.shizuku.server.IShizukuApplication
-import moe.shizuku.server.IShizukuService
-import moe.shizuku.server.IShizukuServiceConnection
-import rikka.shizuku.ShizukuApiConstants
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -403,7 +400,7 @@ class CockpitShellServer private constructor(
     private val serverVersionCode: Int,
     private val systemContext: Context?,
     private val singletonLock: SingletonFileLock,
-) : IShizukuService.Stub() {
+) : ICockpitShellService.Stub() {
 
     private val targetPackage: String = ServerIdentityVerifier.FIXED_PACKAGE
     private val userId: Int = targetUid / 100_000
@@ -421,7 +418,7 @@ class CockpitShellServer private constructor(
 
     private val activeProcesses = ActiveProcessRegistry<RemoteProcessHolder> { it.destroy() }
 
-    private val registry = UserServiceRegistry<IBinder, IShizukuServiceConnection, IBinder.DeathRecipient, java.lang.Process>(
+    private val registry = UserServiceRegistry<IBinder, ICockpitUserServiceConnection, IBinder.DeathRecipient, java.lang.Process>(
         isAlive = { it.isBinderAlive },
         connectionKey = { it.asBinder() },
     )
@@ -449,7 +446,7 @@ class CockpitShellServer private constructor(
         }.getOrDefault(PackageManager.PERMISSION_DENIED)
     }
 
-    override fun newProcess(cmd: Array<String>?, env: Array<String>?, dir: String?): IRemoteProcess {
+    override fun newProcess(cmd: Array<String>?, env: Array<String>?, dir: String?): ICockpitRemoteProcess {
         val startedAt = SystemClock.elapsedRealtime()
         val argv = cmd?.takeIf { it.isNotEmpty() } ?: throw IllegalArgumentException("cmd is empty")
         val prog = argv[0]
@@ -484,27 +481,7 @@ class CockpitShellServer private constructor(
         return holder
     }
 
-    override fun getSELinuxContext(): String = runCatching {
-        File("/proc/self/attr/current").readText().trim('\u0000', '\n', ' ')
-    }.getOrDefault("u:r:shell:s0")
-
-    override fun getSystemProperty(name: String?, defaultValue: String?): String? {
-        if (name.isNullOrBlank()) return defaultValue
-        return runCatching {
-            val sp = Class.forName("android.os.SystemProperties")
-            sp.getMethod("get", String::class.java, String::class.java).invoke(null, name, defaultValue ?: "") as? String
-        }.getOrDefault(defaultValue)
-    }
-
-    override fun setSystemProperty(name: String?, value: String?) {
-        if (name.isNullOrBlank()) return
-        runCatching {
-            val sp = Class.forName("android.os.SystemProperties")
-            sp.getMethod("set", String::class.java, String::class.java).invoke(null, name, value ?: "")
-        }
-    }
-
-    override fun addUserService(conn: IShizukuServiceConnection?, options: Bundle?): Int {
+    override fun addUserService(conn: ICockpitUserServiceConnection?, options: Bundle?): Int {
         val startedAt = SystemClock.elapsedRealtime()
         if (conn == null || options == null) {
             Log.w(TAG, "addUserService rejected reason=null_args userId=$userId")
@@ -512,7 +489,7 @@ class CockpitShellServer private constructor(
         }
         options.classLoader = ComponentName::class.java.classLoader
         @Suppress("DEPRECATION")
-        val component = options.getParcelable<ComponentName>(ShizukuApiConstants.USER_SERVICE_ARG_COMPONENT)
+        val component = options.getParcelable<ComponentName>(ShellBrokerHub.USER_SERVICE_ARG_COMPONENT)
             ?: run {
                 Log.w(TAG, "addUserService rejected reason=missing_component userId=$userId")
                 return -1
@@ -521,10 +498,10 @@ class CockpitShellServer private constructor(
             Log.w(TAG, "addUserService rejected reason=pkg_mismatch pkg=${component.packageName} userId=$userId")
             throw SecurityException("Component package mismatch: ${component.packageName}")
         }
-        val tag = options.getString(ShizukuApiConstants.USER_SERVICE_ARG_TAG)?.takeIf { it.isNotBlank() }
+        val tag = options.getString(ShellBrokerHub.USER_SERVICE_ARG_TAG)?.takeIf { it.isNotBlank() }
             ?: component.className
-        val requestedVer = options.getInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, 0)
-        val processName = options.getString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME)?.takeIf { it.isNotBlank() }
+        val requestedVer = options.getInt(ShellBrokerHub.USER_SERVICE_ARG_VERSION_CODE, 0)
+        val processName = options.getString(ShellBrokerHub.USER_SERVICE_ARG_PROCESS_NAME)?.takeIf { it.isNotBlank() }
             ?: "spike"
 
         val outcome = registry.add(
@@ -574,7 +551,7 @@ class CockpitShellServer private constructor(
         return 0
     }
 
-    private fun registerConnDeathForGeneration(tag: String, generation: Long, conn: IShizukuServiceConnection) {
+    private fun registerConnDeathForGeneration(tag: String, generation: Long, conn: ICockpitUserServiceConnection) {
         val cbBinder = conn.asBinder()
         val death = IBinder.DeathRecipient {
             registry.onConnectionDied(tag, generation, conn)
@@ -592,7 +569,7 @@ class CockpitShellServer private constructor(
         }
     }
 
-    override fun removeUserService(conn: IShizukuServiceConnection?, options: Bundle?): Int {
+    override fun removeUserService(conn: ICockpitUserServiceConnection?, options: Bundle?): Int {
         val startedAt = SystemClock.elapsedRealtime()
         if (options == null) {
             Log.w(TAG, "removeUserService rejected reason=null_options userId=$userId")
@@ -600,13 +577,13 @@ class CockpitShellServer private constructor(
         }
         options.classLoader = ComponentName::class.java.classLoader
         @Suppress("DEPRECATION")
-        val component = options.getParcelable<ComponentName>(ShizukuApiConstants.USER_SERVICE_ARG_COMPONENT)
-        val tag = options.getString(ShizukuApiConstants.USER_SERVICE_ARG_TAG)?.takeIf { it.isNotBlank() }
+        val component = options.getParcelable<ComponentName>(ShellBrokerHub.USER_SERVICE_ARG_COMPONENT)
+        val tag = options.getString(ShellBrokerHub.USER_SERVICE_ARG_TAG)?.takeIf { it.isNotBlank() }
             ?: component?.className ?: run {
                 Log.w(TAG, "removeUserService rejected reason=missing_tag userId=$userId")
                 return -1
             }
-        val removeService = options.getBoolean(ShizukuApiConstants.USER_SERVICE_ARG_REMOVE, true)
+        val removeService = options.getBoolean(ShellBrokerHub.USER_SERVICE_ARG_REMOVE, true)
         val result = registry.remove(tag, conn, removeService)
         result.unlinkedConnDeath?.let { d -> conn?.let { runCatching { it.asBinder().unlinkToDeath(d, 0) } } }
         result.removedServiceDeath?.let { (b, d) -> runCatching { b.unlinkToDeath(d, 0) } }
@@ -672,24 +649,12 @@ class CockpitShellServer private constructor(
         }
     }
 
-    override fun requestPermission(requestCode: Int) {}
-
     override fun checkSelfPermission(): Boolean = Binder.getCallingUid() == targetUid
-
-    override fun shouldShowRequestPermissionRationale(): Boolean = false
-
-    override fun attachApplication(application: IShizukuApplication?, args: Bundle?) {}
 
     override fun exit() {
         Log.i(TAG, "exit received pid=${Process.myPid()} userId=$userId")
         shutdownAndExit("rpc_exit", 0)
     }
-
-    override fun dispatchPackageChanged(intent: Intent?) {}
-    override fun isHidden(uid: Int): Boolean = false
-    override fun dispatchPermissionConfirmationResult(requestUid: Int, requestPid: Int, requestCode: Int, data: Bundle?) {}
-    override fun getFlagsForUid(uid: Int, mask: Int): Int = 0
-    override fun updateFlagsForUid(uid: Int, mask: Int, value: Int) {}
 
     private fun shutdownAndExit(reason: String, code: Int) {
         if (shuttingDown) return
@@ -744,7 +709,7 @@ class CockpitShellServer private constructor(
     }
 
     private fun spawnChildUserService(
-        entry: UserServiceRegistry.Entry<IBinder, IShizukuServiceConnection, IBinder.DeathRecipient, java.lang.Process>,
+        entry: UserServiceRegistry.Entry<IBinder, ICockpitUserServiceConnection, IBinder.DeathRecipient, java.lang.Process>,
         token: String,
     ) {
         val verified = verifyHostIdentityOrShutdown("spawn") ?: run {
@@ -828,6 +793,7 @@ class CockpitShellServer private constructor(
             putBinder(ShellBrokerHub.EXTRA_BINDER, this@CockpitShellServer)
             putInt(ShellBrokerHub.EXTRA_PID, Process.myPid())
             putInt(ShellBrokerHub.EXTRA_VERSION_CODE, serverVersionCode)
+            putInt(ShellBrokerHub.EXTRA_IPC_PROTOCOL_VERSION, ShellBrokerHub.IPC_PROTOCOL_VERSION)
         }
         val reply = runCatching {
             BinderDeliveryCompat.callProvider(

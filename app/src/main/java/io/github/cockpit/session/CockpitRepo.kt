@@ -134,44 +134,41 @@ object CockpitRepo {
     private val oppoQuickConnectGuard = OppoQuickConnectGuard()
     private var carPlusZeroFrameWatchdogJob: Job? = null
 
-    internal fun restoreCarPlusScreenPowerNow() {
-        carPlusScreenPowerGuard.restore("用户关闭自动息屏开关")
-    }
-
     internal fun restoreCarPlusNightModeNow() {
         carPlusNightModeBridge.restoreIfNeeded(connectionAttemptId, "用户关闭日夜同步")
     }
 
-    private fun retireCarPlusVideo(reason: String) {
+    /**
+     * 复用 [autoConnectChanges] 互斥锁，确保与后台 `beginConnect()` 串行：
+     * 仅在锁内复核无活跃会话且链路空闲、OPPO Car+ 可用且当前来源非 `carwith` 时才清理旧评估并补锁来源。
+     */
+    internal suspend fun autoLockOppoCarPlusSourceIfIdle(context: Context): Boolean =
+        autoLockOppoCarPlusSourceLocked(
+            mutex = autoConnectChanges,
+            isIdle = {
+                val link = _snapshots.value.link
+                link !is LinkState.Connected && link !is LinkState.Negotiating &&
+                    link !is LinkState.Stopping && !hasCurrentSession
+            },
+            isOppoReady = { StartupRequirements.canLaunchCarWith(context, CarWithSourceProvider.Oppo) },
+            currentSource = { SettingsStore.carSource },
+            applyLock = {
+                clearVideoAssessment()
+                SettingsStore.carSource = "carwith"
+                SettingsRevision.bump()
+                log("STARTUP: 检测到 OPPO Car+ 已恢复，空闲态自动锁定画面来源=carwith")
+            },
+        )
+
+    private fun retireCarPlusVideo() {
         carPlusZeroFrameWatchdogJob?.cancel()
         carPlusZeroFrameWatchdogJob = null
-        carPlusScreenPowerGuard.restore(reason)
-    }
-
-    private val screenRebinding = AtomicBoolean()
-
-    private fun rebindForScreenRestore() {
-        val context = appContext() ?: return
-        if (!ShizukuTools.isReady || !screenRebinding.compareAndSet(false, true)) return
-        scope.launch {
-            try {
-                if (!SpikeShell.isConnected()) SpikeShell.connect(context)
-                if (SpikeShell.isConnected()) carPlusScreenPowerGuard.retryPending("Shell 恢复可用")
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                log("CARPLUS-SCREEN: 重新绑定失败 ${error.javaClass.simpleName}")
-            } finally {
-                screenRebinding.set(false)
-            }
-        }
     }
 
     private fun retryCarPlusRecovery() {
         val attempt = connectionAttemptId
         scope.launch {
             if (!ShizukuTools.isReady) return@launch
-            carPlusScreenPowerGuard.retryPending("系统状态刷新")
             fun idle() = !sessionLive.get() && connectionAttemptId == attempt
             carPlusNightModeBridge.restoreIfNeeded(attempt, "系统状态刷新") {
                 idle() || (connectionAttemptId == attempt && !SettingsStore.carPlusSyncNightMode)
@@ -192,7 +189,6 @@ object CockpitRepo {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val carPlusNightModeBridge = CarPlusNightModeBridge(scope, ::log)
-    private val carPlusScreenPowerGuard = CarPlusScreenPowerGuard(scope, ::log, onShellNeeded = ::rebindForScreenRestore)
     private val audioScheduling = AudioScheduling()
     private val mediaLog = MediaDiagnosticLog(eventClock = System::currentTimeMillis) { line, wallMs ->
         writeLog(line, wallMs)
@@ -585,7 +581,7 @@ object CockpitRepo {
                     }
                 } catch (cancelled: CancellationException) {
                     engineCallbacks.retire()
-                    retireCarPlusVideo("引擎退出")
+                    retireCarPlusVideo()
                     hfpTimeline.retire(callbackOwner)
                     SettingsStore.videoCapabilities.clear()
                     throw cancelled
@@ -881,7 +877,8 @@ object CockpitRepo {
                                 }
                             }
                         }
-                        if (SettingsStore.autoConnect && SettingsStore.carSource == "car_ui" && !hasCurrentSession) {
+                        if (SettingsStore.autoConnect && !hasCurrentSession &&
+                            (SettingsStore.carSource == "car_ui" || SettingsStore.autoEnableWifiOnConnect)) {
                             startAutomaticListening(app)
                         }
                     }
@@ -929,9 +926,6 @@ object CockpitRepo {
             // 恢复日志记录开关（诊断页切换过则沿用）
             logRecording = SettingsStore.debugLogEnabled
             _snapshots.update { it.copy(logRecording = logRecording) }
-            SpikeShell.onServiceReady = {
-                carPlusScreenPowerGuard.retryPending("Shell 重新绑定")
-            }
             scope.launch {
                 var wasReady = false
                 ShizukuTools.status.collect { state ->
@@ -1730,7 +1724,11 @@ object CockpitRepo {
         } else null
         val confirmationDeadline = SystemClock.elapsedRealtime() + CtrlInvitationInbox.CONFIRMATION_WAIT_MILLIS
         scope.launch {
-            if (!hasCurrentSession && !ShizukuTools.verifyReady() && !manual && SettingsStore.carSource == "car_ui") {
+            val wifiCurrentlyOff = runCatching {
+                context.applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)?.isWifiEnabled == false
+            }.getOrDefault(false)
+            if (!hasCurrentSession && !ShizukuTools.verifyReady() && !manual &&
+                (SettingsStore.carSource == "car_ui" || (wifiCurrentlyOff && SettingsStore.autoEnableWifiOnConnect))) {
                 // Wait outside autoConnectChanges. Keep the original peer, timestamp and service ticket.
                 ShizukuTools.awaitWakeGrant()
             }
@@ -1991,7 +1989,7 @@ object CockpitRepo {
             .onFailure { log("SERVICE: 会话保活启动失败：${it.message}") }
         // 阶段计时基准：之后每条 CONNECT 日志都带 +Nms，一眼看出卡在哪一步
         sessionStageStart = System.currentTimeMillis()
-        push(link = LinkState.Negotiating("检查 Shizuku"))
+        push(link = LinkState.Negotiating("检查内置引擎"))
         connectJob?.cancel()
         connectJob = scope.launchConnectionAttempt(attempt,
             cancelInbound = { prepared?.cancelPreparedInbound(it) },
@@ -2487,8 +2485,13 @@ object CockpitRepo {
     fun startAutomaticListening(context: Context): Job {
         init(context)
         return scope.launch {
-            if (!hasCurrentSession && automaticConnectionAllowed && SettingsStore.carSource == "car_ui" &&
-                !ShizukuTools.isReady) ShizukuTools.awaitWakeGrant()
+            val wifiCurrentlyOff = runCatching {
+                context.applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)?.isWifiEnabled == false
+            }.getOrDefault(false)
+            if (!hasCurrentSession && automaticConnectionAllowed && !ShizukuTools.isReady &&
+                (SettingsStore.carSource == "car_ui" || (wifiCurrentlyOff && SettingsStore.autoEnableWifiOnConnect))) {
+                ShizukuTools.awaitWakeGrant()
+            }
             var standbyCoordinator: Iap2Coordinator? = null
             var standbySelection = 0L
             var standbyAttempt = 0L
@@ -4141,10 +4144,35 @@ object CockpitRepo {
         connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.DEPENDENCIES_CHECKED, preflight)
         log("PREFLIGHT: $preflight；${findings.joinToString("；").ifBlank { "依赖检查通过" }}")
         var discoveryJob: Job? = null
+        var autoWifiJob: Job? = null
         val caff = CaffAttempt(context, diagnosticId, wakePeer)
         var connectionEndpoints: Pair<Long, CarHotspotReconnect.EndpointInbox>? = null
         val invited = java.util.concurrent.atomic.AtomicBoolean(false)
         try {
+            if (SettingsStore.autoEnableWifiOnConnect && ShizukuTools.isReady && dependencies.wifiEnabled == false) {
+                val appCtx = context.applicationContext
+                autoWifiJob = CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch(Dispatchers.IO) {
+                    try {
+                        io.github.cockpit.net.AutoWifiEnabler.ensureEnabled(
+                            enabled = { SettingsStore.autoEnableWifiOnConnect },
+                            isWifiEnabled = {
+                                runCatching {
+                                    appCtx.getSystemService(android.net.wifi.WifiManager::class.java)?.isWifiEnabled == true
+                                }.getOrDefault(false)
+                            },
+                            shizukuReady = { ShizukuTools.isReady },
+                            log = ::log,
+                            stillCurrent = { sessionLive.get() && connectionAttemptId == diagnosticId && !userDisconnectRequested },
+                            source = if (manual) "manual-connect" else "acl-connect",
+                            attemptKey = diagnosticId,
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (t: Throwable) {
+                        log("AUTO-WIFI: 预热开启 WLAN 异常（已隔离）：${t.javaClass.simpleName}: ${t.message}")
+                    }
+                }
+            }
             if (!precheckDegradedMode(context)) return
             // 无 Shizuku 时由系统处理入网确认。手机身份在下面单独解析。
             if (!ShizukuTools.isReady) {
@@ -5227,7 +5255,7 @@ object CockpitRepo {
                         if (!sessionLive.get() || connectionAttemptId != diagnosticId || sessionSockets !== sockets) return
                         hfpTimeline.retire(engineCallbacks.current())
                         engineCallbacks.retire()
-                        retireCarPlusVideo("引擎退出")
+                        retireCarPlusVideo()
                         SettingsStore.receiverMaxFps = null
                         io.github.cockpit.carui.CarDisplayLayout.viewAreaChoices.value = null
                         io.github.cockpit.carui.CarReceiverUi.reset()
@@ -5384,6 +5412,7 @@ object CockpitRepo {
                 it.second.close()
             }
             caff.close(invited.get())
+            autoWifiJob?.cancel()
             discoveryJob?.cancel()
         }
     }
@@ -5597,7 +5626,7 @@ object CockpitRepo {
         // Display and encoder cleanup can block in shell calls, so it runs asynchronously.
         sessionUiJob?.cancel()
         sessionUiJob = null
-        retireCarPlusVideo("会话结束")
+        retireCarPlusVideo()
         val releasedAttempt = connectionAttemptId
         carPlusNightModeBridge.restoreIfNeeded(releasedAttempt, "会话结束")
         if (stopOrigin == "app_stop") {
@@ -7754,18 +7783,6 @@ object CockpitRepo {
                 else s.copy(pipeline = next)
             }
             if (_snapshots.value.pipeline == next) {
-                if (carWithLinkHudFallbackAllowed && SettingsStore.carPlusAutoScreenOff && next.hasCarPlusVideo()) {
-                    val attempt = connectionAttemptId
-                    val engine = engineCallbacks.current()
-                    carPlusScreenPowerGuard.scheduleOff(next.generation) {
-                        sessionLive.get() && streaming && connectionAttemptId == attempt &&
-                            engineCallbacks.isCurrent(engine) && carWithLinkHudFallbackAllowed &&
-                            SettingsStore.carPlusAutoScreenOff && proactiveActivation.get()?.rejected != true &&
-                            _snapshots.value.pipeline.let { it.generation == next.generation && it.hasCarPlusVideo() }
-                    }
-                } else {
-                    carPlusScreenPowerGuard.videoLost()
-                }
                 next.videoTcpEvidence?.let { connectionDiagnostics.videoSample(connectionAttemptId, engineCallbacks.current(), it) }
                 // Bounded observation only: no retry, ownership claim or success inference.
                 val key = "${next.activationLabel}/${next.wifiIap2}/${next.audioReady}"
@@ -7807,7 +7824,7 @@ object CockpitRepo {
             val engineNetwork = sockets?.network
             if ((state == "failed" || state == "ended") && sessionSockets === sockets &&
                 engineCallbacks.isCurrent(callbackOwner)) sockets?.noteTransportEnded()
-            if (state in setOf("failed", "ended", "error", "stopping")) retireCarPlusVideo("引擎状态 $state")
+            if (state in setOf("failed", "ended", "error", "stopping")) retireCarPlusVideo()
             val activation = proactiveActivation.get()
             if (state in setOf("failed", "ended", "error") && activation?.interceptTerminal(detail) == true) {
                 if (sessionSockets === sockets && engineCallbacks.isCurrent(callbackOwner)) sockets?.noteTransportEnded()
@@ -7969,7 +7986,7 @@ object CockpitRepo {
                     // The source service already receives and caches independently.
                     val ctx = appContext()
                     if (carWithLinkHudFallbackAllowed) {
-                        log("CARPLUS-CAP: profile=${headUnitProfile.protocolProfileId} source=$sessionCarSource provider=${carWithEntries.provider(connectionAttemptId)} hud=$hudNavigationAllowed linkFallback=$carWithLinkHudFallbackAllowed instrument=$carWithInstrumentMapAllowed shizuku=${ShizukuTools.isReady} shellBound=${io.github.cockpit.spike.SpikeShell.userServiceBinder != null} codec=${SettingsStore.videoCodec} fps=${SettingsStore.videoFps} qcPause=${SettingsStore.oppoAutoPauseQuickConnect} nightSync=${SettingsStore.carPlusSyncNightMode} autoScreenOff=${SettingsStore.carPlusAutoScreenOff}")
+                        log("CARPLUS-CAP: profile=${headUnitProfile.protocolProfileId} source=$sessionCarSource provider=${carWithEntries.provider(connectionAttemptId)} hud=$hudNavigationAllowed linkFallback=$carWithLinkHudFallbackAllowed instrument=$carWithInstrumentMapAllowed shizuku=${ShizukuTools.isReady} shellBound=${io.github.cockpit.spike.SpikeShell.userServiceBinder != null} codec=${SettingsStore.videoCodec} fps=${SettingsStore.videoFps} qcPause=${SettingsStore.oppoAutoPauseQuickConnect} nightSync=${SettingsStore.carPlusSyncNightMode}")
                         if (SettingsStore.debugLogEnabled) {
                             val np = MusicBridge.state.value
                             log("CARPLUS-MEDIA: available=${np.available} status=${np.playbackStatus} hasTitle=${np.title.isNotBlank()} hasArt=${np.albumArt != null}")
@@ -10008,4 +10025,16 @@ object CockpitRepo {
         }, canFallback = canStart)
         return if (launched) shellStatus else "已跳过过期 CarWith 启动 attempt=$attempt"
     }
+}
+
+internal suspend fun autoLockOppoCarPlusSourceLocked(
+    mutex: kotlinx.coroutines.sync.Mutex,
+    isIdle: () -> Boolean,
+    isOppoReady: () -> Boolean,
+    currentSource: () -> String,
+    applyLock: () -> Unit,
+): Boolean = mutex.withLock {
+    if (!isIdle() || currentSource() == "carwith" || !isOppoReady()) return@withLock false
+    applyLock()
+    true
 }
