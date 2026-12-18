@@ -690,6 +690,263 @@ class TripHealthTest {
         assertTrue(codec.load().isEmpty())
     }
 
+    @Test
+    fun unconnectedBackgroundRetryIsSuppressedAndStillBackfillsQuickConnectToPreviousTrip() {
+        val file = File(tempFolder.root, "trip_retry_backfill.json")
+        val codec = TripHealthFileCodec(file, maxRecords = 20)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val repo = TripHealthRepository(executor)
+            repo.attachCodecAndLoad(codec)
+            var nowMono = 10_000L
+            val coordinator = TripHealthCoordinator(
+                repository = repo,
+                clockMonoMs = { nowMono },
+            )
+            val profile = HeadUnitProfiles.BMW_ID85.id
+
+            // 1) ATTEMPT#1 手动建链并正常驾驶 26 分钟，快连已暂停
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 1L, connectionAttemptSource = "manual", link = LinkState.Negotiating("等待车机")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_000_000L, nowMono,
+            )
+            coordinator.onLogLine("CARPLUS-QC: attempt=1 已确认暂停 1/1 项 [oplus_app_secure/key:1->0] code=0 elapsedMs=120", nowMono + 1_000L)
+            nowMono = 46_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(
+                    connectionAttemptId = 1L,
+                    connectionAttemptSource = "manual",
+                    link = LinkState.Connected("BMW M2", 1_700_000_036_000L),
+                    wifiFrequencyMhz = 5785,
+                    pipeline = PipelineDiagnostics(generation = 1L, active = true, videoStream = "READY"),
+                ),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_036_000L, nowMono,
+            )
+            // 下车车机关闭事件通道 -> ATTEMPT#1 正常结束归档（此时快连处于 12s 防抖等待期）
+            nowMono = 1_588_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 1L, connectionAttemptSource = "manual", link = LinkState.Idle),
+                ShellBrokerKind.BuiltIn, profile, 1_700_001_578_000L, nowMono,
+            )
+            assertEquals(1, repo.history.value.size)
+            assertEquals(1L, repo.history.value.single().attemptId)
+            assertEquals("已避让", repo.history.value.single().quickConnectAction)
+
+            // 2) 2 秒后自动发起 ATTEMPT#2 source=retry，干等 25.7 秒直到车机 Wi-Fi 断电退出（从未 Connected）
+            nowMono = 1_590_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 2L, connectionAttemptSource = "retry", link = LinkState.Negotiating("等待车机邀请")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_001_580_000L, nowMono,
+            )
+            nowMono = 1_615_700L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 2L, connectionAttemptSource = "retry", link = LinkState.Idle),
+                ShellBrokerKind.BuiltIn, profile, 1_700_001_605_700L, nowMono,
+            )
+            // 不得生成第二张行程卡！
+            assertEquals(1, repo.history.value.size)
+            assertEquals(1L, repo.history.value.single().attemptId)
+
+            // 3) 15.7 秒后（距离 ATTEMPT#1 结束已过 43.5 秒）收到 attempt=2 的快连恢复日志，应精准回填到 ATTEMPT#1
+            nowMono = 1_631_400L
+            coordinator.onLogLine(
+                "CARPLUS-QC: attempt=2 已确认恢复 1/1 项 [oplus_app_secure/key->1]（会话结束（12s防抖））code=0 elapsedMs=3764",
+                nowMono,
+            )
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(1, repo.history.value.size)
+            assertEquals("已避让并恢复", repo.history.value.single().quickConnectAction)
+            assertEquals("已避让并恢复", codec.load().single().quickConnectAction)
+
+            // 4) wifi-loss-retry 即使落入 LinkState.Failed 也不生成幽灵行程卡
+            nowMono = 1_640_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 3L, connectionAttemptSource = "wifi-loss-retry", link = LinkState.Negotiating("重连中")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_001_630_000L, nowMono,
+            )
+            nowMono = 1_645_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 3L, connectionAttemptSource = "wifi-loss-retry", link = LinkState.Failed("热点消失")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_001_635_000L, nowMono,
+            )
+            assertEquals(1, repo.history.value.size)
+
+            // 5) 若后台 retry 真正建链成功（everConnected=true），则按真实新行程独立归档
+            nowMono = 1_700_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 4L, connectionAttemptSource = "retry", link = LinkState.Negotiating("重连中")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_001_690_000L, nowMono,
+            )
+            nowMono = 1_703_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(
+                    connectionAttemptId = 4L,
+                    connectionAttemptSource = "retry",
+                    link = LinkState.Connected("BMW M2", 1_700_001_693_000L),
+                    wifiFrequencyMhz = 5785,
+                    pipeline = PipelineDiagnostics(generation = 2L, active = true, videoStream = "READY"),
+                ),
+                ShellBrokerKind.BuiltIn, profile, 1_700_001_693_000L, nowMono,
+            )
+            nowMono = 1_730_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 4L, connectionAttemptSource = "retry", link = LinkState.Idle),
+                ShellBrokerKind.BuiltIn, profile, 1_700_001_720_000L, nowMono,
+            )
+            assertEquals(2, repo.history.value.size)
+            assertEquals(4L, repo.history.value.first().attemptId)
+            assertEquals(TripOutcome.NORMAL, repo.history.value.first().outcome)
+
+            // 6) 手动连接超时失败仍正常归档为 FAILED 供用户排查
+            nowMono = 1_800_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 5L, connectionAttemptSource = "manual", link = LinkState.Negotiating("手动连接")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_001_790_000L, nowMono,
+            )
+            nowMono = 1_805_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 5L, connectionAttemptSource = "manual", link = LinkState.Failed("手动连接超时")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_001_795_000L, nowMono,
+            )
+            assertEquals(3, repo.history.value.size)
+            assertEquals(5L, repo.history.value.first().attemptId)
+            assertEquals(TripOutcome.FAILED, repo.history.value.first().outcome)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun suppressedRetryEdgeCasesCoverInFlightRestoreCoalescedRetriesClearAndCrossTripIsolation() {
+        val file = File(tempFolder.root, "trip_retry_edges.json")
+        val codec = TripHealthFileCodec(file, maxRecords = 20)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val repo = TripHealthRepository(executor)
+            repo.attachCodecAndLoad(codec)
+            var nowMono = 10_000L
+            val coordinator = TripHealthCoordinator(
+                repository = repo,
+                clockMonoMs = { nowMono },
+            )
+            val profile = HeadUnitProfiles.BMW_ID85.id
+
+            // A) 无前序归档行程时，受抑制重试即使带快连恢复也不报错、不建卡
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 1L, connectionAttemptSource = "retry", link = LinkState.Negotiating("重试")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_000_000L, nowMono,
+            )
+            coordinator.onLogLine("CARPLUS-QC: attempt=1 已确认恢复 1/1 项（防抖）code=0 elapsedMs=10", nowMono + 1_000L)
+            nowMono = 15_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 1L, connectionAttemptSource = "retry", link = LinkState.Idle),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_005_000L, nowMono,
+            )
+            assertTrue(repo.history.value.isEmpty())
+
+            // B) 行程 ATTEMPT#10 归档（状态「已避让」），随后连续两次重试 11 -> 12（合并掉中间 Idle），
+            //    且 12 在结束前就收到快连恢复日志（suppressed.quickConnectRestored == true）
+            nowMono = 20_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 10L, connectionAttemptSource = "manual", link = LinkState.Negotiating("连接中")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_010_000L, nowMono,
+            )
+            coordinator.onLogLine("CARPLUS-QC: attempt=10 已确认暂停 1/1 项 [k:1->0] code=0 elapsedMs=10", nowMono + 500L)
+            nowMono = 23_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(
+                    connectionAttemptId = 10L,
+                    connectionAttemptSource = "manual",
+                    link = LinkState.Connected("BMW M2", 1_700_000_013_000L),
+                    wifiFrequencyMhz = 5785,
+                    pipeline = PipelineDiagnostics(generation = 1L, active = true, videoStream = "READY"),
+                ),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_013_000L, nowMono,
+            )
+            nowMono = 60_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 10L, connectionAttemptSource = "manual", link = LinkState.Idle),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_050_000L, nowMono,
+            )
+            assertEquals(1, repo.history.value.size)
+            assertEquals("已避让", repo.history.value.single().quickConnectAction)
+
+            // 连续重试 11 -> 12（StateFlow 合并中间 Idle），不产生任何新行程卡
+            nowMono = 62_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 11L, connectionAttemptSource = "retry", link = LinkState.Negotiating("重试1")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_052_000L, nowMono,
+            )
+            nowMono = 75_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 12L, connectionAttemptSource = "wifi-loss-retry", link = LinkState.Negotiating("重试2")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_065_000L, nowMono,
+            )
+            // 重试 12 仍在活跃时收到恢复日志，结束被抑制时立刻回填 ATTEMPT#10
+            nowMono = 80_000L
+            coordinator.onLogLine("CARPLUS-QC: attempt=12 已确认恢复 1/1 项（会话结束）code=0 elapsedMs=12", nowMono)
+            nowMono = 82_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 12L, connectionAttemptSource = "wifi-loss-retry", link = LinkState.Idle),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_072_000L, nowMono,
+            )
+            assertEquals(1, repo.history.value.size)
+            assertEquals("已避让并恢复", repo.history.value.single().quickConnectAction)
+
+            // C) 新行程 ATTEMPT#20（状态「已避让」）归档后，旧行程遗留的 attempt=12 日志与过期 expectedTripId 绝不可误改 ATTEMPT#20
+            val oldTripId = repo.history.value.single().id
+            nowMono = 100_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 20L, connectionAttemptSource = "manual", link = LinkState.Negotiating("新行程")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_100_000L, nowMono,
+            )
+            coordinator.onLogLine("CARPLUS-QC: attempt=20 已确认暂停 1/1 项 [k:1->0] code=0 elapsedMs=10", nowMono + 200L)
+            nowMono = 103_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(
+                    connectionAttemptId = 20L,
+                    connectionAttemptSource = "manual",
+                    link = LinkState.Connected("BMW M2", 1_700_000_103_000L),
+                    wifiFrequencyMhz = 5785,
+                    pipeline = PipelineDiagnostics(generation = 2L, active = true, videoStream = "READY"),
+                ),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_103_000L, nowMono,
+            )
+            nowMono = 120_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 20L, connectionAttemptSource = "manual", link = LinkState.Idle),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_120_000L, nowMono,
+            )
+            assertEquals(2, repo.history.value.size)
+            assertEquals("已避让", repo.history.value.first().quickConnectAction)
+            // 模拟旧行程迟到日志 / 携带旧 expectedTripId 的并发回填调用：均必须被严格拦截
+            nowMono = 122_000L
+            coordinator.onLogLine("CARPLUS-QC: attempt=12 已确认恢复 1/1 项（迟到）code=0 elapsedMs=10", nowMono)
+            assertFalse(repo.patchLatestQuickConnectRestored(attemptId = 12L, allowedAttemptIds = setOf(10L, 12L), expectedTripId = oldTripId))
+            assertFalse(repo.patchLatestQuickConnectRestored(attemptId = 12L, allowedAttemptIds = setOf(10L, 12L)))
+            assertEquals("已避让", repo.history.value.first().quickConnectAction)
+
+            // D) clear() 后再收到受抑制重试，不得误改或复活旧历史
+            coordinator.clear()
+            nowMono = 125_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 21L, connectionAttemptSource = "retry", link = LinkState.Negotiating("重试")),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_125_000L, nowMono,
+            )
+            nowMono = 130_000L
+            coordinator.onSnapshot(
+                SessionSnapshot(connectionAttemptId = 21L, connectionAttemptSource = "retry", link = LinkState.Idle),
+                ShellBrokerKind.BuiltIn, profile, 1_700_000_130_000L, nowMono,
+            )
+            coordinator.onLogLine("CARPLUS-QC: attempt=21 已确认恢复 1/1 项（清空后）code=0 elapsedMs=10", nowMono + 1_000L)
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertTrue(repo.history.value.isEmpty())
+            assertTrue(codec.load().isEmpty())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
     private fun sampleRecord(
         id: Long,
         attemptId: Long = 1L,

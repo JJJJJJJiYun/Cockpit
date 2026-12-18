@@ -139,18 +139,29 @@ internal class TripHealthRepository(
         if (shouldSchedule) scheduleLatestPersist()
     }
 
-    /** 按 `attemptId` 精准回填最近一趟行程的 12s 防抖快连恢复状态。 */
-    fun patchLatestQuickConnectRestored(attemptId: Long?): Boolean {
+    /** 按 `attemptId`（含同一次断连链路被抑制的后台重试代次集合）与目标行程 `expectedTripId` 精准回填快连恢复状态。 */
+    fun patchLatestQuickConnectRestored(
+        attemptId: Long?,
+        allowedAttemptIds: Set<Long> = emptySet(),
+        expectedTripId: Long? = null,
+    ): Boolean {
         var patched = false
         val shouldSchedule = synchronized(lock) {
             val list = _history.value
             val latest = list.firstOrNull() ?: return@synchronized false
+            if (expectedTripId != null && latest.id != expectedTripId) {
+                return@synchronized false
+            }
             val nextLabel = when (latest.quickConnectAction) {
                 "已避让" -> "已避让并恢复"
                 "已是关闭" -> "原已关闭，断连已开启"
                 else -> return@synchronized false
             }
-            if (attemptId != null && latest.attemptId > 0L && latest.attemptId != attemptId) {
+            val matchesAttempt = attemptId == null ||
+                latest.attemptId <= 0L ||
+                latest.attemptId == attemptId ||
+                (attemptId in allowedAttemptIds && latest.attemptId in allowedAttemptIds)
+            if (!matchesAttempt) {
                 return@synchronized false
             }
             _history.value = listOf(latest.copy(quickConnectAction = nextLabel)) + list.drop(1)
@@ -195,6 +206,112 @@ internal class TripHealthRepository(
 }
 
 /**
+ * 纯逻辑行程归档与跨重试快连回填协调器（支持本地 JVM 单元测试）：
+ * - 当断连后的后台自动重试未建链结束时，不归档新行程卡，而是将其 `attemptId` 关联到最近一趟有效行程
+ *   并刷新 25s 回填窗口锚点，保证延迟到达的 `CARPLUS-QC: attempt=2 已确认恢复` 能精准回填到原行程卡。
+ */
+internal class TripHealthCoordinator(
+    private val repository: TripHealthRepository,
+    private val clockMonoMs: () -> Long,
+    private val postTripQcBackfillWindowMs: Long = POST_TRIP_QC_BACKFILL_WINDOW_MS,
+    private val onTripArchived: (TripHealthRecord) -> Unit = {},
+) {
+    private val backfillLock = Any()
+    private var anchorTripId: Long = 0L
+    private var lastBackfillAnchorMonoMs: Long = 0L
+    private val backfillAttemptIds = HashSet<Long>()
+
+    private val tracker = TripHealthTracker(
+        onSuppressedRetryEnded = { suppressed ->
+            val target: Pair<Long, Set<Long>>? = synchronized(backfillLock) {
+                if (anchorTripId > 0L && lastBackfillAnchorMonoMs > 0L) {
+                    if (suppressed.attemptId > 0L) backfillAttemptIds.add(suppressed.attemptId)
+                    if (suppressed.endedAtMonoMs > lastBackfillAnchorMonoMs) {
+                        lastBackfillAnchorMonoMs = suppressed.endedAtMonoMs
+                    }
+                    anchorTripId to backfillAttemptIds.toSet()
+                } else {
+                    null
+                }
+            }
+            if (suppressed.quickConnectRestored && target != null) {
+                val (tripId, allowed) = target
+                repository.patchLatestQuickConnectRestored(
+                    attemptId = suppressed.attemptId.takeIf { it > 0L },
+                    allowedAttemptIds = allowed,
+                    expectedTripId = tripId,
+                )
+            }
+        },
+        onTripFinalized = { finalized ->
+            val finalizedMono = clockMonoMs()
+            // 先归档入库再发布新行程回填锚点，避免并发 onLogLine 在新卡入库前误改上一趟旧卡
+            repository.archive(finalized)
+            synchronized(backfillLock) {
+                anchorTripId = finalized.id
+                lastBackfillAnchorMonoMs = finalizedMono
+                backfillAttemptIds.clear()
+                if (finalized.attemptId > 0L) backfillAttemptIds.add(finalized.attemptId)
+            }
+            onTripArchived(finalized)
+        },
+    )
+
+    fun onSnapshot(
+        snapshot: SessionSnapshot,
+        brokerKind: ShellBrokerKind,
+        profileId: String,
+        nowWallMs: Long,
+        nowMonoMs: Long,
+    ) {
+        tracker.onSnapshot(
+            snapshot = snapshot,
+            brokerKind = brokerKind,
+            profileId = profileId,
+            nowWallMs = nowWallMs,
+            nowMonoMs = nowMonoMs,
+        )
+    }
+
+    fun onLogLine(line: String, nowMonoMs: Long) {
+        // 单次加锁内判定是否已被当前匹配的活跃行程消费，彻底消除读取 activeAttemptId 与入锁间的 TOCTOU 窗口
+        if (tracker.onLogLine(line, nowMonoMs)) return
+        val event = TripHealthFormatter.parseQuickConnectLog(line) ?: return
+        if (event.kind != QuickConnectLogEventKind.RESTORED) return
+
+        val target: Pair<Long, Set<Long>>? = synchronized(backfillLock) {
+            val anchor = lastBackfillAnchorMonoMs
+            if (anchorTripId > 0L && anchor > 0L && (nowMonoMs - anchor) in 0L..postTripQcBackfillWindowMs) {
+                anchorTripId to backfillAttemptIds.toSet()
+            } else {
+                null
+            }
+        }
+        if (target != null) {
+            val (tripId, allowed) = target
+            repository.patchLatestQuickConnectRestored(
+                attemptId = event.attemptId,
+                allowedAttemptIds = allowed,
+                expectedTripId = tripId,
+            )
+        }
+    }
+
+    fun clear() {
+        synchronized(backfillLock) {
+            anchorTripId = 0L
+            lastBackfillAnchorMonoMs = 0L
+            backfillAttemptIds.clear()
+        }
+        repository.clear()
+    }
+
+    companion object {
+        const val POST_TRIP_QC_BACKFILL_WINDOW_MS = 25_000L
+    }
+}
+
+/**
  * 单趟行程健康卡存储与会话观察入口：
  * - 单线程后台 I/O 落盘，绝不阻塞 UI 或日志热路径；
  * - 对外暴露不可变 [history] `StateFlow` 供首页胶囊与诊断页健康卡订阅。
@@ -202,10 +319,8 @@ internal class TripHealthRepository(
 object TripHealthStore {
     private const val TAG = "TripHealthStore"
     private const val FILE_NAME = "trip_health_history.json"
-    private const val POST_TRIP_QC_BACKFILL_WINDOW_MS = 25_000L
 
     private val initialized = AtomicBoolean(false)
-    private val lastFinalizedMonoMs = AtomicLong(0L)
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "cockpit-trip-health").apply { isDaemon = true }
     }
@@ -217,16 +332,18 @@ object TripHealthStore {
 
     val history: StateFlow<List<TripHealthRecord>> = repository.history
 
-    private val tracker = TripHealthTracker { finalized ->
-        lastFinalizedMonoMs.set(SystemClock.elapsedRealtime())
-        repository.archive(finalized)
-        Log.i(
-            TAG,
-            "archived trip id=${finalized.id} attempt=${finalized.attemptId} outcome=${finalized.outcome} " +
-                "duration=${finalized.durationSec}s connectMs=${finalized.connectLatencyMs} " +
-                "clusterStream=${finalized.clusterStreamingSec}s wifi=${finalized.wifiBand} reason=${finalized.disconnectReason}",
-        )
-    }
+    private val coordinator = TripHealthCoordinator(
+        repository = repository,
+        clockMonoMs = SystemClock::elapsedRealtime,
+        onTripArchived = { finalized ->
+            Log.i(
+                TAG,
+                "archived trip id=${finalized.id} attempt=${finalized.attemptId} outcome=${finalized.outcome} " +
+                    "duration=${finalized.durationSec}s connectMs=${finalized.connectLatencyMs} " +
+                    "clusterStream=${finalized.clusterStreamingSec}s wifi=${finalized.wifiBand} reason=${finalized.disconnectReason}",
+            )
+        },
+    )
 
     fun init(context: Context) {
         if (!initialized.compareAndSet(false, true)) return
@@ -239,7 +356,7 @@ object TripHealthStore {
         brokerKind: ShellBrokerKind,
         profileId: String,
     ) {
-        tracker.onSnapshot(
+        coordinator.onSnapshot(
             snapshot = snapshot,
             brokerKind = brokerKind,
             profileId = profileId,
@@ -249,23 +366,10 @@ object TripHealthStore {
     }
 
     internal fun onLogLine(line: String) {
-        val nowMono = SystemClock.elapsedRealtime()
-        if (tracker.hasActiveTrip()) {
-            tracker.onLogLine(line, nowMono)
-            return
-        }
-        // 会话结束后的 12s 防抖快连恢复日志到达时，按 attempt 精确回填最近一趟卡片状态
-        val lastEnded = lastFinalizedMonoMs.get()
-        if (lastEnded > 0L && (nowMono - lastEnded) in 0L..POST_TRIP_QC_BACKFILL_WINDOW_MS) {
-            val event = TripHealthFormatter.parseQuickConnectLog(line) ?: return
-            if (event.kind == QuickConnectLogEventKind.RESTORED) {
-                repository.patchLatestQuickConnectRestored(event.attemptId)
-            }
-        }
+        coordinator.onLogLine(line, SystemClock.elapsedRealtime())
     }
 
     fun clear() {
-        lastFinalizedMonoMs.set(0L)
-        repository.clear()
+        coordinator.clear()
     }
 }

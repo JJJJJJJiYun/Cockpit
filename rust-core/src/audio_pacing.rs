@@ -698,12 +698,15 @@ pub(crate) fn current_pcm_due(scheduled: Instant, missed_frames: u64, rate: u32)
 }
 
 pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_millis(60);
-// Realtime AAC (type=102) carries a 350ms live_until budget; keep catch-up recovery aligned
-// inside that budget so AacTiming::deadline() = min(live_until, recover_until) preserves
-// headroom without letting stale audio build long-lived end-to-end latency.
+// Realtime AAC (type=102) carries a 450ms live_until budget; keep catch-up recovery aligned
+// at 320ms so AacTiming::deadline() = min(live_until, recover_until) preserves headroom during
+// single-frame software-AAC preemption spikes without building long-lived steady-state latency.
 pub(crate) const AAC_RECOVERY_DEADLINE: Duration = Duration::from_millis(320);
-// Time spent waiting for the mixer to accept a realtime media event, aligned with AAC_RECOVERY_DEADLINE.
+// Time spent waiting for the mixer to accept a realtime PCM / startup media event.
 pub(crate) const REALTIME_MEDIA_INGRESS_MAX_AGE: Duration = Duration::from_millis(320);
+// Realtime AAC (type=102) shares a 500ms media_mix capacity + smooth +1.5% backlog convergence;
+// aligning ingress expiry to 500ms avoids dropping valid PCM across ColorOS 17 app-switch spikes.
+pub(crate) const AAC_MEDIA_INGRESS_MAX_AGE: Duration = Duration::from_millis(500);
 pub(crate) const MAX_RECOVERY_BLOCKS: usize = 8;
 /// Real-time AAC (type=102) catch-up block cap: 32 × 7.33ms ≈ 234.7ms, matching `aac_worker::QUEUED_BLOCKS`
 /// and staying safely inside `AAC_RECOVERY_DEADLINE` (320ms) so ColorOS 17 app-switch stalls (60–230ms)
@@ -722,6 +725,10 @@ pub(crate) fn media_fade_gain(position: usize, frames: usize) -> f32 {
 
 pub(crate) fn realtime_media_expired(now: Instant, oldest_input: Instant) -> bool {
     now.saturating_duration_since(oldest_input) >= REALTIME_MEDIA_INGRESS_MAX_AGE
+}
+
+pub(crate) fn realtime_aac_media_expired(now: Instant, oldest_input: Instant) -> bool {
+    now.saturating_duration_since(oldest_input) >= AAC_MEDIA_INGRESS_MAX_AGE
 }
 
 pub(crate) fn expire_appended_media(media: &mut VecDeque<i16>, queued_before: usize, spans: &mut Vec<SourceSpan>,
@@ -1342,6 +1349,9 @@ mod tests {
         assert!(!realtime_media_expired(now, now - Duration::from_millis(250)));
         assert!(!realtime_media_expired(now, now - Duration::from_millis(319)));
         assert!(realtime_media_expired(now, now - Duration::from_millis(320)));
+        assert!(!realtime_aac_media_expired(now, now - Duration::from_millis(414)));
+        assert!(!realtime_aac_media_expired(now, now - Duration::from_millis(499)));
+        assert!(realtime_aac_media_expired(now, now - Duration::from_millis(500)));
     }
 
     #[test]

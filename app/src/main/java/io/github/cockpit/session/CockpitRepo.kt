@@ -118,7 +118,20 @@ import io.github.cockpit.iap2.Id6CaffProbeRounds
 object CockpitRepo {
     private val proactiveActivation = AtomicReference<ProactiveActivation?>(null)
     private val connectionDiagnostics = ConnectionDiagnostics(SystemClock::elapsedRealtime)
+    private data class AttemptSourcePair(
+        val currentAttempt: Long = 0L,
+        val currentSource: String = "",
+        val previousAttempt: Long = 0L,
+        val previousSource: String = "",
+    ) {
+        fun sourceFor(attempt: Long): String = when (attempt) {
+            currentAttempt -> currentSource
+            previousAttempt -> previousSource
+            else -> ""
+        }
+    }
     @Volatile private var wifiLosses = WifiLossSnapshots<Network>(0L)
+    @Volatile private var attemptSources = AttemptSourcePair()
     private data class WifiRetryTarget(val peer: String, val ticket: ProjectionTargetEpoch.ServiceStart)
     private data class WifiRetryStart(val originAttempt: Long, val target: WifiRetryTarget)
     @Volatile private var sessionWifiRetryTarget: WifiRetryTarget? = null
@@ -1943,10 +1956,18 @@ object CockpitRepo {
         airplayPort = 0
         lastConnectInviteNudgeAt = 0L
         lastHandoffInviteNudgeAt = 0L
-        wifiLosses = WifiLossSnapshots(connectionDiagnostics.begin(source,
+        val newAttempt = connectionDiagnostics.begin(source,
             "${profile.id} remote=${selection.remote} " +
                 "activation=${profile.requireAirplayActivation} outbound=${profile.allowOutboundIap2} " +
-                "profileGuard=${profile.dropProfilesBeforeIap2}", SystemClock.uptimeMillis(), aclWake))
+                "profileGuard=${profile.dropProfilesBeforeIap2}", SystemClock.uptimeMillis(), aclWake)
+        val prevSources = attemptSources
+        attemptSources = AttemptSourcePair(
+            currentAttempt = newAttempt,
+            currentSource = source,
+            previousAttempt = prevSources.currentAttempt,
+            previousSource = prevSources.currentSource,
+        )
+        wifiLosses = WifiLossSnapshots(newAttempt)
         connectingAttempt.set(connectionAttemptId)
         io.github.cockpit.carui.MusicNotificationListener.sync(context)
         if (profile.id == HeadUnitProfiles.TOYOTA_WILDLANDER_ID) {
@@ -9280,8 +9301,10 @@ object CockpitRepo {
         if (link is LinkState.Connected) aclBounceDetector.reset()
         _snapshots.update { s ->
             val effectiveLink = link ?: s.link
+            val attempt = connectionAttemptId
             s.copy(
-                connectionAttemptId = connectionAttemptId,
+                connectionAttemptId = attempt,
+                connectionAttemptSource = attemptSources.sourceFor(attempt),
                 link = effectiveLink,
                 receiverPairingRecovery = s.receiverPairingRecovery?.takeIf {
                     it.attempt == connectionAttemptId && effectiveLink !is LinkState.Connected

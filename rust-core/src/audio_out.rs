@@ -1591,10 +1591,10 @@ impl AudioOut {
         let timing = aac_worker::AacTiming {
             ts: self.aac_input_ts,
             recover_until: if self.pt == 102 { recover_until } else { None },
-            // Queue age is separate from the existing catch-up block deadline.
-            // 350ms pairs with QUEUED_BLOCKS=32 (~235ms) and in-process software AAC
-            // to absorb ColorOS scheduling jitter without accumulating excessive latency.
-            live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + Duration::from_millis(350)),
+            // Queue age is separate from the existing catch-up block deadline (320ms).
+            // 450ms pairs with QUEUED_BLOCKS=32 (~235ms) and in-process software AAC
+            // to absorb ColorOS 17 single-call preemption spikes (~150ms) without building steady latency.
+            live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + Duration::from_millis(450)),
             schedule: current_due.filter(|_| self.pt == 102 &&
                 (self.scheduled_main_clock || self.nbt_synced_generation.is_some())).map(|due| {
                 let blocks = if recover_until.is_some() {

@@ -964,6 +964,7 @@ enum BacklogAction {
 
 struct CarLinkJitterCushion {
     priming: bool,
+    repriming: bool,
     prime_started: Option<std::time::Instant>,
     high_backlog_since: Option<std::time::Instant>,
     extreme_backlog_since: Option<std::time::Instant>,
@@ -976,6 +977,9 @@ struct CarLinkJitterCushion {
 impl CarLinkJitterCushion {
     const TARGET_MS: u64 = 220;
     const MAX_PRIME_MS: u64 = 260;
+    /// 稳态播放中途欠载后的快速恢复短蓄水（45ms ≈ 6 拍），避免再憋 220ms 人为静音黑洞。
+    const REPRIME_TARGET_MS: u64 = 45;
+    const MAX_REPRIME_MS: u64 = 80;
     const UNDERRUN_FADE_FRAMES: usize = 128;
     /// 稳态持续超过 320ms 满 1.5s 启动 +1.5% 线性微变速平滑消化回 220ms（无硬切破音）。
     const SMOOTH_HIGH_WATER_MS: usize = 320;
@@ -989,6 +993,7 @@ impl CarLinkJitterCushion {
     fn new() -> Self {
         Self {
             priming: true,
+            repriming: false,
             prime_started: None,
             high_backlog_since: None,
             extreme_backlog_since: None,
@@ -1001,6 +1006,18 @@ impl CarLinkJitterCushion {
 
     fn reset(&mut self) {
         self.priming = true;
+        self.repriming = false;
+        self.prime_started = None;
+        self.high_backlog_since = None;
+        self.extreme_backlog_since = None;
+        self.converging = false;
+        self.converge_phase = 0.0;
+        self.converge_absorbed_frames = 0;
+    }
+
+    fn arm_underrun_reprime(&mut self) {
+        self.priming = true;
+        self.repriming = true;
         self.prime_started = None;
         self.high_backlog_since = None;
         self.extreme_backlog_since = None;
@@ -1125,7 +1142,12 @@ impl CarLinkJitterCushion {
         sample_rate: u32,
         now: std::time::Instant,
     ) -> (usize, bool, bool, bool) {
-        let target_frames = ((u64::from(sample_rate) * Self::TARGET_MS) / 1_000) as usize;
+        let (target_ms, max_wait_ms) = if self.repriming {
+            (Self::REPRIME_TARGET_MS, Self::MAX_REPRIME_MS)
+        } else {
+            (Self::TARGET_MS, Self::MAX_PRIME_MS)
+        };
+        let target_frames = ((u64::from(sample_rate) * target_ms) / 1_000) as usize;
         if self.priming {
             if ready_media == 0 {
                 self.prime_started = None;
@@ -1133,21 +1155,24 @@ impl CarLinkJitterCushion {
             }
             let started = *self.prime_started.get_or_insert(now);
             if ready_media >= target_frames
-                || now.saturating_duration_since(started) >= Duration::from_millis(Self::MAX_PRIME_MS)
+                || now.saturating_duration_since(started) >= Duration::from_millis(max_wait_ms)
             {
                 let short_tail = ready_media < block_frames;
                 self.priming = short_tail;
+                if !short_tail {
+                    self.repriming = false;
+                }
                 self.prime_started = None;
                 return (ready_media, true, short_tail, false);
             }
             return (0, false, false, true);
         }
         if ready_media == 0 {
-            self.reset();
+            self.arm_underrun_reprime();
             return (0, false, false, false);
         }
         if ready_media < block_frames {
-            self.reset();
+            self.arm_underrun_reprime();
             return (ready_media, false, true, false);
         }
         (ready_media, false, false, false)
@@ -1258,6 +1283,9 @@ async fn audio_pump(
     let mut media_boundary_at = None;
     let mut navigation_probe: Option<crate::nav_media_diagnostics::MediaProbe> = None;
     let mut realtime_flush_ack = auxiliary.realtime_flush_ack.subscribe();
+    // 优先抽干已到达 audio_rx 的 PCM，但设单轮上限（32 包 ≈ 680ms Car+ 音频），防止极端洪泛饿死节拍。
+    const MAX_CONSECUTIVE_EVENTS_BEFORE_TICK: usize = 32;
+    let mut consecutive_events: usize = 0;
     loop {
         let sender_id = out.as_ref().and_then(|a| a.pacing_id);
         let rtsp = sender_id.map(|id| id.rtsp).or_else(|| pipeline.lock().control_trace_id);
@@ -1308,8 +1336,11 @@ async fn audio_pump(
         // An installed stream can inherit PCM already queued at the same mixer rate.
         if !media_mix.is_empty() { pacing.note_media_queued(); }
         tokio::select! {
+            biased;
             _ = stop_a.notified() => { navigation_levels.select(None); return; },
-            command = commands.recv(), if commands_open => match command {
+            command = commands.recv(), if commands_open => {
+                consecutive_events = 0;
+                match command {
                 Some(MainCommand::ObserveNavigationTeardown(marker)) => {
                     let Some(sender) = out.as_mut() else { continue; };
                     let scope = sender.clock_scope(paused, clock_source_epoch);
@@ -1441,6 +1472,7 @@ async fn audio_pump(
                     if let Some(reply) = reply_after_install { let _ = reply.send(()); }
                 }
                 None => commands_open=false,
+                }
             },
             r = async {
                 match ready.as_mut() {
@@ -1448,6 +1480,7 @@ async fn audio_pump(
                     None => std::future::pending().await,
                 }
             } => {
+                consecutive_events = 0;
                 if let Some(a) = r.flatten() {
                     if !paused {
                         // A player cut is published before its mixer event is queued. Apply
@@ -1470,7 +1503,9 @@ async fn audio_pump(
                 }
                 ready = None;
             }
-            ev = async { if let Some(event)=pending_events.pop_front() {Some(event)} else {audio_rx.recv().await} } => match ev {
+            ev = async { if let Some(event)=pending_events.pop_front() {Some(event)} else {audio_rx.recv().await} }, if consecutive_events < MAX_CONSECUTIVE_EVENTS_BEFORE_TICK => {
+                consecutive_events += 1;
+                match ev {
                 Some(SourceEvent::AuxFallback{kind,samples}) => {
                     if kind == crate::aux_setup::Kind::Speech && voice.discarded_reply { continue; }
                     let limit = if kind == crate::aux_setup::Kind::Speech {
@@ -1633,8 +1668,13 @@ async fn audio_pump(
                         let dispatch_age = intake.saturating_duration_since(received_at);
                         pacing.costs.pcm_dispatch.observe(crate::audio_pacing::StageSpan::from_end(
                             intake_ns, dispatch_age.as_nanos(), crate::audio_pacing::thread_id()));
-                        let expired = crate::audio_pacing::realtime_media_expired(intake, received_at) &&
-                            out.as_ref().is_some_and(AudioOut::supports_main_recovery);
+                        let is_realtime_aac = out.as_ref().is_some_and(AudioOut::uses_realtime_aac_worker);
+                        let expired = if is_realtime_aac {
+                            crate::audio_pacing::realtime_aac_media_expired(intake, received_at)
+                        } else {
+                            crate::audio_pacing::realtime_media_expired(intake, received_at)
+                                && out.as_ref().is_some_and(AudioOut::supports_main_recovery)
+                        };
                         if let Some(arrival) = media_lane.filter(|event| carlink.accepts_lane(event.lane)) {
                             if incoming_fmt != media_fmt { carlink.select(None, intake_ns); }
                             let scope = carlink_scope(out.as_ref(), ownership, &auxiliary, paused, clock_source_epoch);
@@ -1710,8 +1750,10 @@ async fn audio_pump(
                 }
                 Some(_) => {}
                 None => { navigation_levels.select(None); return; },
+                }
             },
             _ = sync_tick.tick() => {
+                consecutive_events = 0;
                 if let (Some(probe), Some(sender)) = (&mut navigation_probe, &out) {
                     probe.observe_feedback(sender.navigation_feedback(probe.generation()));
                 }
@@ -1728,6 +1770,7 @@ async fn audio_pump(
                 }
             }
             scheduled = tick.tick() => {
+                consecutive_events = 0;
                 if let Some(sender) = out.as_mut().filter(|sender|
                     initial_output && sender.suppresses_buffered_player_flush() && sender.packets_sent() == 0) {
                     // A cut can arrive after sender installation, while the mixer event
@@ -3928,7 +3971,12 @@ mod main_audio_command_tests {
             let delayed_at = Instant::now();
             let mut wire = [0; 8192];
             tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut wire)).await.unwrap().unwrap();
-            tokio::time::sleep(Duration::from_millis(180)).await;
+            let max_ingress_age = if kind == 102 {
+                crate::audio_pacing::AAC_MEDIA_INGRESS_MAX_AGE
+            } else {
+                crate::audio_pacing::REALTIME_MEDIA_INGRESS_MAX_AGE
+            };
+            tokio::time::sleep(max_ingress_age + Duration::from_millis(20)).await;
 
             // The mixer is still ticking normally. Only the source events waited,
             // so a catch-up at the RTP scheduler cannot discard these old blocks.
@@ -3978,7 +4026,7 @@ mod main_audio_command_tests {
         let first_splice = SPF * 8 + 40;
         let second_splice = first_splice + 90;
         let fresh = Instant::now();
-        let expired = fresh - Duration::from_millis(180);
+        let expired = fresh - (crate::audio_pacing::REALTIME_MEDIA_INGRESS_MAX_AGE + Duration::from_millis(20));
         for (sample, frames, received_at) in [(2000i16, first_splice, fresh), (-4000, 2, expired),
             (6000, 90, fresh), (-4000, 2, expired), (-4000, 2, expired), (9000, SPF * 2, fresh)] {
             events.send(SourceEvent::AudioData { tts: false, rate: 48_000, channels: 2,
@@ -4031,7 +4079,7 @@ mod main_audio_command_tests {
                     received_at, data: samples.iter().flat_map(|sample| sample.to_le_bytes()).collect() }).unwrap();
             };
             send(before_expiry, now);
-            send(&[12], now - Duration::from_millis(180));
+            send(&[12], now - (crate::audio_pacing::REALTIME_MEDIA_INGRESS_MAX_AGE + Duration::from_millis(20)));
             let mut fresh = after_expiry.to_vec();
             fresh.extend([700, -1300].repeat(SPF * 2));
             send(&fresh, now);
@@ -4073,7 +4121,7 @@ mod main_audio_command_tests {
                     received_at, data: samples.iter().flat_map(|sample| sample.to_le_bytes()).collect() }).unwrap();
             };
             let now = Instant::now();
-            let expired = now - Duration::from_millis(180);
+            let expired = now - (crate::audio_pacing::REALTIME_MEDIA_INGRESS_MAX_AGE + Duration::from_millis(20));
             if stale_fragment {
                 send(&[1700], expired);
             } else {
@@ -4138,7 +4186,7 @@ mod main_audio_command_tests {
         // Keep virtual time on the first mixer tick until SETUP is ready.
         tokio::task::yield_now().await;
         let fresh = Instant::now();
-        let expired = fresh - Duration::from_millis(180);
+        let expired = fresh - (crate::audio_pacing::REALTIME_MEDIA_INGRESS_MAX_AGE + Duration::from_millis(20));
         events.send(SourceEvent::AudioInit { tts: true, rate: 48000, channels: 2 }).unwrap();
         for (sample, tts, received_at) in [(-4000i16, false, expired), (1000, false, fresh),
             (-4000, false, expired), (100, true, expired)] {
@@ -4550,14 +4598,26 @@ mod main_audio_command_tests {
         assert_eq!(cushion.evaluate(10_560, SPF, 48_000, t0 + Duration::from_millis(120)), (10_560, true, false, false));
         // Steady playback passes full blocks without fade.
         assert_eq!(cushion.evaluate(1024, SPF, 48_000, t0 + Duration::from_millis(128)), (1024, false, false, false));
-        // Partial underrun (< SPF) emits tail fade-out and re-arms priming.
+        // Partial underrun (< SPF) emits tail fade-out and arms fast re-prime (45ms / 80ms cap).
         assert_eq!(cushion.evaluate(200, SPF, 48_000, t0 + Duration::from_millis(75)), (200, false, true, false));
         assert!(CarLinkJitterCushion::underrun_fade_gain(0, 200) == 1.0);
         assert!(CarLinkJitterCushion::underrun_fade_gain(199, 200) < 0.02);
-        // Short chime (< 220ms) still releases after 260ms max prime wait.
+        // Fast re-prime holds brief partial (< 45ms = 2160 frames), then releases at >= 45ms with splice fade-in.
         let t1 = t0 + Duration::from_millis(85);
-        assert_eq!(cushion.evaluate(512, SPF, 48_000, t1), (0, false, false, true));
-        assert_eq!(cushion.evaluate(512, SPF, 48_000, t1 + Duration::from_millis(260)), (512, true, false, false));
+        assert_eq!(cushion.evaluate(1024, SPF, 48_000, t1), (0, false, false, true));
+        assert_eq!(cushion.evaluate(2160, SPF, 48_000, t1 + Duration::from_millis(25)), (2160, true, false, false));
+        // Another mid-stream underrun with short tail (< 45ms) releases at 80ms cap (not 260ms).
+        assert_eq!(cushion.evaluate(0, SPF, 48_000, t1 + Duration::from_millis(40)), (0, false, false, false));
+        let t2 = t1 + Duration::from_millis(50);
+        assert_eq!(cushion.evaluate(512, SPF, 48_000, t2), (0, false, false, true));
+        assert_eq!(cushion.evaluate(512, SPF, 48_000, t2 + Duration::from_millis(79)), (0, false, false, true));
+        assert_eq!(cushion.evaluate(512, SPF, 48_000, t2 + Duration::from_millis(80)), (512, true, false, false));
+        // Explicit reset() (track change / pause / clear) restores full 220ms / 260ms initial prime.
+        cushion.reset();
+        let t3 = t2 + Duration::from_millis(90);
+        assert_eq!(cushion.evaluate(2160, SPF, 48_000, t3), (0, false, false, true));
+        assert_eq!(cushion.evaluate(2160, SPF, 48_000, t3 + Duration::from_millis(259)), (0, false, false, true));
+        assert_eq!(cushion.evaluate(2160, SPF, 48_000, t3 + Duration::from_millis(260)), (2160, true, false, false));
 
         // 260ms timeout release with <1 audio block (<352 frames): fade head + fade tail + re-arm priming.
         let mut short_cushion = CarLinkJitterCushion::new();
@@ -4679,6 +4739,69 @@ mod main_audio_command_tests {
         let first = i16::from_be_bytes([pcm[0], pcm[1]]);
         // Music stays at 100% (10_000) and separated TTS scales to 45% (4_500) -> 14_500.
         assert_eq!(first, 14_500, "BMW mixed nav must keep music 100% and scale TTS to 45%");
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audio_pump_drains_queued_pcm_before_overdue_tick() {
+        let (sender, peer, _) = output().await;
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let (events, audio) = mpsc::unbounded_channel();
+        let (_commands, cmd) = mpsc::unbounded_channel();
+        let (claims, _claimed) = mpsc::channel(8);
+        let aux = Arc::new(crate::aux_audio::Input::default());
+        let task = tokio::spawn(audio_pump(Arc::default(), Arc::default(), claims, rx, audio, cmd,
+            aux, test_pipeline()));
+        assert!(ready.send(sender).is_ok());
+        let mut packet = [0; 4096];
+        // Wait for initial silent packet so sender is installed and tick is active.
+        peer.recv(&mut packet).await.unwrap();
+
+        // Repeat 8 times: make tick overdue AND enqueue fresh PCM simultaneously before yielding.
+        // Biased select must always ingest queued PCM before firing tick (zero empty-queue skips).
+        for round in 1..=8i16 {
+            let sample_val = 2_000 + round * 500;
+            // Advance virtual clock by 2 ticks (paused clock) and enqueue 1 tick of PCM before yielding
+            // so tick and audio_rx become ready together; biased select must ingest PCM first.
+            tokio::time::advance(crate::audio_pacing::period(48_000) * 2).await;
+            events.send(SourceEvent::AudioData {
+                tts: false,
+                rate: 48_000,
+                channels: 2,
+                data: sample_val.to_le_bytes().repeat(SPF * 2),
+                capture_nanos: None,
+                media_lane: None,
+                received_at: std::time::Instant::now(),
+            }).unwrap();
+            let n = peer.recv(&mut packet).await.unwrap();
+            let nonce = u64::from_le_bytes(packet[n - 8..n].try_into().unwrap());
+            let pcm = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+                &packet[12..n - 8], &packet[4..12]).unwrap();
+            let peak = pcm.chunks_exact(2).map(|b| i16::from_be_bytes([b[0], b[1]]).abs()).max().unwrap_or(0);
+            assert!(peak > 0, "round {round}: queued PCM must be ingested before overdue tick runs");
+        }
+        // Flood > 32 queued events (> MAX_CONSECUTIVE_EVENTS_BEFORE_TICK) with an overdue tick:
+        // tick must still fire without being starved and emit audio.
+        tokio::time::advance(crate::audio_pacing::period(48_000) * 2).await;
+        for _ in 0..40 {
+            events.send(SourceEvent::AudioData {
+                tts: false,
+                rate: 48_000,
+                channels: 2,
+                data: 3_000i16.to_le_bytes().repeat(SPF * 2),
+                capture_nanos: None,
+                media_lane: None,
+                received_at: std::time::Instant::now(),
+            }).unwrap();
+        }
+        let n = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut packet)).await
+            .expect("flood of >32 source events must not starve audio tick").unwrap();
+        let nonce = u64::from_le_bytes(packet[n - 8..n].try_into().unwrap());
+        let pcm = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+            &packet[12..n - 8], &packet[4..12]).unwrap();
+        let peak = pcm.chunks_exact(2).map(|b| i16::from_be_bytes([b[0], b[1]]).abs()).max().unwrap_or(0);
+        assert!(peak > 0, "bounded event drain must emit ingested PCM without tick starvation");
         task.abort();
         let _ = task.await;
     }

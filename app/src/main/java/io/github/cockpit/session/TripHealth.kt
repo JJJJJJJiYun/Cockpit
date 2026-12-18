@@ -234,19 +234,28 @@ object TripHealthFormatter {
     }.trimEnd()
 }
 
+internal data class SuppressedRetryEnd(
+    val attemptId: Long,
+    val endedAtMonoMs: Long,
+    val quickConnectRestored: Boolean,
+)
+
 /**
  * 纯逻辑单趟行程状态机（支持本地 JVM 单元测试）：
  * - 以只读方式消费 `SessionSnapshot` 变更与轻量日志行，不介入核心投屏控制；
  * - 使用单调时钟累计时长与仪表推流时间，单次增量钳位至 15s 防止系统休眠漂移；
  * - 精准区分可恢复视频重建与最终 `videoStream == "FAILED"` / `activationFailure` / 心跳超时中断；
- * - 显式处理快速重试时 `connectionAttemptId` 变更（即使 `StateFlow` 合并了中间 `Idle` 也不混账）。
+ * - 显式处理快速重试时 `connectionAttemptId` 变更（即使 `StateFlow` 合并了中间 `Idle` 也不混账）；
+ * - 后台自动重试（`retry` / `wifi-loss-retry`）若从未建链成功，不单独生成失败行程卡，仅透传给快连回填协调器。
  */
 internal class TripHealthTracker(
+    private val onSuppressedRetryEnded: (SuppressedRetryEnd) -> Unit = {},
     private val onTripFinalized: (TripHealthRecord) -> Unit,
 ) {
     private class ActiveTrip(
         val id: Long,
         var attemptId: Long,
+        var attemptSource: String,
         val startedAtWallMs: Long,
         val startedAtMonoMs: Long,
         var carName: String,
@@ -294,6 +303,8 @@ internal class TripHealthTracker(
 
     fun hasActiveTrip(): Boolean = synchronized(lock) { active != null }
 
+    fun activeAttemptId(): Long? = synchronized(lock) { active?.attemptId }
+
     fun onSnapshot(
         snapshot: SessionSnapshot,
         brokerKind: ShellBrokerKind,
@@ -301,6 +312,7 @@ internal class TripHealthTracker(
         nowWallMs: Long,
         nowMonoMs: Long,
     ) {
+        var suppressed: SuppressedRetryEnd? = null
         val finalized: TripHealthRecord? = synchronized(lock) {
             when (val link = snapshot.link) {
                 is LinkState.Negotiating -> {
@@ -313,7 +325,10 @@ internal class TripHealthTracker(
                     ) {
                         // 快速重试可能让 StateFlow 合并掉中间 Idle，按 attemptId 变更明确切分两趟
                         val elapsedMs = (nowMonoMs - cur.startedAtMonoMs).coerceAtLeast(0L)
-                        val done = if (cur.everConnected || elapsedMs >= MIN_UNCONNECTED_DURATION_MS) {
+                        val done = if (shouldSuppressUnconnectedRetryLocked(cur)) {
+                            suppressed = suppressedRetryOfLocked(cur, nowMonoMs)
+                            null
+                        } else if (cur.everConnected || elapsedMs >= MIN_UNCONNECTED_DURATION_MS) {
                             finalizeLocked(cur, nowWallMs, nowMonoMs, failedReason = null)
                         } else {
                             null
@@ -323,6 +338,9 @@ internal class TripHealthTracker(
                     } else {
                         if (brokerKind != ShellBrokerKind.None) cur.brokerKind = brokerKind
                         if (snapshot.connectionAttemptId > 0L) cur.attemptId = snapshot.connectionAttemptId
+                        if (cur.attemptSource.isBlank() && snapshot.connectionAttemptSource.isNotBlank()) {
+                            cur.attemptSource = snapshot.connectionAttemptSource
+                        }
                         null
                     }
                 }
@@ -337,7 +355,9 @@ internal class TripHealthTracker(
                         snapshot.connectionAttemptId != existing.attemptId
                     ) {
                         val elapsedMs = (nowMonoMs - existing.startedAtMonoMs).coerceAtLeast(0L)
-                        if (existing.everConnected || elapsedMs >= MIN_UNCONNECTED_DURATION_MS) {
+                        if (shouldSuppressUnconnectedRetryLocked(existing)) {
+                            suppressed = suppressedRetryOfLocked(existing, nowMonoMs)
+                        } else if (existing.everConnected || elapsedMs >= MIN_UNCONNECTED_DURATION_MS) {
                             done = finalizeLocked(existing, nowWallMs, nowMonoMs, failedReason = null)
                         }
                         newTripLocked(snapshot, brokerKind, profileId, nowWallMs, nowMonoMs, carName = link.carName)
@@ -352,6 +372,9 @@ internal class TripHealthTracker(
                     }
                     if (link.carName.isNotBlank()) cur.carName = sanitizeCarName(link.carName, profileId)
                     if (brokerKind != ShellBrokerKind.None) cur.brokerKind = brokerKind
+                    if (cur.attemptSource.isBlank() && snapshot.connectionAttemptSource.isNotBlank()) {
+                        cur.attemptSource = snapshot.connectionAttemptSource
+                    }
                     updateTelemetryLocked(cur, snapshot, nowMonoMs)
                     done
                 }
@@ -379,7 +402,12 @@ internal class TripHealthTracker(
                     val cur = active
                     if (cur != null) {
                         active = null
-                        finalizeLocked(cur, nowWallMs, nowMonoMs, failedReason = link.reason)
+                        if (shouldSuppressUnconnectedRetryLocked(cur)) {
+                            suppressed = suppressedRetryOfLocked(cur, nowMonoMs)
+                            null
+                        } else {
+                            finalizeLocked(cur, nowWallMs, nowMonoMs, failedReason = link.reason)
+                        }
                     } else {
                         null
                     }
@@ -390,7 +418,10 @@ internal class TripHealthTracker(
                     if (cur != null) {
                         active = null
                         val elapsedMs = (nowMonoMs - cur.startedAtMonoMs).coerceAtLeast(0L)
-                        if (!cur.everConnected && elapsedMs < MIN_UNCONNECTED_DURATION_MS) {
+                        if (shouldSuppressUnconnectedRetryLocked(cur)) {
+                            suppressed = suppressedRetryOfLocked(cur, nowMonoMs)
+                            null
+                        } else if (!cur.everConnected && elapsedMs < MIN_UNCONNECTED_DURATION_MS) {
                             null
                         } else {
                             finalizeLocked(cur, nowWallMs, nowMonoMs, failedReason = null)
@@ -401,15 +432,18 @@ internal class TripHealthTracker(
                 }
             }
         }
+        if (suppressed != null) {
+            onSuppressedRetryEnded(suppressed!!)
+        }
         if (finalized != null) {
             onTripFinalized(finalized)
         }
     }
 
-    fun onLogLine(line: String, nowMonoMs: Long = 0L) {
-        if (line.isEmpty()) return
+    fun onLogLine(line: String, nowMonoMs: Long = 0L): Boolean {
+        if (line.isEmpty()) return false
         synchronized(lock) {
-            val cur = active ?: return
+            val cur = active ?: return false
             val qcEvent = TripHealthFormatter.parseQuickConnectLog(line)
             if (qcEvent != null) {
                 val matchesAttempt = qcEvent.attemptId == null || cur.attemptId <= 0L || qcEvent.attemptId == cur.attemptId
@@ -432,7 +466,7 @@ internal class TripHealthTracker(
                         }
                     }
                 }
-                return
+                return matchesAttempt
             }
 
             when {
@@ -487,6 +521,7 @@ internal class TripHealthTracker(
             }
             @Suppress("UNUSED_EXPRESSION")
             nowMonoMs
+            return true
         }
     }
 
@@ -500,12 +535,24 @@ internal class TripHealthTracker(
     ): ActiveTrip = ActiveTrip(
         id = nextTripIdLocked(nowWallMs),
         attemptId = snapshot.connectionAttemptId,
+        attemptSource = snapshot.connectionAttemptSource,
         startedAtWallMs = nowWallMs,
         startedAtMonoMs = nowMonoMs,
         carName = sanitizeCarName(carName ?: snapshot.targetCar, profileId),
         profileId = profileId,
         brokerKind = brokerKind,
     )
+
+    private fun shouldSuppressUnconnectedRetryLocked(cur: ActiveTrip): Boolean =
+        !cur.everConnected && isBackgroundReconnectSource(cur.attemptSource)
+
+    private fun suppressedRetryOfLocked(cur: ActiveTrip, nowMonoMs: Long): SuppressedRetryEnd =
+        SuppressedRetryEnd(
+            attemptId = cur.attemptId,
+            endedAtMonoMs = nowMonoMs,
+            quickConnectRestored = cur.quickConnectAction == "已避让并恢复" ||
+                cur.quickConnectAction == "原已关闭，断连已开启",
+        )
 
     private fun recordFailureBaselineLocked(
         cur: ActiveTrip,
@@ -729,5 +776,8 @@ internal class TripHealthTracker(
         const val AUDIO_RECOVERY_WARN_THRESHOLD = 3
         /** 单窗口跳过源帧达到 480 帧（48kHz 下 10ms）才计为一次可感知音频切帧事件。 */
         const val AUDIO_AUDIBLE_SKIP_THRESHOLD_FRAMES = 480L
+
+        fun isBackgroundReconnectSource(source: String): Boolean =
+            source == "retry" || source == "wifi-loss-retry"
     }
 }
