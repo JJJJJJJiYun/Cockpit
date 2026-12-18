@@ -2,7 +2,7 @@
   "version": 15,
   "_schema": 13,
   "updated": "2026-12-05",
-  "_comment": "HyperCar 车机档案下发文件。新增车型改这里 + push 即可，App 端「从 GitHub 更新车型列表」后立即出现。字段含义见 docs/HEADUNIT-PROFILES.md；除 id/label 外都可省略（省略 = 用同 id 内置档案的值）。覆盖内置档案须达到各自要求的 schema：MGU 为12，ID6 为11，奔驰为10，ID9 为9，其余内置档案为8（旧缓存不能把内置修复顶回去）。",
+  "_comment": "Cockpit 车机档案下发文件。新增车型改这里 + push 即可，App 端「从 GitHub 更新车型列表」后立即出现。字段含义见 docs/HEADUNIT-PROFILES.md；除 id/label 外都可省略（省略 = 用同 id 内置档案的值）。覆盖内置档案须达到各自要求的 schema：MGU 为12，ID6 为11，奔驰为10，ID9 为9，其余内置档案为8（旧缓存不能把内置修复顶回去）。",
   "profiles": [
     {
       "id": "bmw_id85",
@@ -219,7 +219,7 @@
       "useScreenResourceLifecycle": false,
       "fallbackAirplayPorts": [7000],
       "touchDisplay": "",
-      "pairingHint": "先完成手机蓝牙配对并在 HyperCar 启动连接，再从车机的 Apple CarPlay 或 Mirror Screen 中选择这台手机。"
+      "pairingHint": "先完成手机蓝牙配对并在 Cockpit 启动连接，再从车机的 Apple CarPlay 或 Mirror Screen 中选择这台手机。"
     },
     {
       "id": "mercedes_mbux",
@@ -294,7 +294,7 @@
       "label": "林肯 Lincoln 通用",
       "model": "无线 CarPlay",
       "notes": "以延锋伟世通 SYNC4 为蓝本。保留蓝牙，等待车机发起 CarPlay。",
-      "pairingHint": "在 HyperCar 启动连接，再在车机选择 Apple CarPlay 并确认手机的热点连接提示。",
+      "pairingHint": "在 Cockpit 启动连接，再在车机选择 Apple CarPlay 并确认手机的热点连接提示。",
       "verified": false,
       "sendCarPlayAvailability": true,
       "sendTransportIdentifier": true,
@@ -329,7 +329,7 @@
       "label": "凯迪拉克 Cadillac 通用",
       "model": "无线 CarPlay",
       "notes": "以 2024 款凯迪拉克 CT4（GM / Cinemo）为蓝本。保留 HFP/A2DP，由手机主动建立 iAP2。",
-      "pairingHint": "在 HyperCar 启动连接，再在凯迪拉克车机的移动设备菜单中选择连接新设备。",
+      "pairingHint": "在 Cockpit 启动连接，再在凯迪拉克车机的移动设备菜单中选择连接新设备。",
       "verified": false,
       "validatesDeviceId": false,
       "sendCarPlayAvailability": true,

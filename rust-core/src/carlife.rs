@@ -1346,7 +1346,7 @@ fn proto_statistic_payload() -> Vec<u8> {
     // CarlifeStatisticsInfo: 1=cuid, 2=version_name, 3=version_code, 4=channel,
     // 5=connect_count, 6=connect_success_count, 7=connect_time
     let mut out = Vec::with_capacity(64);
-    proto::string(&mut out, 1, "hypercar");
+    proto::string(&mut out, 1, "cockpit");
     proto::string(&mut out, 2, "4.0.0");
     proto::varint(&mut out, 3, 16);
     proto::string(&mut out, 4, "20352101");
@@ -1388,14 +1388,14 @@ fn proto_hu_info_payload(cfg: &CarLifeConfig) -> Vec<u8> {
         // Do not claim an unrelated reference handset board or receiver identity.
         proto::string(&mut out,2,"unknown");
         proto::string(&mut out,3,"unknown");
-        proto::string(&mut out,4,if cfg.manufacturer.is_empty(){"HyperCar"}else{&cfg.manufacturer});
+        proto::string(&mut out,4,if cfg.manufacturer.is_empty(){"Cockpit"}else{&cfg.manufacturer});
         proto::string(&mut out,5,"arm64-v8a");
         proto::string(&mut out,6,"arm64-v8a");
-        proto::string(&mut out,7,if cfg.model.is_empty(){"HyperCar HU"}else{&cfg.model});
+        proto::string(&mut out,7,if cfg.model.is_empty(){"Cockpit HU"}else{&cfg.model});
         proto::string(&mut out,8,&format!("{}x{}",cfg.width,cfg.height));
     }
-    proto::string(&mut out, 13, if cfg.manufacturer.is_empty() { "HyperCar" } else { &cfg.manufacturer }); // manufacturer
-    proto::string(&mut out, 14, if cfg.model.is_empty() { "HyperCar HU" } else { &cfg.model }); // model
+    proto::string(&mut out, 13, if cfg.manufacturer.is_empty() { "Cockpit" } else { &cfg.manufacturer }); // manufacturer
+    proto::string(&mut out, 14, if cfg.model.is_empty() { "Cockpit HU" } else { &cfg.model }); // model
     proto::string(&mut out, 19, "14"); // release
     proto::string(&mut out, 23, &cfg.bt_address); // btaddress（required）
     proto::string(&mut out, 24, &cfg.bt_name); // btname（required）

@@ -516,7 +516,7 @@ impl AudioOut {
 
     pub(crate) fn send_call_sender_report(&self, ntp: u64, last_frames: u32) -> bool {
         let Some(socket) = &self.sync else { return false; };
-        const CNAME: &[u8] = b"hypercar-telephony";
+        const CNAME: &[u8] = b"cockpit-telephony";
         let mut packet = [0; 60];
         packet[..4].copy_from_slice(&[0x80, 200, 0, 6]);
         // The sender SSRC is zero, the same as the CarPlay RTP header.

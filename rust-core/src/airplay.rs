@@ -4711,7 +4711,7 @@ mod display_size_tests {
 
     #[test]
     fn recovery_does_not_replace_a_newer_pin_or_recreate_a_reset_marker() {
-        let path = std::env::temp_dir().join(format!("hypercar-recovery-{}", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("cockpit-recovery-{}", uuid::Uuid::new_v4()));
         let old = PairingPin { key: [1; 32], mfi: true };
         let new = PairingPin { key: [2; 32], mfi: false };
         save_pairing_marker(&path, Some(&old)).unwrap();
@@ -4740,7 +4740,7 @@ mod display_size_tests {
 
     #[test]
     fn receiver_key_diagnostics_correlate_the_saved_pin_and_info_without_exposing_keys() {
-        let path = std::env::temp_dir().join(format!("hypercar-pair-diagnostics-{}", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("cockpit-pair-diagnostics-{}", uuid::Uuid::new_v4()));
         let original = PairingPin { key: [0x42; 32], mfi: false };
         save_pairing_marker(&path, Some(&original)).unwrap();
         let bytes_before = std::fs::read(&path).unwrap();
@@ -4771,7 +4771,7 @@ mod display_size_tests {
 
     #[test]
     fn a_legacy_pairing_marker_does_not_grant_an_mfi_exception() {
-        let path = std::env::temp_dir().join(format!("hypercar-pair-{}", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("cockpit-pair-{}", uuid::Uuid::new_v4()));
         save_pairing_marker(&path, None).unwrap();
         assert!(read_pairing_pin(&path).unwrap().is_none());
         for mfi in [false, true] {

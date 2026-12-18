@@ -624,7 +624,7 @@ impl Drop for PacingTrace {
 pub(crate) fn period(rate: u32) -> Duration { Duration::from_nanos(352 * 1_000_000_000 / u64::from(rate)) }
 
 /// 提升音频实时线程调度优先级（对齐 Android THREAD_PRIORITY_URGENT_AUDIO=-19 / AUDIO=-16），
-/// 回退梯队 [-19, -16, -12] 严格高于 Tokio 核心 worker `hypercar-w*`（[-10, -6, -4]），
+/// 回退梯队 [-19, -16, -12] 严格高于 Tokio 核心 worker `cockpit-w*`（[-10, -6, -4]），
 /// 避免在 ColorOS 等系统后台被压到省电核导致 7.33ms 节拍抖动与 AAC 过期丢帧。
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn elevate_audio_thread_priority(role: &str) -> Option<i32> {
@@ -651,7 +651,7 @@ thread_local! {
 pub(crate) fn elevate_worker_thread_priority(role: &str) -> Option<i32> {
     // Keep Tokio I/O workers (CarLife TCP audio reader / AirPlay control) above default nice=0
     // so ColorOS app switches do not starve socket reads for 400ms+, while staying strictly below
-    // dedicated hypercar-audio / hypercar-aac threads ([-19, -16, -12]).
+    // dedicated cockpit-audio / cockpit-aac threads ([-19, -16, -12]).
     for target in [-10, -6, -4] {
         if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, target) } == 0 {
             crate::emit_log(&format!("AUDIO-THREAD: elevated {role} tid={} nice={target}", thread_id()));
@@ -674,7 +674,7 @@ pub(crate) fn ensure_worker_thread_elevated() {
         if !flag.get() {
             flag.set(true);
             let current = std::thread::current();
-            let role = current.name().unwrap_or("hypercar-w");
+            let role = current.name().unwrap_or("cockpit-w");
             let _ = elevate_worker_thread_priority(role);
         }
     });

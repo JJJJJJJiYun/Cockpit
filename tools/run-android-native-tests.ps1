@@ -27,8 +27,8 @@ foreach ($argument in $TestArguments) {
 }
 
 $token = [Guid]::NewGuid().ToString('N')
-$localDirectory = Join-Path ([IO.Path]::GetTempPath()) "hypercar-native-tests-$token"
-$remoteDirectory = "/data/local/tmp/hypercar-native-tests-$token"
+$localDirectory = Join-Path ([IO.Path]::GetTempPath()) "cockpit-native-tests-$token"
+$remoteDirectory = "/data/local/tmp/cockpit-native-tests-$token"
 $library = Join-Path $localDirectory 'libtest-exit.so'
 $testExit = 1
 $remoteCreated = $false

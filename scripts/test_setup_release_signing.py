@@ -9,7 +9,7 @@ import unittest
 
 
 class ReleaseSigningTest(unittest.TestCase):
-    outputs = ('release.jks', 'keystore.properties', 'release/keystore_base64.txt', 'release/HYPERCAR-SECRETS.txt')
+    outputs = ('release.jks', 'keystore.properties', 'release/keystore_base64.txt', 'release/COCKPIT-SECRETS.txt')
 
     def setUp(self):
         sandbox = tempfile.TemporaryDirectory()

@@ -1,9 +1,9 @@
-﻿# HyperCar —— 每次 push 自动构建**正式签名**的 Release APK；
+﻿# Cockpit —— 每次 push 自动构建**正式签名**的 Release APK；
 # **提交信息带 `[release]`（或 `[publish]`）时才发布 GitHub Release**，其余 push 只进 Artifacts。
 # **提交信息带 `[skip ci]` 时整条流水线不跑**（只改文档/注释时用）。
 #
 # 与 CarDeck CI 的差异：构建前多一步 **Rust 核心层交叉编译**（cargo-ndk →
-# app/src/main/jniLibs/arm64-v8a/libhypercar_core.so），其余发布判定/签名闸门/
+# app/src/main/jniLibs/arm64-v8a/libcockpit_core.so），其余发布判定/签名闸门/
 # 版本累计机制同款。
 #
 # 版本号与安装编号统一读取仓库根 version.properties；重跑不递增。
@@ -132,7 +132,7 @@ jobs:
           cd rust-core
           cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release
           ls -la ../app/src/main/jniLibs/arm64-v8a/
-          test -f ../app/src/main/jniLibs/arm64-v8a/libhypercar_core.so
+          test -f ../app/src/main/jniLibs/arm64-v8a/libcockpit_core.so
 
       - name: 配置 Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -203,7 +203,7 @@ jobs:
         run: |
           set -eu
           chmod +x gradlew
-          ./gradlew :app:assembleRelease -Phypercar.officialBuild=true --stacktrace
+          ./gradlew :app:assembleRelease -Pcockpit.officialBuild=true --stacktrace
 
       - name: 校验签名并打包
         id: package
@@ -240,12 +240,12 @@ jobs:
 
           # 附带核对 APK 内确有 Rust 核心层（防止 cargo-ndk 产物没被打包的静默失败）
           if command -v unzip >/dev/null 2>&1; then
-            unzip -l "$APK" | grep -q "lib/arm64-v8a/libhypercar_core.so" \
-              || { echo "::error::APK 内缺少 libhypercar_core.so——cargo-ndk 产物未进入打包目录"; exit 1; }
-            echo "APK 内 libhypercar_core.so 已确认"
+            unzip -l "$APK" | grep -q "lib/arm64-v8a/libcockpit_core.so" \
+              || { echo "::error::APK 内缺少 libcockpit_core.so——cargo-ndk 产物未进入打包目录"; exit 1; }
+            echo "APK 内 libcockpit_core.so 已确认"
           fi
 
-          NAME="HyperCar-${VERSION}-release.apk"
+          NAME="Cockpit-${VERSION}-release.apk"
           cp "$APK" "$NAME"
           SHA=$(sha256sum "$NAME" | cut -d' ' -f1)
           SIZE=$(du -h "$NAME" | cut -f1)
@@ -277,7 +277,7 @@ jobs:
         run: |
           set -eu
           {
-            echo "### HyperCar ${VERSION}（正式签名）"
+            echo "### Cockpit ${VERSION}（正式签名）"
             echo
             echo "| 项 | 值 |"
             echo "|---|---|"
@@ -352,14 +352,14 @@ jobs:
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             echo "Release $TAG 已存在，覆盖附件"
             gh release upload "$TAG" "$NAME" --repo "$REPO" --clobber
-            gh release edit "$TAG" --repo "$REPO" --title "HyperCar ${VERSION}" --notes-file notes.md --latest
+            gh release edit "$TAG" --repo "$REPO" --title "Cockpit ${VERSION}" --notes-file notes.md --latest
           else
             # --target 必须指向本次运行的提交：默认会打到默认分支 HEAD，
             # 从非默认分支发布时 tag 会指错提交
             gh release create "$TAG" "$NAME" \
               --repo "$REPO" \
               --target "$GITHUB_SHA" \
-              --title "HyperCar ${VERSION}" \
+              --title "Cockpit ${VERSION}" \
               --notes-file notes.md \
               --latest
           fi

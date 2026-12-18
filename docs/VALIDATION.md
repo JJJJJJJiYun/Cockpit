@@ -5,13 +5,13 @@
 | 范围 | 已有证据 | 待验证 |
 | --- | --- | --- |
 | BMW ID6 / NBT Evo | 独立档案的启动顺序、44.1/48 kHz 编码和采样时钟经软件回归。有单车音画成功反馈。 | 补录成功样本的版本、车型和日志。复测二次上车、主屏归还和 iDrive 旋钮操作。 |
-| BMW ID7–ID8.5 / MGU | 有 CarWith 和自绘音画成功反馈。ID8.5 单车样本已验证复用原配对并由车机主动邀请自动回连。MGU-55 声明 `type102/media/AAC-LC 48 kHz`，另有 PCM48 SETUP 200 和出声样本。 | 继续覆盖其它车型的首次配对、回连、音乐换源、通话和导航恢复。MGU-103-F 的入网和 AAC 恢复见 [#104](https://github.com/fw867/hypercar/issues/104)。 |
-| BMW ID9 / IDC23 | 有单车音画成功反馈。早期样本显示 2544×848 并声明 `type102/103` AAC-LC48，但屏幕 SETUP 空 400、资源声明空 422。另一个 `IDC23-G68-BMW-25-07` 样本的 type103 请求未收到回包，当前对该精确型号首轮按声明用 type102 AAC-LC。见 [#150](https://github.com/fw867/hypercar/issues/150)。 | 分开复测屏幕、音频起播、资源归还和重连；`26-07` 等其它型号按各自声明与原回退路径验证。 |
+| BMW ID7–ID8.5 / MGU | 有 CarWith 和自绘音画成功反馈。ID8.5 单车样本已验证复用原配对并由车机主动邀请自动回连。MGU-55 声明 `type102/media/AAC-LC 48 kHz`，另有 PCM48 SETUP 200 和出声样本。 | 继续覆盖其它车型的首次配对、回连、音乐换源、通话和导航恢复。MGU-103-F 的入网和 AAC 恢复见 [#104](https://github.com/JJJJJJJiYun/Cockpit/issues/104)。 |
+| BMW ID9 / IDC23 | 有单车音画成功反馈。早期样本显示 2544×848 并声明 `type102/103` AAC-LC48，但屏幕 SETUP 空 400、资源声明空 422。另一个 `IDC23-G68-BMW-25-07` 样本的 type103 请求未收到回包，当前对该精确型号首轮按声明用 type102 AAC-LC。见 [#150](https://github.com/JJJJJJJiYun/Cockpit/issues/150)。 | 分开复测屏幕、音频起播、资源归还和重连；`26-07` 等其它型号按各自声明与原回退路径验证。 |
 | 奔驰 MBUX | MB_E-P-4 的 581 样本在 Wi-Fi iAP2 传输就绪前后均出现屏幕与 PCM/AAC SETUP 空 400。后续 588 样本达到屏幕和 PCM48 SETUP 200，并持续写出媒体。 | MB_D-PP 单次 RECORD 路径的车内显示和听感待验收。MB_E-P-4 复测首次入网、媒体开始及中断恢复。 |
 | 奥迪 MIB3 | 有档案适配、软件回归和单车音画成功反馈。 | 补录车型、档案和构建版本，复测冷启动与重连。 |
 | 大众 MIB | 有单车音画和方向盘切歌成功反馈。CarLetter 接收端另有音频切换问题记录。 | 复测音源切换、长按、语音和恢复，按日志里的真实接收端区分样本。 |
-| 雪铁龙凡尔赛 C5 X | Marelli CARLINE_1 的日志记录 `0x5703` 凭据、控制邀请及 TCP 7000 投屏成功。 | 用新档案复测冷启动和蓝牙通话后恢复。见 [#122](https://github.com/fw867/hypercar/issues/122)。 |
-| 通用摩托车 / M2PRO | [#320](https://github.com/fw867/hypercar/issues/320) 仅已核实的 M2PRO 在车机初始持有主屏且接管、借用均为 Never 时预建 type 110，预建期间收到本轮主屏 `forceKeyFrame` 才放行视频。正式归还早于 SETUP 200 或首个关键帧请求时也复用已申请的连接。[#326](https://github.com/fw867/hypercar/issues/326) 单变量对照仅改变正式授权时的视频连接复用。维持 H.264、禁用音频、首帧写入后发送一次 `disableBluetooth`。 | 实车核对 `first screen frame written` 和 `retained type 110` 的 connId 一致，正常归还主屏时无 TEARDOWN 或第二次 SETUP。记录蓝牙断开后画面是否持续、是否仍有 `peer_eof`。真正索回主屏须停流，预建阶段不授予触摸或仪表权限。另见 [#115](https://github.com/fw867/hypercar/issues/115) 和 [#156](https://github.com/fw867/hypercar/issues/156)。 |
+| 雪铁龙凡尔赛 C5 X | Marelli CARLINE_1 的日志记录 `0x5703` 凭据、控制邀请及 TCP 7000 投屏成功。 | 用新档案复测冷启动和蓝牙通话后恢复。见 [#122](https://github.com/JJJJJJJiYun/Cockpit/issues/122)。 |
+| 通用摩托车 / M2PRO | [#320](https://github.com/JJJJJJJiYun/Cockpit/issues/320) 仅已核实的 M2PRO 在车机初始持有主屏且接管、借用均为 Never 时预建 type 110，预建期间收到本轮主屏 `forceKeyFrame` 才放行视频。正式归还早于 SETUP 200 或首个关键帧请求时也复用已申请的连接。[#326](https://github.com/JJJJJJJiYun/Cockpit/issues/326) 单变量对照仅改变正式授权时的视频连接复用。维持 H.264、禁用音频、首帧写入后发送一次 `disableBluetooth`。 | 实车核对 `first screen frame written` 和 `retained type 110` 的 connId 一致，正常归还主屏时无 TEARDOWN 或第二次 SETUP。记录蓝牙断开后画面是否持续、是否仍有 `peer_eof`。真正索回主屏须停流，预建阶段不授予触摸或仪表权限。另见 [#115](https://github.com/JJJJJJJiYun/Cockpit/issues/115) 和 [#156](https://github.com/JJJJJJJiYun/Cockpit/issues/156)。 |
 | WinPlay / DiPlay | 桌面接收端已有音视频和触摸联调。DiPlay 验证了 2400×1080 HEVC 铺满、点击滑动，以及 `type101/default/Opus48k` 导航播报时音乐降低、播报后恢复。 | 高负载和断开重连，以及不同实体车机的等效表现待验证。 |
 
 车型配置见[车机档案](HEADUNIT-PROFILES.md)。宝马固件与线上样本见[宝马固件分析](BMW-FIRMWARE-ANALYSIS.md)。
@@ -19,7 +19,7 @@
 ## 建链与媒体
 
 - BMW ID8.5 一组二次上车 HCI 记录中，车机以原因码 `0x13` 结束蓝牙连接，应用随后在同一网络反复注册 mDNS。修正后，手机上的普通 Wi-Fi 测试确认重复请求保留 NSD 注册和监听端口，真实 TCP 邀请收到 HTTP 200。实车仍需记录同一轮的热点确认、有效网络、邀请、媒体启动和实际进入桌面。
-- 其它 ID8.5 样本在 Wi-Fi 可用后约 1.35–2.65 秒收到请求 `onLost`，其中一轮仍能采样到原网络并收到车机应答。MGU-103-F 的另两轮停在 Wi-Fi 入网，第二轮报告 association code 1。收集同一 `WIFI-JOIN request_id` 的关联、认证、IP 配置和网络归属，配合系统日志判断断链。见 [#104](https://github.com/fw867/hypercar/issues/104)。
+- 其它 ID8.5 样本在 Wi-Fi 可用后约 1.35–2.65 秒收到请求 `onLost`，其中一轮仍能采样到原网络并收到车机应答。MGU-103-F 的另两轮停在 Wi-Fi 入网，第二轮报告 association code 1。收集同一 `WIFI-JOIN request_id` 的关联、认证、IP 配置和网络归属，配合系统日志判断断链。见 [#104](https://github.com/JJJJJJJiYun/Cockpit/issues/104)。
 - 公共绝对会话 URI 已在 DiPlay 两轮联调中通过会话 SETUP、RECORD 和屏幕 SETUP，重连取得新 URI 并恢复 2400×1080 视频。停止轮复用原 URI 发出 TEARDOWN，控制连接在收到应答前关闭。
 - 2732×794 是手机硬件转码后的合成输入解码验证尺寸之一。桌面接收端已见 2400×1080 实际画面和触摸，超宽实体屏仍需核对全屏显示、四角触摸、编码回退与重连。见[视频策略](VIDEO-STREAM-REVIEW.md)。
 
@@ -57,7 +57,7 @@
 
 ## 系统 CarLife+ 与雅迪仪表
 
-- 系统 CarLife+ 的 Android 原生回归覆盖握手、视频重配、音频格式切换、触摸、定位、语音命令和来源退出。三星、荣耀的系统引擎仍待真机验证。实验通话功能还需要手机系统接口和车机双向电话格式，见 [#124](https://github.com/fw867/hypercar/issues/124) 与[系统 CarLife+](SYSTEM-CARLIFE-SOURCE.md)。
+- 系统 CarLife+ 的 Android 原生回归覆盖握手、视频重配、音频格式切换、触摸、定位、语音命令和来源退出。三星、荣耀的系统引擎仍待真机验证。实验通话功能还需要手机系统接口和车机双向电话格式，见 [#124](https://github.com/JJJJJJJiYun/Cockpit/issues/124) 与[系统 CarLife+](SYSTEM-CARLIFE-SOURCE.md)。
 - 雅迪仪表分别用 CarWith 和 CarLife+ 验收画面、触摸、蓝牙音频、五分钟锁屏后的画面更新与解锁后的交互。操作见[编译、安装与发布](BUILD.md#雅迪仪表投屏)。
 
 ## 软件验证和实车验收

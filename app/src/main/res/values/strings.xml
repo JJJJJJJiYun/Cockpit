@@ -2,6 +2,6 @@
 <resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en">
     <string name="app_name" translatable="false">Cockpit</string>
     <string name="app_author" translatable="false">JiiizYun</string>
-    <string name="app_repo" translatable="false">github.com/JJJJJJJiYun/hypercar</string>
+    <string name="app_repo" translatable="false">github.com/JJJJJJJiYun/Cockpit</string>
     <string name="qs_tile_engine_label" translatable="false">Cockpit 引擎</string>
 </resources>

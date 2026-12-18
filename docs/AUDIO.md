@@ -48,9 +48,9 @@ BMW ID8.5 的 MGU 接收端没有返回通话控制端口时，继续桥接通�
 
 检查了测试手机正在使用的 `com.miui.carlink` 4.0.23-20261016 APK。原生双向电话音频走 `DataBusService` 的媒体通道和 `VoIPService`，两个服务均未导出。原生投屏入口 `CarlinkService` 需要 `START_CARLINKSERVICE` 的签名或系统特权。已导出的 `CarlifeConnService` 鉴别 Binder 调用者，只允许该版本的 CarLife 伙伴应用注册 `ISystemAudioCallback`。CarLife VR PCM 则交给助手队列。以上检查没有发现当前第三方 APK 可以直接挂到现有 CarWith 会话上的电话 PCM 入口。
 
-系统 CarLife+ 的车机端协议需要按厂商或引擎验证。现有 CarLife 资料和公开协议实现中的电话控制走 HFP，双向通话音频由车机与手机之间的蓝牙免提承载。它可以服务于电话，但不会向 HyperCar 提供可桥接给 AirPlay 的 PCM。参考[通话传输示例](https://patents.google.com/patent/CN117956061A/zh)和[百度车厂接入流程](https://online.carlife.baidu.com/carlife/caroem/start)。
+系统 CarLife+ 的车机端协议需要按厂商或引擎验证。现有 CarLife 资料和公开协议实现中的电话控制走 HFP，双向通话音频由车机与手机之间的蓝牙免提承载。它可以服务于电话，但不会向 Cockpit 提供可桥接给 AirPlay 的 PCM。参考[通话传输示例](https://patents.google.com/patent/CN117956061A/zh)和[百度车厂接入流程](https://online.carlife.baidu.com/carlife/caroem/start)。
 
-免 Shizuku 的 AirPlay 电话链路还缺厂商支持的音频生产端。需要能在已授权的原生车机会话内读取电话下行、写入车机麦克风，并收到开始、结束和静音等状态的车机 SDK 或公开接口。ICCOA 提供面向车机的 SDK，公开资料确认语音通话场景，但没有提供可直接接入当前 HyperCar 进程的双向电话 PCM 接口。参考 [ICCOA Carlink SDK 说明](https://www.iccoa.cn/suit_2.html)。
+免 Shizuku 的 AirPlay 电话链路还缺厂商支持的音频生产端。需要能在已授权的原生车机会话内读取电话下行、写入车机麦克风，并收到开始、结束和静音等状态的车机 SDK 或公开接口。ICCOA 提供面向车机的 SDK，公开资料确认语音通话场景，但没有提供可直接接入当前 Cockpit 进程的双向电话 PCM 接口。参考 [ICCOA Carlink SDK 说明](https://www.iccoa.cn/suit_2.html)。
 
 ## 画面来源与音频输入
 
@@ -76,7 +76,7 @@ BMW ID8.5 的 MGU 接收端没有返回通话控制端口时，继续桥接通�
 
 实时主媒体 PCM 的当前包遇到 EAGAIN 或 ENOBUFS 时，在当前节拍内最多等 2 ms，预留 1 ms 给下一拍。等待期间不持有音频归属锁，恢复可写后重新检查期限和归属代次，再尝试一次原密文。仍然受阻时沿用原有单包补发策略。补拍、NBT 归还首包、通话和独立辅助流不走这次等待。`AUDIO-UDP-RETRY` 的 `liveBlocked` 和 `liveRecovered` 分别统计本拍首次受阻和本拍成功补发的包数。
 
-主音频泵使用专用线程 `hypercar-audio`（请求提升至 `nice=-19`，回退梯队 `-19/-16/-12`），AAC 编码交给 `hypercar-aac`（同梯队），核心 Tokio I/O 线程 `hypercar-core` 请求提权至 `nice=-10`（回退梯队 `-10/-6/-4`，实际生效值以 `AUDIO-THREAD`/`AUDIO-SCHED` 回读为准），防止切 App 时 CarLife TCP 读通道被饿死。实时/缓冲 AAC-LC 优先使用进程内纯 Rust `oxideav-aac` 软编（48/44.1 kHz 立体声 1024 采样 256 kbps 裸访问单元，零跨进程 MediaCodec IPC，支持设置页一键回退系统 NDK MediaCodec）。编码输入和完成队列各有 32 项上限（约 235 ms 混音节拍），实时 AAC 每个混音节拍最多发一个已完成的 AU。实时 AAC 普通 PCM 输入和 AU 按最早源节拍设 350 ms 的队列时效，type102 补拍窗口（`AAC_RECOVERY_DEADLINE`）与混音入口时效（`REALTIME_MEDIA_INGRESS_MAX_AGE`）对应对齐为 320 ms；当稳态下 `media_mix` 持续超过 240 ms 满 1.5 秒时，主动收敛回 120 ms 并施加 5 ms 平滑淡入以防止故障后长期多压延迟。type102 使用 MediaCodec 时请求 Android 实时编码优先级，配置失败时重试原格式。若已正常出帧的编码器积压不超过十个 AU（`CATCH_UP_MAX_SUBMITTED`）且播放代次一致，允许再提交一次完整输入，取回已完成的输出，过期 AU 仍按原时限淘汰。若旧输入仍未排出，下一次完整输入触发重建，保留新 AU 及剩余半帧的原时间戳。连续三个有效 AU 结束恢复状态。如果编码器已继续输出但连续三个 AU 依然过了实时队列时限，或重建后冷却结束仍持续零输出，且旧输入仍积压，可以在距上次重建至少一秒后用新 AU 再次恢复。恢复期间按实际采样率限制待编码 AU 数量。编码前淘汰和编码后过期都会触发下一轮可混音媒体的 5 ms 淡入。带淡入起点的 AU 被丢弃时，下一次混音重新应用淡入。编码输入队列满时累计 `aac_queue_dropped_frames` 并推进采样时钟，音频资源转交后淘汰上一次授权的输入和结果。测试时可用 `AUDIO-THREAD`、`AUDIO-SCHED`（同时含 `hypercar-audio` 与 `hypercar-aac`）和 `AUDIO-PACING` 核对调度、队列深度与编码表现。
+主音频泵使用专用线程 `cockpit-audio`（请求提升至 `nice=-19`，回退梯队 `-19/-16/-12`），AAC 编码交给 `cockpit-aac`（同梯队），核心 Tokio I/O 线程 `cockpit-core` 请求提权至 `nice=-10`（回退梯队 `-10/-6/-4`，实际生效值以 `AUDIO-THREAD`/`AUDIO-SCHED` 回读为准），防止切 App 时 CarLife TCP 读通道被饿死。实时/缓冲 AAC-LC 优先使用进程内纯 Rust `oxideav-aac` 软编（48/44.1 kHz 立体声 1024 采样 256 kbps 裸访问单元，零跨进程 MediaCodec IPC，支持设置页一键回退系统 NDK MediaCodec）。编码输入和完成队列各有 32 项上限（约 235 ms 混音节拍），实时 AAC 每个混音节拍最多发一个已完成的 AU。实时 AAC 普通 PCM 输入和 AU 按最早源节拍设 350 ms 的队列时效，type102 补拍窗口（`AAC_RECOVERY_DEADLINE`）与混音入口时效（`REALTIME_MEDIA_INGRESS_MAX_AGE`）对应对齐为 320 ms；当稳态下 `media_mix` 持续超过 240 ms 满 1.5 秒时，主动收敛回 120 ms 并施加 5 ms 平滑淡入以防止故障后长期多压延迟。type102 使用 MediaCodec 时请求 Android 实时编码优先级，配置失败时重试原格式。若已正常出帧的编码器积压不超过十个 AU（`CATCH_UP_MAX_SUBMITTED`）且播放代次一致，允许再提交一次完整输入，取回已完成的输出，过期 AU 仍按原时限淘汰。若旧输入仍未排出，下一次完整输入触发重建，保留新 AU 及剩余半帧的原时间戳。连续三个有效 AU 结束恢复状态。如果编码器已继续输出但连续三个 AU 依然过了实时队列时限，或重建后冷却结束仍持续零输出，且旧输入仍积压，可以在距上次重建至少一秒后用新 AU 再次恢复。恢复期间按实际采样率限制待编码 AU 数量。编码前淘汰和编码后过期都会触发下一轮可混音媒体的 5 ms 淡入。带淡入起点的 AU 被丢弃时，下一次混音重新应用淡入。编码输入队列满时累计 `aac_queue_dropped_frames` 并推进采样时钟，音频资源转交后淘汰上一次授权的输入和结果。测试时可用 `AUDIO-THREAD`、`AUDIO-SCHED`（同时含 `cockpit-audio` 与 `cockpit-aac`）和 `AUDIO-PACING` 核对调度、队列深度与编码表现。
 
 `AAC-LEVEL` 中的 `maxNormalCallUs` 和 `maxRecoveryCallUs` 分别记录窗口内普通调用、因积压重建编码器的调用的最长耗时，单位为微秒。后者包含重建及首次编码，两个值都包含线程等待时间。
 
@@ -110,7 +110,7 @@ AirPlay PCM 使用 SPF352，约 136.36 包/秒，16-bit 大端样本。TTS 参�
 
 实时主媒体 PCM/type100 和 AAC/type102 在 SETUP 前于会话网络绑定 UDP 端口，并写入 `streams[].controlPort`。车机返回控制端口后，沿用同一个 socket 收 RTCP 和发同步包。车机省略控制端口时，仍保留通告的监听端口，只接收来自本轮数据端点 IP 的请求，回包发往请求源端口。PCM SETUP 遇到 400、451 或 461 时去掉本地端口重试一次。对照日志按 `streamConnectionID` 核对 `advertisedControlPort`、`localPort` 和 `peerControlPort`。支持 8 字节和附带 NTP 时间戳的 16 字节 `0xD5`，长度字段分别为 1 和 3。Apple 接收端参考代码的主动重传路径在 MainHighAudio/type102。PCM/type100 是否会请求补发，仍取决于车机实现。
 
-HyperCar 收到有效 `0xD5` 后，以 16 位 RTP 序号查找本流最近 500 ms 内成功发出的包，最多保留 PCM 72 包或 AAC 32 包。命中时回 `0xD6`，4 字节头后附上原 RTP 数据（含密文、认证标签及原 nonce）；未命中时按盒子 `xiap2` 的 `_audioReceiveRTCP`（0x40500）回八字节的未命中响应，携带原序号。头部长度使用盒子的小端字节数。每请求最多处理 16 个序号，先补发缓存命中的原包。每秒最多尝试回复 32 次，其中未命中回应最多 8 次。只有当前会话和当前音频授权的有效缓存会用于补发。`AUDIO-RTCP` 的 `d6Sent` 统计实际补发，`d6FutileSent` 统计短回应，`futileLimited` 统计受单独限额抑制的短回应，`maxSentAgeUs` 记录已补发原包的最大包龄。补发和短回应均不计入正常发包率和码率。
+Cockpit 收到有效 `0xD5` 后，以 16 位 RTP 序号查找本流最近 500 ms 内成功发出的包，最多保留 PCM 72 包或 AAC 32 包。命中时回 `0xD6`，4 字节头后附上原 RTP 数据（含密文、认证标签及原 nonce）；未命中时按盒子 `xiap2` 的 `_audioReceiveRTCP`（0x40500）回八字节的未命中响应，携带原序号。头部长度使用盒子的小端字节数。每请求最多处理 16 个序号，先补发缓存命中的原包。每秒最多尝试回复 32 次，其中未命中回应最多 8 次。只有当前会话和当前音频授权的有效缓存会用于补发。`AUDIO-RTCP` 的 `d6Sent` 统计实际补发，`d6FutileSent` 统计短回应，`futileLimited` 统计受单独限额抑制的短回应，`maxSentAgeUs` 记录已补发原包的最大包龄。补发和短回应均不计入正常发包率和码率。
 
 音频节拍保持绝对周期。超过补发期限的 352 帧时段直接跳过，丢弃混音队列中对应旧样本并推进 RTP 时间戳。实时 PCM 和 AAC 在混音器跳过旧媒体样本后，对接下来 5 ms 的媒体做淡入，导航和语音按原电平叠加。连续卡顿共用一次淡入，至少积累 50 ms 的准时节拍后才能再次触发。成功补拍沿用原时序。PCM 补拍在发送前才过期时，先丢掉补拍块，再单独给当前块的媒体做淡入。恢复首包置 marker 并重新发送时间同步，包序号及 AEAD nonce 不重置。AAC 保留编码器半帧和重采样相位，避免每次漏拍同步重建编码器导致持续饥饿。音频资源被接管时仍按原策略清理编码器。`AUDIO-PACING` 每 5 秒累计报告恢复次数、跳过源帧数、丢弃队列帧数和最大延迟。
 

@@ -1507,7 +1507,7 @@ mod tests {
         assert_eq!(end.to_string(), "channel=CTRL reason=stopped");
     }
     use tokio::net::TcpListener;
-    fn cfg()->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:60,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,theme:None,bt_address:"00:11:22:33:44:55".into(),bt_name:"HyperCar".into()}}
+    fn cfg()->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:60,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,theme:None,bt_address:"00:11:22:33:44:55".into(),bt_name:"Cockpit".into()}}
 
     #[test]
     fn vehicle_gps_requires_this_command_sessions_gps_subscription_and_encryption() {
@@ -2664,7 +2664,7 @@ mod tests {
         let (_hub,mut events)=CarLifeHub::connect(config,"127.0.0.1".into(),stop.clone(),None, |_| {}).unwrap();
         let mut authenticated=false;let mut frames=0;let mut touched=false;
         let began=std::time::Instant::now();
-        let mut capture=std::fs::File::create("/data/local/tmp/hypercar-carwith-video.h264").unwrap();
+        let mut capture=std::fs::File::create("/data/local/tmp/cockpit-carwith-video.h264").unwrap();
         let result=tokio::time::timeout(Duration::from_secs(35),async {
             while let Some(event)=events.recv().await {match event {
                 CarLifeEvent::Handshake=>authenticated=true,

@@ -8,10 +8,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 KEYSTORE_PATH="${KEYSTORE_PATH:-release.jks}"
-KEY_ALIAS="${KEY_ALIAS:-hypercar}"
-DNAME="${KEY_DNAME:-CN=HyperCar Fork, OU=Personal, O=HyperCar, L=Local, ST=Local, C=CN}"
+KEY_ALIAS="${KEY_ALIAS:-cockpit}"
+DNAME="${KEY_DNAME:-CN=Cockpit Fork, OU=Personal, O=Cockpit, L=Local, ST=Local, C=CN}"
 
-for output in "$KEYSTORE_PATH" keystore.properties release/keystore_base64.txt release/HYPERCAR-SECRETS.txt; do
+for output in "$KEYSTORE_PATH" keystore.properties release/keystore_base64.txt release/COCKPIT-SECRETS.txt; do
   if [[ -e "$output" || -L "$output" ]]; then
     echo "ERROR: $output 已存在，为避免覆盖签名材料已中止。" >&2
     exit 1
@@ -70,7 +70,7 @@ keyPassword=$STORE_PASS
 PROPERTIES
 
 base64 < "$KEYSTORE_PATH" | tr -d '\r\n' > release/keystore_base64.txt
-cat > release/HYPERCAR-SECRETS.txt <<SECRETS
+cat > release/COCKPIT-SECRETS.txt <<SECRETS
 # 将以下 5 项添加到 GitHub 仓库：
 # Settings -> Secrets and variables -> Actions -> New repository secret
 
@@ -83,4 +83,4 @@ SECRETS
 
 echo "已生成 $KEYSTORE_PATH、keystore.properties 和 release/ 下的 Secrets 清单。"
 echo "证书 SHA-256: $CERT_SHA256"
-echo "请妥善离线备份密钥和 release/HYPERCAR-SECRETS.txt，切勿提交签名材料。"
+echo "请妥善离线备份密钥和 release/COCKPIT-SECRETS.txt，切勿提交签名材料。"

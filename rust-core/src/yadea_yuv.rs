@@ -75,7 +75,7 @@ fn direct_buffer(env: &JNIEnv, value: JObject) -> Option<(*mut u8, usize)> {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePackNv21(
+pub extern "system" fn Java_io_github_cockpit_core_RustCoreBridge_nativePackNv21(
     env: JNIEnv,
     _class: JClass,
     y_buffer: JObject,

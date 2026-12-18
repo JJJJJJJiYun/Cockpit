@@ -62,7 +62,7 @@ async fn receive(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStartYadeaSource(
+pub extern "system" fn Java_io_github_cockpit_core_RustCoreBridge_nativeStartYadeaSource(
     mut env: JNIEnv, _class: JClass, json: JString, owner: jlong,
     width: jint, height: jint, fps: jint, confirmed: jboolean, listener: JObject,
 ) -> jboolean {
@@ -100,7 +100,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStartYa
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeYadeaTouch(
+pub extern "system" fn Java_io_github_cockpit_core_RustCoreBridge_nativeYadeaTouch(
     _env: JNIEnv, _class: JClass, owner: jlong, action: jint, x: jint, y: jint,
 ) -> jboolean {
     if owner <= 0 || !(0..=3).contains(&action) || x < 0 || y < 0 { return JNI_FALSE; }
@@ -112,7 +112,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeYadeaTo
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeYadeaRequestKeyFrame(
+pub extern "system" fn Java_io_github_cockpit_core_RustCoreBridge_nativeYadeaRequestKeyFrame(
     _env: JNIEnv, _class: JClass, owner: jlong,
 ) {
     if owner > 0 { carwith_source::request_fresh_video(owner as u64); }

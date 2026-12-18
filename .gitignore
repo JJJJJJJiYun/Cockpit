@@ -20,7 +20,7 @@ keystore.properties
 *.keystore
 *.p12
 *.pfx
-# 正式签名材料与 Secrets 清单（hypercar.p12 / keystore_base64.txt / HYPERCAR-SECRETS.txt）
+# 正式签名材料与 Secrets 清单（cockpit.p12 / keystore_base64.txt / COCKPIT-SECRETS.txt）
 /release/
 
 # 杂项
@@ -35,7 +35,7 @@ keystore.properties
 /tools/icon/out/
 
 # ---- 运行时产物（务必留在用户目录，别提交）----
-# AirPlay 长期身份 / 缓存 / GUI 配置：默认写到 %LOCALAPPDATA%\hypercar-hub\
+# AirPlay 长期身份 / 缓存 / GUI 配置：默认写到 %LOCALAPPDATA%\cockpit-hub\
 controller_identity*.txt
 identity-cache.txt
 gui.ini

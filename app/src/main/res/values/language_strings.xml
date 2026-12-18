@@ -9,11 +9,11 @@
     <string name="notification_standby_paused">Listening paused. Resume here or connect manually.</string>
     <string name="notification_resume_blocked">Check Bluetooth, Wi-Fi and auto-connect permissions first.</string>
     <string name="notification_listen">Listening for a vehicle to connect</string>
-    <string name="notification_allow_discoverability">Open HyperCar to allow Bluetooth discovery</string>
+    <string name="notification_allow_discoverability">Open Cockpit to allow Bluetooth discovery</string>
     <string name="notification_connected">Keeping the vehicle connected</string>
     <string name="notification_yadea">Yadea instrument display</string>
     <string name="notification_yadea_preview">Tap to return to the phone preview</string>
     <string name="notification_yadea_stop">Stop projection</string>
     <string name="notification_channel_link">Vehicle sessions</string>
-    <string name="notification_link_title">HyperCar is running</string>
+    <string name="notification_link_title">Cockpit is running</string>
 </resources>

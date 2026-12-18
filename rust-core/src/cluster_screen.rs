@@ -526,7 +526,7 @@ impl Encoder {
         let bridge = crate::TRANSCODER_BRIDGE.read().clone()?;
         let [x,y,w,h] = d.safe;
         crate::with_env(|env| env.with_local_frame(4,|env| {
-            let object = env.call_method(bridge.as_obj(),"openClusterMap","(IIIIIIIJJ)Lio/github/hypercar/core/ClusterMapEncoder;",
+            let object = env.call_method(bridge.as_obj(),"openClusterMap","(IIIIIIIJJ)Lio/github/cockpit/core/ClusterMapEncoder;",
                 &[d.width.into(),d.height.into(),x.into(),y.into(),w.into(),h.into(),d.encoder_fps.into(),
                     (round as i64).into(), (card as i64).into()])?.l()?;
             if object.is_null() { return Ok(None); }

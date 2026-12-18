@@ -8,7 +8,7 @@
 adb devices -l
 adb -s SERIAL shell dumpsys bluetooth_manager
 adb -s SERIAL logcat -b all -d -v threadtime
-adb -s SERIAL bugreport D:\captures\hypercar-bugreport.zip
+adb -s SERIAL bugreport D:\captures\cockpit-bugreport.zip
 ~~~
 
 unauthorized 需要手机系统确认 USB 调试授权。详细蓝牙日志需在系统开发者选项预先开启；采集后检查文件实际覆盖的时间，不能用文件名推断完整时段。

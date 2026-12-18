@@ -686,7 +686,7 @@ pub async fn run_engine(
         airplay_port: cfg.airplay_port,
         device_id: cfg.device_id.clone(),
         wifi_mac_address: cfg.wifi_mac_address.clone(),
-        device_name: if cfg.device_name.trim().is_empty() { "HyperCar".into() } else { cfg.device_name.clone() },
+        device_name: if cfg.device_name.trim().is_empty() { "Cockpit".into() } else { cfg.device_name.clone() },
         identity_path: cfg.identity_path.clone(),
         receiver_id: cfg.receiver_id.clone(),
         receiver_model: cfg.receiver_model.clone(),
@@ -2974,13 +2974,13 @@ impl AudioPumpThread {
         let (complete, done) = tokio::sync::oneshot::channel();
         let (started, ready) = tokio::sync::oneshot::channel();
         let pump = crate::callback_context::inherit(async move {
-            // This future runs only on hypercar-audio, never on a shared Tokio worker.
-            let prioritized = crate::audio_pacing::elevate_audio_thread_priority("hypercar-audio").is_some();
+            // This future runs only on cockpit-audio, never on a shared Tokio worker.
+            let prioritized = crate::audio_pacing::elevate_audio_thread_priority("cockpit-audio").is_some();
             emit_log(&format!("AUDIO-THREAD: dedicated pump tid={} priorityGranted={prioritized}", crate::audio_pacing::thread_id()));
             tokio::select! { biased; _ = cancelled => {}, _ = pump => {} }
         });
         let audio_guard = shutdown.track_audio_thread();
-        std::thread::Builder::new().name("hypercar-audio".into()).spawn(move || {
+        std::thread::Builder::new().name("cockpit-audio".into()).spawn(move || {
             let audio_guard = audio_guard;
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => {

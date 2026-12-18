@@ -33,7 +33,7 @@
     <string name="status_enable_bt">开启手机蓝牙</string>
     <string name="status_enable_wifi">开启手机 Wi-Fi</string>
     <string name="status_enable_location">开启系统定位服务</string>
-    <string name="status_enable_shizuku">安装、启动 Shizuku 并授权 HyperCar</string>
+    <string name="status_enable_shizuku">安装、启动 Shizuku 并授权 Cockpit</string>
     <string name="status_enable_carwith">安装并启用系统 CarWith 或 Car+</string>
     <string name="status_vehicle_projection_entry_unavailable">本轮车联启动入口已不可用</string>
     <string name="status_source">选择车机画面来源</string>
@@ -144,8 +144,8 @@
     <string name="status_wifi_service_timeout">系统 Wi‑Fi 直连服务响应超时，请重试</string>
     <string name="status_no_network">没有匹配本车且可绑定的有效网络</string>
     <string name="status_no_matching_network">没有匹配本车的有效网络</string>
-    <string name="status_car_hotspot_bind_refused">已连接车机热点，但 Android 拒绝为 HyperCar 绑定此网络</string>
-    <string name="status_car_hotspot_bind_exception">Android 为 HyperCar 绑定车机网络时发生异常</string>
+    <string name="status_car_hotspot_bind_refused">已连接车机热点，但 Android 拒绝为 Cockpit 绑定此网络</string>
+    <string name="status_car_hotspot_bind_exception">Android 为 Cockpit 绑定车机网络时发生异常</string>
     <string name="status_car_hotspot_check_exception">Android 查询车机网络状态时发生异常</string>
     <string name="status_car_hotspot_network_details">Android 暂未提供车机热点的网络信息</string>
     <string name="status_car_hotspot_not_wifi">系统返回的网络不是 Wi-Fi</string>
@@ -210,7 +210,7 @@
     <string name="status_p2p_connect_error">连接仪表失败（系统错误码 %1$s）</string>
     <string name="status_yadea_port_error">无法连接仪表投屏端口 TCP 8888（%1$s）</string>
     <string name="status_wifi_disabled">Wi-Fi 开关已关闭（耗时=%1$sms，onUnavailable=%2$s）；请开启 Wi-Fi 后重试</string>
-    <string name="status_wifi_timeout_join">车机 Wi-Fi 入网超时（耗时=%1$sms，onUnavailable=%2$s）；请保持 HyperCar 在前台并确认系统连接提示，检查热点是否开启；可先在系统 Wi-Fi 中连接车机热点后重试</string>
+    <string name="status_wifi_timeout_join">车机 Wi-Fi 入网超时（耗时=%1$sms，onUnavailable=%2$s）；请保持 Cockpit 在前台并确认系统连接提示，检查热点是否开启；可先在系统 Wi-Fi 中连接车机热点后重试</string>
     <string name="status_wifi_unavailable">系统未能完成车机 Wi-Fi 请求（耗时=%1$sms，onUnavailable=%2$s）；可能被拒绝或连接失败，不能仅凭此回调判定原因；请在前台确认连接提示或先在系统 Wi-Fi 中连接车机热点</string>
     <string name="status_wifi_no_receiver_handle">未取得车机 Wi-Fi 网络句柄（耗时=%1$sms，onUnavailable=%2$s）；请确认热点连接后重试</string>
     <string name="status_audio_lanes">媒体：%1$s · 提示音：%2$s</string>

@@ -1,18 +1,18 @@
 ﻿<#
 .SYNOPSIS
-  HyperCar 本地一键出包（Windows + pwsh）。
+  Cockpit 本地一键出包（Windows + pwsh）。
 
 .DESCRIPTION
-  默认使用 D:\devtools 下的工具链（可用环境变量 HYPERCAR_DEVTOOLS 覆盖）：
+  默认使用 D:\devtools 下的工具链（可用环境变量 COCKPIT_DEVTOOLS 覆盖）：
     D:\devtools\jdk17             JDK 17（Temurin）
     D:\devtools\android-sdk       Android SDK（platform 35 / build-tools 35.0.0 / NDK r27c）
     D:\devtools\cargo, rustup     Rust（host 工具链 x86_64-pc-windows-gnu）
-  流程：cargo-ndk 交叉编译 libhypercar_core.so → gradlew 出包。
+  流程：cargo-ndk 交叉编译 libcockpit_core.so → gradlew 出包。
 
   两个 Windows 坑（脚本已自动处理）：
    1. 仓库路径含中文时，AGP 直接拒绝构建（"project path contains non-ASCII
       characters"），GNU ld 也读不了中文路径下的 .o。所以会把仓库映射到一个
-      ASCII 目录联接（默认 D:\devtools\hypercar-repo），在那里构建。
+      ASCII 目录联接（默认 D:\devtools\cockpit-repo），在那里构建。
    2. Maven 仓库偶发挂死：~/.gradle/init.d/00-mirrors.gradle 已配华为云/腾讯云镜像。
 
 .PARAMETER Release
@@ -54,13 +54,13 @@ function Invoke-Native {
 }
 
 $repo = Split-Path -Parent $PSScriptRoot
-$devtools = if ($env:HYPERCAR_DEVTOOLS) { $env:HYPERCAR_DEVTOOLS } else { 'D:\devtools' }
+$devtools = if ($env:COCKPIT_DEVTOOLS) { $env:COCKPIT_DEVTOOLS } else { 'D:\devtools' }
 
 $jdk = if ($env:JAVA_HOME) { $env:JAVA_HOME } else { Join-Path $devtools 'jdk17' }
 $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { Join-Path $devtools 'android-sdk' }
 
 foreach ($p in @($jdk, $sdk)) {
-  if (-not (Test-Path $p)) { throw "missing: $p  (set HYPERCAR_DEVTOOLS or JAVA_HOME/ANDROID_HOME)" }
+  if (-not (Test-Path $p)) { throw "missing: $p  (set COCKPIT_DEVTOOLS or JAVA_HOME/ANDROID_HOME)" }
 }
 
 $env:JAVA_HOME = $jdk
@@ -83,7 +83,7 @@ $root = $repo
 $needAsciiBuildDir = $false
 if ($repo -match '[^\x00-\x7F]') {
   $needAsciiBuildDir = $true
-  $link = Join-Path $devtools 'hypercar-repo'
+  $link = Join-Path $devtools 'cockpit-repo'
   $ok = $false
   if (Test-Path $link) {
     $item = Get-Item $link -Force
@@ -118,7 +118,7 @@ if (-not $SkipRust) {
   if ($needAsciiBuildDir) {
     # target 目录也放纯 ASCII 路径：GNU ld 会从 cargo 的元数据里拿到 .rlib 的绝对路径，
     # 中文路径它读不了（报 "ld: cannot find ...\AI\...\libsyn-xxx.rlib"）。
-    $env:CARGO_TARGET_DIR = Join-Path $devtools 'build\hypercar-core'
+    $env:CARGO_TARGET_DIR = Join-Path $devtools 'build\cockpit-core'
     New-Item -ItemType Directory -Force -Path $env:CARGO_TARGET_DIR | Out-Null
     Write-Host "Rust target: $env:CARGO_TARGET_DIR"
   }
@@ -131,7 +131,7 @@ if (-not $SkipRust) {
   } finally {
     Pop-Location
   }
-  $so = Join-Path $root 'app\src\main\jniLibs\arm64-v8a\libhypercar_core.so'
+  $so = Join-Path $root 'app\src\main\jniLibs\arm64-v8a\libcockpit_core.so'
   if (-not (Test-Path $so)) { throw "Rust 产物缺失: $so" }
   Write-Host ("so     : {0:N0} KB  {1}" -f ((Get-Item $so).Length / 1KB), (Get-Item $so).LastWriteTime)
 
@@ -145,7 +145,7 @@ if ($Release -and -not (Test-Path (Join-Path $root 'keystore.properties'))) {
 }
 
 $gradleArgs = @($task, '--console=plain')
-if ($Release) { $gradleArgs += '-Phypercar.officialBuild=true' }
+if ($Release) { $gradleArgs += '-Pcockpit.officialBuild=true' }
 
 Write-Host "`n==> gradlew $($gradleArgs -join ' ')" -ForegroundColor Cyan
 Push-Location $root

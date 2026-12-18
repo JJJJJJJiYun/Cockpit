@@ -1,6 +1,6 @@
 # 当前架构
 
-HyperCar 是无线 CarPlay 的手机内容源：通过经典蓝牙 iAP2 协商车机 Wi-Fi，再通过 AirPlay 传送自绘界面与系统音频。默认链路不依赖 CarLife、CarWith 或 PC hub，不要求 root。可选的 [CarWith 画面源](CARWITH-SOURCE.md) 依赖手机上对应小米组件，使用独立的本机 CarLife 桥。
+Cockpit 是无线 CarPlay 的手机内容源：通过经典蓝牙 iAP2 协商车机 Wi-Fi，再通过 AirPlay 传送自绘界面与系统音频。默认链路不依赖 CarLife、CarWith 或 PC hub，不要求 root。可选的 [CarWith 画面源](CARWITH-SOURCE.md) 依赖手机上对应小米组件，使用独立的本机 CarLife 桥。
 
 ## 分工
 
@@ -20,7 +20,7 @@ Android 最低 API 31；当前构建为 arm64。没有 Shizuku 时应用可启�
 
 控制、事件、音视频与 Wi-Fi iAP2 各有独立任务和状态。网络失效会终止旧租约，不能继续使用旧 Network 的 Socket。Rust 持有转交后的原生 FD，Java 原始 Socket 在转交后关闭。
 
-实现入口：[蓝牙](../app/src/main/java/io/github/hypercar/iap2/Iap2Bluetooth.kt)、[网络租约](../app/src/main/java/io/github/hypercar/net/SessionSocketLease.kt)、[JNI](../app/src/main/java/io/github/hypercar/core/RustCoreBridge.kt)、[Rust](../rust-core/src/lib.rs)。
+实现入口：[蓝牙](../app/src/main/java/io/github/cockpit/iap2/Iap2Bluetooth.kt)、[网络租约](../app/src/main/java/io/github/cockpit/net/SessionSocketLease.kt)、[JNI](../app/src/main/java/io/github/cockpit/core/RustCoreBridge.kt)、[Rust](../rust-core/src/lib.rs)。
 
 交互与协议细节分别见[界面](CARUI-REDESIGN.md)、[协议](PROTOCOL.md)和[会话控制](SESSION-CONTROL.md)。验证范围见[验证记录](VALIDATION.md)。
 

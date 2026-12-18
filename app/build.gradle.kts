@@ -16,17 +16,17 @@ val appVersionName = releaseVersion.getProperty("versionName")?.trim()
 val appVersionCode = releaseVersion.getProperty("versionCode")?.trim()?.toIntOrNull()
     ?.takeIf { it in 1..2_100_000_000 }
     ?: throw GradleException("version.properties 的 versionCode 无效")
-if (providers.gradleProperty("hypercar.buildNumber").isPresent) {
-    throw GradleException("不再接受 hypercar.buildNumber；请统一修改仓库 version.properties")
+if (providers.gradleProperty("cockpit.buildNumber").isPresent) {
+    throw GradleException("不再接受 cockpit.buildNumber；请统一修改仓库 version.properties")
 }
-val officialBuild = providers.gradleProperty("hypercar.officialBuild").orNull == "true"
+val officialBuild = providers.gradleProperty("cockpit.officialBuild").orNull == "true"
 
 android {
-    namespace = "io.github.hypercar"
+    namespace = "io.github.cockpit"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "io.github.hypercar"
+        applicationId = "io.github.cockpit"
         // minSdk 31：静默连车机热点（cmd wifi connect-network）与 FGS connectedDevice
         // 豁免链路在 Android 12+ 才完整；HyperOS4（Android 17/SDK 37）向下兼容。
         minSdk = 31
@@ -47,7 +47,7 @@ android {
 
     sourceSets {
         getByName("main") {
-            // libhypercar_core.so 由 `cargo ndk -o app/src/main/jniLibs` 产出
+            // libcockpit_core.so 由 `cargo ndk -o app/src/main/jniLibs` 产出
             jniLibs.srcDirs("src/main/jniLibs")
         }
     }
@@ -65,7 +65,7 @@ android {
             if (ks.exists()) {
                 val props = Properties().apply { ks.inputStream().use { load(it) } }
                 // 接到局部 val：storeFile 是可变属性，直接读会触发 smart cast 拒绝
-                val sf = rootProject.file(props.getProperty("storeFile") ?: "hypercar.jks")
+                val sf = rootProject.file(props.getProperty("storeFile") ?: "cockpit.jks")
                 storeFile = sf
                 // 未配 keystore.properties 里显式声明时按扩展名推断（.p12/.pfx = PKCS12）
                 storeType = props.getProperty("storeType")

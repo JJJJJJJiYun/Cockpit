@@ -196,6 +196,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "cockpit_core"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "android_logger",
+ "audiopus_sys",
+ "base64",
+ "bytes",
+ "cbc",
+ "chacha20poly1305",
+ "ctr",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "hkdf",
+ "hmac",
+ "jni",
+ "libc",
+ "log",
+ "md-5",
+ "num-bigint",
+ "num-traits",
+ "once_cell",
+ "oxideav-aac",
+ "parking_lot",
+ "rand",
+ "rand_core",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "socket2",
+ "tokio",
+ "uuid",
+ "x25519-dalek",
+]
+
+[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -408,44 +446,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest",
-]
-
-[[package]]
-name = "hypercar_core"
-version = "0.1.0"
-dependencies = [
- "aes",
- "android_logger",
- "audiopus_sys",
- "base64",
- "bytes",
- "cbc",
- "chacha20poly1305",
- "ctr",
- "ed25519-dalek",
- "getrandom 0.2.17",
- "hkdf",
- "hmac",
- "jni",
- "libc",
- "log",
- "md-5",
- "num-bigint",
- "num-traits",
- "once_cell",
- "oxideav-aac",
- "parking_lot",
- "rand",
- "rand_core",
- "rsa",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "socket2",
- "tokio",
- "uuid",
- "x25519-dalek",
 ]
 
 [[package]]

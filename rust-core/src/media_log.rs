@@ -31,7 +31,7 @@ impl Queue {
         let (sender, mut receiver) = mpsc::channel(capacity);
         let dropped = Arc::new(AtomicUsize::new(0));
         let overflow = dropped.clone();
-        std::thread::Builder::new().name("hypercar-media-log".into()).spawn(move || {
+        std::thread::Builder::new().name("cockpit-media-log".into()).spawn(move || {
             while let Some(entry) = receiver.blocking_recv() {
                 match entry {
                     Entry::Line(record) => {

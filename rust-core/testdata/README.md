@@ -4,7 +4,7 @@
 `amineross/showcase@34980e930a0b3245ffb6b49f22187630dac525ab`.
 The fixture records the SHA256 of `source/vendor/monocypher/monocypher.c`.
 
-Generation was independent of HyperCar's Rust HKDF, AEAD, and packet builders:
+Generation was independent of Cockpit's Rust HKDF, AEAD, and packet builders:
 
 1. Python stdlib `hmac` + `hashlib.sha512`: shared secret is bytes 0..31,
    streamConnectionID is decimal 1234567890123456. HKDF extract uses
@@ -28,8 +28,8 @@ Generation was independent of HyperCar's Rust HKDF, AEAD, and packet builders:
    Nonces are as above; append LE64 0 then 1 after each ciphertext and tag.
 
 The local probe and executable are retained in
-`D:\devtools\hypercar-diagnostics\showcase-wire-probe.c` and
-`D:\devtools\hypercar-diagnostics\showcase-wire-probe`.
+`D:\devtools\cockpit-diagnostics\showcase-wire-probe.c` and
+`D:\devtools\cockpit-diagnostics\showcase-wire-probe`.
 An additional C `offsetof(struct tcp_info, ...)` probe on Android confirmed
 unacked=24, rtt=68, total_retrans=100, bytes_acked=120, notsent_bytes=144.
 The Rust reader also bounds each field by getsockopt's actual returned length.

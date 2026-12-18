@@ -4,13 +4,13 @@ CarLife+ 使用手机系统提供的无线投屏引擎。选择来源在下一�
 
 ## 使用
 
-1. 手机系统需提供 CarLife+ 无线连接功能；HyperCar 本身不包含该系统组件。
-2. 在 HyperCar 的画面来源选择「CarLife+」，在手机打开系统 CarLife+ 的无线连接入口，保持等待连接。已识别组件可通过设置中的快捷按钮手动打开；未知 ROM 可自行进入系统页面。
+1. 手机系统需提供 CarLife+ 无线连接功能；Cockpit 本身不包含该系统组件。
+2. 在 Cockpit 的画面来源选择「CarLife+」，在手机打开系统 CarLife+ 的无线连接入口，保持等待连接。已识别组件可通过设置中的快捷按钮手动打开；未知 ROM 可自行进入系统页面。
 3. 按原有流程连接无线 CarPlay 车机。连接中不自动重开系统页面，以免打断系统的监听和当前会话。
 
 CarLife+ 投屏无需 Shizuku，语音助手默认由手机麦克风收音。
 
-「设置 → 画面与声音 → CarLife+ 车机通话（实验）」默认关闭。开启前在「权限与后台」启动并授权 Shizuku，重新连接后生效。蜂窝通话需要手机支持 Android 系统通话音频接口，并且车机声明双向 `type100 / telephony`。参见 [#124](https://github.com/fw867/hypercar/issues/124) 和[电话音频说明](AUDIO.md)。
+「设置 → 画面与声音 → CarLife+ 车机通话（实验）」默认关闭。开启前在「权限与后台」启动并授权 Shizuku，重新连接后生效。蜂窝通话需要手机支持 Android 系统通话音频接口，并且车机声明双向 `type100 / telephony`。参见 [#124](https://github.com/JJJJJJJiYun/Cockpit/issues/124) 和[电话音频说明](AUDIO.md)。
 
 实车验证时，先放音乐，再接打蜂窝电话。确认车机扬声器有远端声音、对端能听到车机麦克风，挂断后音乐恢复。日志中的 `phone audio offered` 和 `telephony SETUP ready` 分别表示手机音频端点已交给引擎、车机已接受电话流。
 

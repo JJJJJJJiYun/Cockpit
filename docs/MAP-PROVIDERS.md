@@ -35,7 +35,7 @@
 
 用户希望手机高德也进入 CarWith 连接时的车机导航提示页，而不是普通地图。现有 MAP_PREVIEW/UCAR 参数只证明副屏布局可用，不能据此宣称已经接入手机端联动页；LinkSDK 导航数据订阅也不是 UCAR 车联宿主协议。
 
-对照本机高德 17.02.0.2010：UCarMapConnector 通过 kv6 查找 ucar.service.MAP_SERVICE，再经 jv6 验证宿主签名；服务连接后注册 IUCarMapCallback。CarWith 的对应宿主为 com.miui.carlink/com.ucar.map.service.UCarMapService，由 onCarConnect/onCarDisconnect 启停，本次自绘会话现场该组件为 disabled。HyperCar 目前没有这套宿主协议，普通应用自行声明同名 action 也不能证明可通过高德的宿主认证。以上是已发现的协议差异，尚未证明它就是手机提示页的唯一触发条件；不能通过启用 CarWith 的宿主、注入未验证 URI 或改 Intent 参数声称完成原生联动。尚未修改自绘模式的导航行为。
+对照本机高德 17.02.0.2010：UCarMapConnector 通过 kv6 查找 ucar.service.MAP_SERVICE，再经 jv6 验证宿主签名；服务连接后注册 IUCarMapCallback。CarWith 的对应宿主为 com.miui.carlink/com.ucar.map.service.UCarMapService，由 onCarConnect/onCarDisconnect 启停，本次自绘会话现场该组件为 disabled。Cockpit 目前没有这套宿主协议，普通应用自行声明同名 action 也不能证明可通过高德的宿主认证。以上是已发现的协议差异，尚未证明它就是手机提示页的唯一触发条件；不能通过启用 CarWith 的宿主、注入未验证 URI 或改 Intent 参数声称完成原生联动。尚未修改自绘模式的导航行为。
 
 ## 返回主页按钮
 

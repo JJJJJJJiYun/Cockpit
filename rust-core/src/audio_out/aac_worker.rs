@@ -397,7 +397,7 @@ impl AacWorker {
         let mut encoder = Some(encoder);
         let mut previous = ownership.borrow().losses;
         Self::spawn_with_reset(ownership, rate, software_backend, move |generation, reset, pcm| {
-            // Thread priority (-19/-16/-12) is already elevated once on hypercar-aac startup.
+            // Thread priority (-19/-16/-12) is already elevated once on cockpit-aac startup.
             if generation != previous || reset == EncoderReset::FullRestart {
                 encoder.take();
                 previous = generation;
@@ -459,12 +459,12 @@ impl AacWorker {
         let retirement = crate::callback_context::current()
             .and_then(|context| context.audio_shutdown)
             .map(|shutdown| shutdown.track_audio_thread());
-        std::thread::Builder::new().name("hypercar-aac".into()).spawn(move || {
+        std::thread::Builder::new().name("cockpit-aac".into()).spawn(move || {
             // Local drop order matters, including early return and panic:
             // the captured codec must finish stop/delete before acknowledging
             // engine retirement. Dropping AacWorker itself never joins here.
             let _retirement = retirement;
-            crate::audio_pacing::elevate_audio_thread_priority("hypercar-aac");
+            crate::audio_pacing::elevate_audio_thread_priority("cockpit-aac");
             let mut encode = encode;
             let mut generation = None;
             let mut last_media_epoch: Option<u64> = None;

@@ -1,0 +1,99 @@
+package io.github.cockpit.carui
+
+import android.content.Context
+import android.os.SystemClock
+import io.github.cockpit.R
+
+enum class MapPresentation(val mode: Int) { CARD(2), FULLSCREEN(1) }
+
+internal enum class AmapEntry { CAR_SPLASH, CAR_MAP, PHONE_LAUNCHER, PHONE_SPLASH }
+
+internal fun amapStartArguments(displayId: Int, presentation: MapPresentation, entry: AmapEntry): Array<String> {
+    val display = arrayOf("--display", displayId.toString())
+    val pkg = "com.autonavi.minimap"
+    val activity = "com.autonavi.map.activity."
+    return when (entry) {
+        AmapEntry.PHONE_LAUNCHER -> arrayOf("start", "--activity-single-top", "-a", "android.intent.action.MAIN",
+            "-c", "android.intent.category.LAUNCHER", "-p", pkg) + display
+        AmapEntry.PHONE_SPLASH -> arrayOf("start", "--activity-clear-task", "-n", "$pkg/${activity}SplashActivity") + display
+        AmapEntry.CAR_SPLASH, AmapEntry.CAR_MAP -> {
+            val component = if (entry == AmapEntry.CAR_SPLASH) "UcarSplashActivity" else "UcarMapActivity"
+            val category = if (presentation == MapPresentation.CARD) "MAP_PREVIEW" else "UCAR"
+            // Both modes use the same horizontal task with the virtual display's own metrics.
+            arrayOf("start", "--activity-single-top", "-n", "$pkg/$activity$component",
+                "-a", "com.ucar.intent.action.UCAR", "-c", "com.ucar.intent.category.$category",
+                "--ez", "isUcarMode", "true", "--ei", "screenMode", presentation.mode.toString(),
+                "--ei", "displayId", displayId.toString(), "--ez", "isUCarNaviUseVerticalScreenLayout", "false") + display
+        }
+    }
+}
+
+enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelRes: Int, val packageName: String) {
+    AMAP("amap", R.string.car_amap, "com.autonavi.minimap"),
+    BAIDU("baidu", R.string.car_baidu_maps, "com.baidu.BaiduMap"),
+    GOOGLE("google", R.string.car_google_maps, "com.google.android.apps.maps");
+
+    internal val usesCarInterface: Boolean get() = this != GOOGLE
+
+    // AMap's activity relaunches on a density change, even when Android keeps its task ID.
+    internal fun projectionDensityDpi(defaultDpi: Int): Int = if (this == AMAP) 280 else defaultDpi
+
+    fun carLaunchCommand(displayId: Int, presentation: MapPresentation, initial: Boolean): String {
+        val activity = when (this) {
+            AMAP -> return "am " + amapStartArguments(displayId, presentation,
+                if (initial) AmapEntry.CAR_SPLASH else AmapEntry.CAR_MAP).joinToString(" ")
+            BAIDU -> "com.baidu.hicar.HiCarWelcomeScreen"
+            GOOGLE -> return "am start --activity-single-top -a android.intent.action.MAIN " +
+                "-c android.intent.category.LAUNCHER -p $packageName --display $displayId"
+        }
+        return "am start --activity-single-top -n $packageName/$activity " +
+            "-a com.ucar.intent.action.UCAR -c com.ucar.intent.category.UCAR " +
+            "--ez isUcarMode true --ei screenMode 1 --ei displayId $displayId " +
+            "--ez isUCarNaviUseVerticalScreenLayout false --display $displayId"
+    }
+
+
+}
+
+/** Only refresh an existing UCar activity on the map display. Another foreground page may own the route. */
+internal fun hasResumedUcarActivity(summary: String, displayId: Int): Boolean {
+    var onMapDisplay = false
+    for (line in summary.lineSequence().map { it.trim() }) {
+        if (line.startsWith("Display #")) {
+            onMapDisplay = line.substringAfter('#').takeWhile(Char::isDigit).toIntOrNull() == displayId
+        } else if (onMapDisplay && (line.startsWith("topResumedActivity=") || line.startsWith("mResumedActivity:"))) {
+            if (line.contains(" com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity ")) return true
+        }
+    }
+    return false
+}
+
+object MapApps {
+    private const val NAVIGATION_PACKAGE_CHECK_MS = 1_000L
+    private data class InstalledMaps(val providers: List<MapProvider>, val checkedAt: Long)
+    @Volatile private var installedMaps: InstalledMaps? = null
+
+    fun installed(context: Context): List<MapProvider> = MapProvider.entries.filter { provider ->
+        runCatching { context.packageManager.getApplicationInfo(provider.packageName, 0).enabled }.getOrDefault(false)
+    }.also { installedMaps = InstalledMaps(it, SystemClock.elapsedRealtime()) }
+
+    fun resolve(preferred: MapProvider, installed: List<MapProvider>): MapProvider? =
+        preferred.takeIf { it in installed } ?: installed.firstOrNull()
+
+    fun selected(context: Context): MapProvider? = resolve(CarUiSettings.defaultMap, installed(context))
+
+    internal fun selectedForNavigation(context: Context): MapProvider? {
+        // The navigation and encoder callbacks poll this gate frequently.
+        val now = SystemClock.elapsedRealtime()
+        val providers = installedMaps?.takeIf { now - it.checkedAt < NAVIGATION_PACKAGE_CHECK_MS }?.providers
+            ?: installed(context)
+        return resolve(CarUiSettings.defaultMap, providers)
+    }
+
+    internal fun supportsAmapOutputs(context: Context): Boolean = selectedForNavigation(context) == MapProvider.AMAP
+
+    internal fun supportsAmapOutputs(preferred: MapProvider, installed: List<MapProvider>): Boolean =
+        resolve(preferred, installed) == MapProvider.AMAP
+
+    fun fromId(id: String?): MapProvider = MapProvider.entries.firstOrNull { it.id == id } ?: MapProvider.AMAP
+}
