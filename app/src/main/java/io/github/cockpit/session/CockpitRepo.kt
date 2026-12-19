@@ -5508,10 +5508,17 @@ object CockpitRepo {
         val wifiLost = !graceful && confirmedBmwWifiLoss(lossNetwork)
         val wifiRetry = sessionWifiRetryTarget ?: if (wifiLost && hadLink) captureWifiRetryTarget() else null
         val receiver = retryReceiver()
+        val disconnectPolicy = BmwPeerDisconnectPolicy.decide(
+            profileId = headUnitProfile.id,
+            reason = reason,
+            graceful = graceful,
+            wifiLost = wifiLost,
+        )
         if (targetChangeCleanup == null) prepareEndpointHandoff(endOldRfcomm)
         releaseSessionResources(endOldRfcomm, keepListening, graceful, stopOrigin,
             closeTargetRfcommOnly = targetChangeCleanup != null,
-            forceResetWifiLease = reason == "控制保活失败")
+            forceResetWifiLease = disconnectPolicy.forceResetWifiLease,
+            forceResetWifiLeaseCause = disconnectPolicy.wifiLeaseResetCause)
         log("SESSION: 已断开（$reason）")
         _snapshots.update { s ->
             s.clearVideoAssessment().copy(
@@ -5527,8 +5534,15 @@ object CockpitRepo {
             )
         }
         if (targetChangeCleanup == null) {
-            if (!wifiLost || wifiRetry != null) scheduleAutoReconnect(reason, hadLink, receiver, wifiRetry)
-            else log("RECONNECT: 车机 Wi-Fi 丢失，缺少本轮已配对车机身份，保留待机监听")
+            if (disconnectPolicy.suppressAutoReconnect) {
+                if (automaticConnectionAllowed && !userDisconnectRequested) {
+                    log("RECONNECT: 宝马车机主动关闭通道（$reason），已释放热点并保持被动蓝牙待机，不反扑重连")
+                }
+            } else if (!wifiLost || wifiRetry != null) {
+                scheduleAutoReconnect(reason, hadLink, receiver, wifiRetry)
+            } else {
+                log("RECONNECT: 车机 Wi-Fi 丢失，缺少本轮已配对车机身份，保留待机监听")
+            }
             if (SettingsStore.autoConnect) scheduleStandbyAfterCleanup()
         }
     }
@@ -5614,7 +5628,8 @@ object CockpitRepo {
     /** 释放保活服务、iAP2、Rust 和 WiFi 绑定；拆除与失败路径共用。 */
     private fun releaseSessionResources(endOldRfcomm: RfcommClose?, keepListening: Boolean, graceful: Boolean = false,
                                         stopOrigin: String = "failure", closeTargetRfcommOnly: Boolean = false,
-                                        forceResetWifiLease: Boolean = false) {
+                                        forceResetWifiLease: Boolean = false,
+                                        forceResetWifiLeaseCause: String? = null) {
         val closeContext = if (graceful) {
             "attempt=$connectionAttemptId origin=$stopOrigin engine=${engineCallbacks.current()} network=${boundNetwork?.networkHandle}"
         } else null
@@ -5709,8 +5724,9 @@ object CockpitRepo {
             runCatching { RustCoreBridge.nativeConsumeLastTeardownFailed() }.getOrDefault(false))
         val resetWifiLease = teardownFailed || forceResetWifiLease
         if (resetWifiLease) {
-            val cause = if (teardownFailed) "session TEARDOWN 未确认或停机超时" else "控制保活超时断连"
-            log("WIFI-LEASE: $cause（车机 RTSP 疑似卡死），释放旧热点租约并清除缓存端口，下次强制重新入网")
+            val cause = if (teardownFailed) "session TEARDOWN 未确认或停机超时（车机 RTSP 疑似卡死）"
+            else forceResetWifiLeaseCause ?: "控制保活超时断连（车机 RTSP 疑似卡死）"
+            log("WIFI-LEASE: $cause，释放旧热点租约并清除缓存端口，下次强制重新入网")
             appContext()?.let(CarPlayCtrlAdvertiser::clearPreferredPort)
         }
         val retainNetwork = request?.release(keepConnected = !resetWifiLease &&
