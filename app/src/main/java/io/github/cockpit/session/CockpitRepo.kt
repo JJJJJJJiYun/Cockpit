@@ -7932,6 +7932,7 @@ object CockpitRepo {
                     }
                     connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.CONTROL_READY)
                     connectionDiagnostics.report().lastOrNull()?.let { log(it) }
+                    appContext()?.let { io.github.cockpit.carui.MusicNotificationListener.sync(it, forceLog = true) }
                     MusicBridge.onCarConnected(callbackOwner, diagnosticId, sessionCarSource)
                     streaming = true
                     val receiverName = knownReceiverName(
@@ -8275,6 +8276,94 @@ object CockpitRepo {
             allowed
         }
         return null
+    }
+
+    /** Fallback for iAP2 AcceptCall/EndCall when Android InCallService is unbound (e.g. CarWith/Car+ or notification calls). */
+    internal fun onIap2CallCommandFallback(
+        context: Context,
+        command: io.github.cockpit.iap2.Iap2CallCommand,
+        startedAtMillis: Long,
+        current: () -> Boolean,
+    ) {
+        // Use CLOCK_MONOTONIC (matching Rust wifi_iap2 firstIngressAtMillis) so deep sleep never causes false expiration.
+        val nowMillis = io.github.cockpit.carui.CarCallPopup.monotonicMillis()
+        val cmdName = when (command) {
+            is io.github.cockpit.iap2.Iap2CallCommand.Accept -> "Accept"
+            is io.github.cockpit.iap2.Iap2CallCommand.End -> "End"
+            else -> return
+        }
+        val attempt = connectionAttemptId
+        if (!sessionLive.get() || !current()) {
+            log("CALL-CONTROL: fallback drop cmd=$cmdName reason=session-inactive")
+            return
+        }
+        // Seqlock read: odd sequence means a call state publication is in progress; recheck after reading popup/phone state.
+        val seqBefore = io.github.cockpit.carui.CarCallPopup.callSequence()
+        if ((seqBefore and 1L) != 0L) {
+            log("CALL-CONTROL: fallback drop cmd=$cmdName source=$sessionCarSource reason=call-state-publishing")
+            return
+        }
+        val lastChangedAt = io.github.cockpit.carui.CarCallPopup.lastCallChangedAtMillis()
+        val epochBefore = io.github.cockpit.carui.CarCallPopup.epoch()
+        val call = io.github.cockpit.carui.CarCallPopup.current(context)
+        val phoneState = if (sessionCarSource == "carwith") io.github.cockpit.carui.CarCellularCall.readPhoneState(context) else null
+        val epochAfter = io.github.cockpit.carui.CarCallPopup.epoch()
+        val seqAfter = io.github.cockpit.carui.CarCallPopup.callSequence()
+        if (seqBefore != seqAfter || epochBefore != epochAfter) {
+            log("CALL-CONTROL: fallback drop cmd=$cmdName source=$sessionCarSource reason=call-epoch-raced")
+            return
+        }
+        val targetId = when (command) {
+            is io.github.cockpit.iap2.Iap2CallCommand.Accept -> command.id
+            is io.github.cockpit.iap2.Iap2CallCommand.End -> command.id
+            else -> null
+        }
+        val hasId = targetId != null
+        if (sessionCarSource == "carwith") {
+            val decision = io.github.cockpit.carui.CarCallPopup.evaluateCarWithFallback(
+                command, call, phoneState, startedAtMillis, nowMillis, lastChangedAt,
+                cellularObserverReady = io.github.cockpit.carui.CarCellularCall.isObserving(),
+            )
+            if (decision is io.github.cockpit.carui.CarCallPopup.CarWithFallbackDecision.Rejected) {
+                log("CALL-CONTROL: fallback drop cmd=$cmdName source=carwith hasId=$hasId reason=${decision.reason}")
+                return
+            }
+            val allowed = decision as io.github.cockpit.carui.CarCallPopup.CarWithFallbackDecision.Allowed
+            val token = RustCoreBridge.nativeVoiceKeyToken()
+            val remainingMs = (1_000L - (io.github.cockpit.carui.CarCallPopup.monotonicMillis() - startedAtMillis)).coerceIn(0L, 1_000L)
+            val stillValid = remainingMs > 0L && token != 0L && sessionLive.get() && connectionAttemptId == attempt &&
+                seqBefore == io.github.cockpit.carui.CarCallPopup.callSequence() &&
+                epochBefore == io.github.cockpit.carui.CarCallPopup.epoch() && current()
+            // Ensure native side observes the current even epoch before enqueueing this call-scoped command.
+            if (stillValid) runCatching { RustCoreBridge.nativeSetPhoneCallEpoch(seqBefore) }
+            val queued = stillValid && RustCoreBridge.nativeSendPhoneKey(token, allowed.usage, remainingMs, seqBefore)
+            log("CALL-CONTROL: fallback cmd=$cmdName source=carwith hasId=$hasId usage=0x${allowed.usage.toString(16)} ttlMs=$remainingMs queued=$queued")
+            return
+        }
+        if (nowMillis - startedAtMillis !in 0L until 1_000L) {
+            log("CALL-CONTROL: fallback drop cmd=$cmdName source=$sessionCarSource hasId=$hasId reason=expired")
+            return
+        }
+        if (targetId == null && lastChangedAt > 0L && startedAtMillis <= lastChangedAt) {
+            log("CALL-CONTROL: fallback drop cmd=$cmdName source=$sessionCarSource hasId=false reason=call-changed-after-ingress")
+            return
+        }
+        if (call == null) {
+            log("CALL-CONTROL: fallback drop cmd=$cmdName source=$sessionCarSource hasId=$hasId reason=no-popup")
+            return
+        }
+        val action = call.fallbackAction(command)
+        if (action == null) {
+            log("CALL-CONTROL: fallback drop cmd=$cmdName source=$sessionCarSource hasId=$hasId state=${call.state} reason=id-or-state-unsupported")
+            return
+        }
+        val queued = call.dispatch(context, action) {
+            io.github.cockpit.carui.CarCallPopup.monotonicMillis() - startedAtMillis in 0L until 1_000L &&
+                sessionLive.get() && connectionAttemptId == attempt &&
+                seqBefore == io.github.cockpit.carui.CarCallPopup.callSequence() &&
+                epochBefore == io.github.cockpit.carui.CarCallPopup.epoch() && current()
+        }
+        log("CALL-CONTROL: fallback cmd=$cmdName source=$sessionCarSource hasId=$hasId action=$action state=${call.state} queued=$queued")
     }
 
     private fun appContext(): android.content.Context? = appCtx

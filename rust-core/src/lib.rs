@@ -235,6 +235,17 @@ static ENGINE_LIFECYCLE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static ENGINE: Lazy<parking_lot::Mutex<Option<EngineHandle>>> =
     Lazy::new(|| parking_lot::Mutex::new(None));
 
+static PHONE_CALL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn current_phone_call_epoch() -> u64 {
+    PHONE_CALL_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn set_phone_call_epoch(epoch: u64) {
+    if epoch == 0 { return; }
+    let _ = PHONE_CALL_EPOCH.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
+}
+
 // ---------------------------------------------------------------- 回调工具
 
 /// Rust → Kotlin 日志（经 EventListener.onLog；同时走 logcat）。
@@ -1581,6 +1592,26 @@ pub extern "system" fn Java_io_github_cockpit_core_RustCoreBridge_nativeSendVoic
         h.voice_input.send(token as u64, action, wifi_iap2 != JNI_FALSE)) {
         JNI_TRUE
     } else { JNI_FALSE }
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_cockpit_core_RustCoreBridge_nativeSendPhoneKey(
+    _env: JNIEnv, _class: JClass, token: jlong, usage: jint, ttl_ms: jlong, call_epoch: jlong,
+) -> jboolean {
+    if ttl_ms <= 0 || call_epoch <= 0 {
+        return JNI_FALSE;
+    }
+    if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() &&
+        h.voice_input.send_carwith_phone(token as u64, usage as u32, ttl_ms as u64, call_epoch as u64)) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_cockpit_core_RustCoreBridge_nativeSetPhoneCallEpoch(
+    _env: JNIEnv, _class: JClass, call_epoch: jlong,
+) {
+    if call_epoch > 0 {
+        set_phone_call_epoch(call_epoch as u64);
+    }
 }
 
 /// Authenticated, decoded self-rendered microphone PCM; never written to logs or disk.

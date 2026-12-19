@@ -2,7 +2,8 @@
 
 ## 改动与发包前强制 Review 门禁
 
-- **先 Review 再打包（硬门禁）**：任何代码改动、问题修复或上游融合完成后，必须先完成完整 Review（先逐行自查 → 跑针对性低内存单测 → 交由 Astra 独立逐行 Review 并确认无阻塞项），**未通过 Review 前严禁开始交叉编译 `.so` 或打包 APK**。
+- **先 Review 再打包（硬门禁）**：任何代码改动、问题修复或上游融合完成后，必须先完成完整 Review（先逐行自查 → 跑针对性低内存单测 → 交由独立只读 Review 确认无阻塞项 GO），**未通过 Review 前严禁开始交叉编译 `.so` 或打包 APK**。
+  - **独立 Review 路由优先级**：优先通过 T3 Code `delegate_task` 派发 **Astra（`codex` / `gpt-6.3-astra`）**；当 Astra 触发额度上限或不可用时，直接改派本端独立子 Agent（`antigravity` 同模型的独立 `delegate_task` 只读审查会话）完成同等严格度的逐行 Review，不得跳过门禁。
 
 ## 本地编译、安装与版本号
 

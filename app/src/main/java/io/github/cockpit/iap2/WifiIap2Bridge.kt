@@ -162,6 +162,11 @@ object WifiIap2Bridge {
         val input = ArrayBlockingQueue<Input>(65)
         @Volatile var closed = false
         private val callControlEnabled = profileId == "bmw_id85" && CockpitRepo.isBmwId85CallSession()
+        // Synchronously register cellular phone-state broadcasts BEFORE the Wi-Fi iAP2 worker starts
+        // so Car+ call fallback has an active epoch observer before the first inbound call command.
+        private val detachCellularObserver: (() -> Unit)? = if (callControlEnabled) {
+            callContext?.let { io.github.cockpit.carui.CarCellularCall.attachSessionObserver(it) }
+        } else null
         private val sampleClassicProfiles = profileId == "bmw_id85" && deviceUuidProfileId == "bmw_id85"
         private val bmwNavigationReplay = callControlEnabled || profileId == "bmw_id6" || profileId == "bmw_id9"
         val verifiedMfiKey get() = protocol.verifiedMfiKey
@@ -224,8 +229,9 @@ object WifiIap2Bridge {
                     val liveSession = { !closed && current() }
                     if (command is Iap2CallCommand.Dtmf) {
                         Iap2InCallService.dispatchDtmf(context, command, startedAtMillis, liveSession)
-                    } else {
-                        Iap2InCallService.dispatch(context, command, liveSession)
+                    } else if (Iap2InCallService.dispatch(context, command, liveSession, startedAtMillis) ==
+                        Iap2InCallService.DispatchOutcome.FALLBACK) {
+                        CockpitRepo.onIap2CallCommandFallback(context, command, startedAtMillis, liveSession)
                     }
                 }
             })
@@ -419,6 +425,7 @@ object WifiIap2Bridge {
             } catch (error: Exception) {
                 CockpitRepo.log("WIFI-IAP#$id: ${error.javaClass.simpleName}: ${error.message}")
             } finally {
+                detachCellularObserver?.invoke()
                 bluetoothSampling?.cancel()
                 pbapSampling?.cancel()
                 protocol.observeTransportBarrier()
@@ -435,6 +442,7 @@ object WifiIap2Bridge {
         }, "wifi-iap2-$id").apply { isDaemon = true }
 
         fun close() {
+            detachCellularObserver?.invoke()
             protocol.revokeDestinationTransport()
             closed = true
             RustCoreBridge.nativeMarkWifiIap2Ready(id, protocol.outputGeneration, false)

@@ -308,6 +308,7 @@ pub(crate) struct SystemCanvasHint {
 struct QueuedControl {
     bytes: Vec<u8>,
     expires: Option<std::time::Instant>,
+    call_epoch: Option<u64>,
     touch: Option<QueuedTouch>,
 }
 
@@ -976,22 +977,30 @@ impl CarLifeHub {
             return;
         }
         let _ = self.enqueue_control(QueuedControl {
-            bytes: Vec::new(), expires: None, touch: Some(QueuedTouch::Report(report.clone(), size)),
+            bytes: Vec::new(), expires: None, call_epoch: None, touch: Some(QueuedTouch::Report(report.clone(), size)),
         });
     }
 
     /// A media subscriber can disappear while a finger is down; the source survives it.
     pub fn release_touch(&self) {
         let expires = Some(std::time::Instant::now() + Duration::from_secs(1));
-        let _ = self.enqueue_control(QueuedControl { bytes: Vec::new(), expires, touch: Some(QueuedTouch::Release) });
+        let _ = self.enqueue_control(QueuedControl { bytes: Vec::new(), expires, call_epoch: None, touch: Some(QueuedTouch::Release) });
     }
 
     fn queue_hard_key(&self, code: u64, lifetime: Duration) -> bool {
+        self.queue_hard_key_until(code, std::time::Instant::now() + lifetime, None)
+    }
+
+    fn queue_hard_key_until(&self, code: u64, expires: std::time::Instant, call_epoch: Option<u64>) -> bool {
+        if std::time::Instant::now() >= expires {
+            return false;
+        }
         let mut body = Vec::new();
         proto::varint(&mut body, 1, code);
         self.enqueue_control(QueuedControl {
             bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &body),
-            expires: Some(std::time::Instant::now() + lifetime),
+            expires: Some(expires),
+            call_epoch,
             touch: None,
         })
     }
@@ -1030,6 +1039,10 @@ impl CarLifeHub {
     }
 
     pub fn handle_phone_key(&self, key: u32) {
+        self.handle_phone_key_guarded(key, None, None);
+    }
+
+    pub fn handle_phone_key_guarded(&self, key: u32, expires: Option<std::time::Instant>, call_epoch: Option<u64>) {
         let code = match key {
             crate::consumer_hid::PHONE_HOOK => 2,
             crate::consumer_hid::PHONE_DROP => 3,
@@ -1041,7 +1054,12 @@ impl CarLifeHub {
             crate::emit_hid_log(&format!("PHONE-KEY: usage=0x{key:x} dropped source=system-carlife"));
             return;
         }
-        let queued = self.queue_hard_key(code, Duration::from_secs(1));
+        if call_epoch.is_some_and(|epoch| epoch != crate::current_phone_call_epoch()) {
+            crate::emit_hid_log(&format!("PHONE-KEY: usage=0x{key:x} dropped call-epoch-changed"));
+            return;
+        }
+        let deadline = expires.unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(1));
+        let queued = self.queue_hard_key_until(code, deadline, call_epoch);
         crate::emit_hid_log(&format!("PHONE-KEY: usage=0x{key:x} CarWith key={code} queued={queued} (execution unconfirmed)"));
     }
 

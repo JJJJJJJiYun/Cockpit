@@ -1,18 +1,28 @@
 //! Capture local call, playback and scan targets before waiting behind other engine input.
 pub(crate) struct QueuedKey<T = jni::objects::GlobalRef> {
     pub usage: u32,
+    pub expires: Option<std::time::Instant>,
+    pub call_epoch: Option<u64>,
     prepared: Option<Option<T>>,
 }
 
 impl<T> From<u32> for QueuedKey<T> {
-    fn from(usage: u32) -> Self { Self { usage, prepared: None } }
+    fn from(usage: u32) -> Self {
+        Self { usage, expires: None, call_epoch: None, prepared: None }
+    }
 }
 
 impl<T> QueuedKey<T> {
+    pub fn with_call_guard(mut self, expires: std::time::Instant, call_epoch: u64) -> Self {
+        self.expires = Some(expires);
+        self.call_epoch = Some(call_epoch);
+        self
+    }
+
     pub fn receive(usage: u32, local_phone: bool, prepare: impl FnOnce(u32) -> Option<T>) -> Self {
-        let needs_target = matches!(usage, 0xb0 | 0xb1 | 0xb9 | 0xcd | 0xb3 | 0xb4) ||
+        let needs_target = matches!(usage, 0xb0 | 0xb1 | 0xb9 | 0xcd | 0xb3 | 0xb4 | crate::consumer_hid::PAUSE_NO_TOGGLE) ||
             (local_phone && crate::consumer_hid::is_phone_key(usage));
-        Self { usage, prepared: needs_target.then(|| prepare(usage)) }
+        Self { usage, expires: None, call_epoch: None, prepared: needs_target.then(|| prepare(usage)) }
     }
 
     pub fn dispatch(self, raw: impl FnOnce(u32), prepared: impl FnOnce(T)) {
@@ -29,7 +39,7 @@ mod tests {
     use super::*;
     #[test]
     fn phone_playback_and_scan_capture_before_queue_and_never_rebind_on_delivery() {
-        for usage in [0xb0020, 0xb0026, 0xb3, 0xb4, 0xb0, 0xb1, 0xb9, 0xcd] {
+        for usage in [0xb0020, 0xb0026, 0xb3, 0xb4, 0xb0, 0xb1, 0xb9, 0xcd, crate::consumer_hid::PAUSE_NO_TOGGLE] {
             let queued = QueuedKey::receive(usage, true, |_| Some("original-target"));
             queued.dispatch(|_| panic!("late target capture"), |target| assert_eq!(target, "original-target"));
             QueuedKey::<()>::receive(usage, true, |_| None)

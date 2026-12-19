@@ -689,12 +689,18 @@ internal class CarPlusNightModeBridge(
     private val shizukuReady: () -> Boolean = { ShizukuTools.isReady },
     private val readBackup: () -> String = { SettingsStore.carPlusNightModeBackup },
     private val writeBackup: (String) -> Boolean = SettingsStore::commitCarPlusNightModeBackup,
-    private val debounceMs: Long = 800L,
+    private val debounceMs: Long = 5_000L,
+    private val minSwitchIntervalMs: Long = 15_000L,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val events = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val debounceLock = Any()
     private var pendingDebounce: Job? = null
+    private var scheduleGeneration = 0L
+    private var cooldownEpoch = 0L
     private var appliedAttempt = 0L
+    private var lastSwitchAttempt = 0L
+    private var lastSwitchMonoMs = Long.MIN_VALUE
     private var owner = 0L
     private var overridden = false
     private var lastObserved: String? = null
@@ -739,26 +745,65 @@ internal class CarPlusNightModeBridge(
         )
     }
 
+    private fun remainingCooldownMsLocked(attempt: Long): Long {
+        if (minSwitchIntervalMs <= 0L || lastSwitchAttempt != attempt || lastSwitchMonoMs == Long.MIN_VALUE) {
+            return 0L
+        }
+        val elapsed = (nowMs() - lastSwitchMonoMs).coerceAtLeast(0L)
+        return (minSwitchIntervalMs - elapsed).coerceAtLeast(0L)
+    }
+
     fun apply(attempt: Long, night: Boolean, enabled: () -> Boolean) {
-        val shouldDebounce = synchronized(debounceLock) {
+        synchronized(debounceLock) {
             if (attempt < appliedAttempt) return
             pendingDebounce?.cancel()
             pendingDebounce = null
-            if (debounceMs > 0L && attempt == appliedAttempt) {
-                pendingDebounce = scope.launch {
-                    delay(debounceMs)
-                    enqueueApply(attempt, night, enabled)
+            val gen = ++scheduleGeneration
+            if (attempt > appliedAttempt) {
+                appliedAttempt = attempt
+                ++cooldownEpoch
+                lastSwitchAttempt = 0L
+                lastSwitchMonoMs = Long.MIN_VALUE
+                enqueueApplyLocked(attempt, night, enabled, cooldownEpoch)
+                return
+            }
+            val epoch = cooldownEpoch
+            val initialWaitMs = maxOf(debounceMs.coerceAtLeast(0L), remainingCooldownMsLocked(attempt))
+            if (initialWaitMs <= 0L) {
+                enqueueApplyLocked(attempt, night, enabled, epoch)
+                return
+            }
+            pendingDebounce = scope.launch {
+                delay(initialWaitMs)
+                var prevNow = nowMs()
+                while (true) {
+                    val remaining = synchronized(debounceLock) {
+                        if (attempt < appliedAttempt || gen != scheduleGeneration) return@launch
+                        val left = remainingCooldownMsLocked(attempt)
+                        if (left <= 0L) {
+                            pendingDebounce = null
+                            enqueueApplyLocked(attempt, night, enabled, cooldownEpoch)
+                            return@launch
+                        }
+                        left
+                    }
+                    delay(remaining)
+                    val nextNow = nowMs()
+                    if (nextNow <= prevNow) {
+                        synchronized(debounceLock) {
+                            if (attempt < appliedAttempt || gen != scheduleGeneration) return@launch
+                            pendingDebounce = null
+                            enqueueApplyLocked(attempt, night, enabled, cooldownEpoch)
+                        }
+                        return@launch
+                    }
+                    prevNow = nextNow
                 }
-                true
-            } else {
-                if (attempt > appliedAttempt) appliedAttempt = attempt
-                false
             }
         }
-        if (!shouldDebounce) enqueueApply(attempt, night, enabled)
     }
 
-    private fun enqueueApply(attempt: Long, night: Boolean, enabled: () -> Boolean) {
+    private fun enqueueApplyLocked(attempt: Long, night: Boolean, enabled: () -> Boolean, epoch: Long) {
         events.trySend {
             if (!enabled() || !accept(attempt) || overridden || !shizukuReady()) return@trySend
             val current = currentMode() ?: return@trySend
@@ -791,13 +836,60 @@ internal class CarPlusNightModeBridge(
                 writeBackup(backup)
                 return@trySend
             }
-            val result = exec("timeout 2 cmd uimode night $target", 2_000)
+            var prevAttempt = 0L
+            var prevMonoMs = Long.MIN_VALUE
+            var armedCooldown = false
+            synchronized(debounceLock) {
+                if (epoch == cooldownEpoch) {
+                    prevAttempt = lastSwitchAttempt
+                    prevMonoMs = lastSwitchMonoMs
+                    lastSwitchAttempt = attempt
+                    lastSwitchMonoMs = nowMs()
+                    armedCooldown = true
+                }
+            }
+            val result = try {
+                exec("timeout 2 cmd uimode night $target", 2_000)
+            } catch (cancelled: CancellationException) {
+                if (armedCooldown) {
+                    synchronized(debounceLock) {
+                        if (epoch == cooldownEpoch) {
+                            lastSwitchAttempt = prevAttempt
+                            lastSwitchMonoMs = prevMonoMs
+                        }
+                    }
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                if (armedCooldown) {
+                    synchronized(debounceLock) {
+                        if (epoch == cooldownEpoch) {
+                            lastSwitchAttempt = prevAttempt
+                            lastSwitchMonoMs = prevMonoMs
+                        }
+                    }
+                }
+                throw error
+            }
             val verified = currentMode()
             lastObserved = verified ?: target
             when (verified) {
                 target -> writeBackup("$original|$target")
                 current -> writeBackup(backup) // request was ignored, keep prior ownership
                 // verified == null: leave original|confirmed|pending intact for safe recovery
+            }
+            if (armedCooldown) {
+                synchronized(debounceLock) {
+                    if (epoch == cooldownEpoch) {
+                        if (result.ok || verified == target) {
+                            lastSwitchAttempt = attempt
+                            lastSwitchMonoMs = nowMs()
+                        } else {
+                            lastSwitchAttempt = prevAttempt
+                            lastSwitchMonoMs = prevMonoMs
+                        }
+                    }
+                }
             }
             log("CARPLUS-NIGHT: 同步目标=$target exit=${result.code} verified=${verified == target}")
         }
@@ -808,28 +900,32 @@ internal class CarPlusNightModeBridge(
             if (attempt >= appliedAttempt) {
                 pendingDebounce?.cancel()
                 pendingDebounce = null
+                ++scheduleGeneration
+                ++cooldownEpoch
+                lastSwitchAttempt = 0L
+                lastSwitchMonoMs = Long.MIN_VALUE
             }
-        }
-        events.trySend {
-            if (!valid() || !accept(attempt)) return@trySend
-            val backup = readBackup()
-            val (original, confirmed, pending) = parseBackup(backup)
-            if (original !in RESTORABLE_MODES || !shizukuReady()) return@trySend
-            val current = currentMode() ?: return@trySend
-            if (current != original) {
-                if (!valid()) return@trySend
-                // Legacy backups contained only the original. We only ever wrote yes or no.
-                val ownedModes = setOfNotNull(confirmed, pending)
-                val ownsCurrent = ownedModes.isEmpty() || current in ownedModes
-                if (current !in setOf("yes", "no") || !ownsCurrent || overridden) {
-                    writeBackup("")
-                    return@trySend
+            events.trySend {
+                if (!valid() || !accept(attempt)) return@trySend
+                val backup = readBackup()
+                val (original, confirmed, pending) = parseBackup(backup)
+                if (original !in RESTORABLE_MODES || !shizukuReady()) return@trySend
+                val current = currentMode() ?: return@trySend
+                if (current != original) {
+                    if (!valid()) return@trySend
+                    // Legacy backups contained only the original. We only ever wrote yes or no.
+                    val ownedModes = setOfNotNull(confirmed, pending)
+                    val ownsCurrent = ownedModes.isEmpty() || current in ownedModes
+                    if (current !in setOf("yes", "no") || !ownsCurrent || overridden) {
+                        writeBackup("")
+                        return@trySend
+                    }
+                    exec("timeout 2 cmd uimode night $original", 2_000)
+                    if (currentMode() != original) return@trySend
                 }
-                exec("timeout 2 cmd uimode night $original", 2_000)
-                if (currentMode() != original) return@trySend
+                lastObserved = original
+                if (writeBackup("")) log("CARPLUS-NIGHT: 已确认恢复=$original（$reason）")
             }
-            lastObserved = original
-            if (writeBackup("")) log("CARPLUS-NIGHT: 已确认恢复=$original（$reason）")
         }
     }
 

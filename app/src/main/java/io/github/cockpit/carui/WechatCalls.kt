@@ -141,8 +141,12 @@ internal object WechatCalls {
 
     fun publish(value: DialerCallNotification?) {
         val next = WechatNotice.next(current.value, value)
-        if (next !== current.value) epoch = Any()
-        current.value = next
+        if (next !== current.value) {
+            CarCallPopup.publishCallState {
+                current.value = next
+                epoch = Any()
+            }
+        }
     }
 
     fun select(context: Context, entries: Array<out StatusBarNotification>): DialerCallNotification? =
@@ -207,8 +211,10 @@ internal object WechatCalls {
 
     private fun show(call: CarCallPopup?) {
         if (visible.value == call) return
-        epoch = Any()
-        visible.value = call
+        CarCallPopup.publishCallState {
+            visible.value = call
+            epoch = Any()
+        }
         CockpitRepo.log("CARUI-CALL: wechat=${call?.state ?: "none"} actions=${call?.actions.orEmpty()} named=${call?.wechatCaller != null}")
     }
 

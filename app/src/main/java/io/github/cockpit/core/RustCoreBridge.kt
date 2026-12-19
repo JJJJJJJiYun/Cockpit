@@ -208,6 +208,10 @@ object RustCoreBridge {
     external fun nativeCancelMicrophone(token: Long): Boolean
     /** iAP2 voice edges share the AirPlay requestSiri/HID state machine. */
     external fun nativeSendVoiceKey(token: Long, action: Int, wifiIap2: Boolean): Boolean
+    /** CarWith/Car+ phone control fallback (e.g. BMW ID8.5 iAP2 AcceptCall/EndCall), scoped by remaining TTL and call epoch. */
+    external fun nativeSendPhoneKey(token: Long, usage: Int, ttlMs: Long, callEpoch: Long): Boolean
+    /** Publish monotonic Android call-state epoch to native CarWith CTRL queue so stale queued phone keys drop before write. */
+    external fun nativeSetPhoneCallEpoch(callEpoch: Long)
 
     external fun nativeStop()
     /** 主动退出：有界等待 TEARDOWN 和旧引擎资源释放，不用于网络丢失或蓝牙交接。 */

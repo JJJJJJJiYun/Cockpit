@@ -572,13 +572,19 @@ class OppoColorOsControllerTest {
             logs.any { "已确认恢复 0/1" in it && "err=Error while accessing provider" in it })
     }
 
-    private class Night(scope: CoroutineScope, debounceMs: Long = 0L) {
+    private class Night(
+        scope: CoroutineScope,
+        debounceMs: Long = 0L,
+        minSwitchIntervalMs: Long = 0L,
+        nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    ) {
         var mode = "auto"
         var backup = ""
         var persist = true
         var ready = true
         var denyWrites = false
         var failVerify = false
+        var failWriteExit = false
         private var afterPut = false
         val writes = mutableListOf<String>()
         val bridge = CarPlusNightModeBridge(
@@ -593,14 +599,21 @@ class OppoColorOsControllerTest {
                     assertTrue(backup.isNotEmpty())
                     val target = command.substringAfterLast(' ')
                     writes.add(target)
-                    if (!denyWrites) mode = target
-                    afterPut = true
-                    ExecResult(0, "", "")
+                    if (failWriteExit) {
+                        afterPut = true
+                        ExecResult(1, "", "failed")
+                    } else {
+                        if (!denyWrites) mode = target
+                        afterPut = true
+                        ExecResult(0, "", "")
+                    }
                 }
             },
             shizukuReady = { ready }, readBackup = { backup },
             writeBackup = { if (persist) backup = it; persist },
             debounceMs = debounceMs,
+            minSwitchIntervalMs = minSwitchIntervalMs,
+            nowMs = nowMs,
         )
         fun apply(night: Boolean, attempt: Long = 1) = bridge.apply(attempt, night) { true }
         fun restore(attempt: Long = 1) = bridge.restoreIfNeeded(attempt, "toggle off")
@@ -628,6 +641,111 @@ class OppoColorOsControllerTest {
         testScheduler.runCurrent()
         assertEquals("auto", n.mode)
         assertEquals(listOf("no", "yes", "auto"), n.writes)
+    }
+
+    @Test fun nightModeDefaultDebounceAndCooldownSuppressRapidTunnelStorms() = runTest {
+        val n = Night(
+            backgroundScope,
+            debounceMs = 5_000L,
+            minSwitchIntervalMs = 15_000L,
+            nowMs = { testScheduler.currentTime },
+        )
+        // Initial session sync executes immediately at t=0.
+        n.apply(true, attempt = 1)
+        testScheduler.runCurrent()
+        assertEquals(listOf("yes"), n.writes)
+
+        // Exiting overpass at t=2s waits for full 15s cooldown (until t=15s), not just 5s debounce.
+        testScheduler.advanceTimeBy(2_000)
+        n.apply(false, attempt = 1)
+        testScheduler.advanceTimeBy(12_999)
+        assertEquals(listOf("yes"), n.writes)
+
+        // Reaching t=15s executes the deferred light switch.
+        testScheduler.advanceTimeBy(1)
+        testScheduler.runCurrent()
+        assertEquals(listOf("yes", "no"), n.writes)
+
+        // Rapid shadow flip at t=17s -> back to light at t=21s cancels before cooldown/debounce expires.
+        testScheduler.advanceTimeBy(2_000)
+        n.apply(true, attempt = 1)
+        testScheduler.advanceTimeBy(4_000)
+        n.apply(false, attempt = 1)
+        testScheduler.advanceTimeBy(20_000)
+        assertEquals(listOf("yes", "no"), n.writes)
+
+        // Disconnect restore cancels pending cooldown-delayed switch and restores immediately.
+        n.apply(true, attempt = 1)
+        testScheduler.advanceTimeBy(1_000)
+        n.restore(attempt = 1)
+        testScheduler.runCurrent()
+        assertEquals("auto", n.mode)
+        assertEquals(listOf("yes", "no", "auto"), n.writes)
+    }
+
+    @Test fun nightModeFailedWriteDoesNotBurnCooldownAndSlowExecStillEnforcesCooldown() = runTest {
+        // 1) Failed exec does not charge cooldown.
+        val failed = Night(
+            backgroundScope,
+            debounceMs = 0L,
+            minSwitchIntervalMs = 15_000L,
+            nowMs = { testScheduler.currentTime },
+        )
+        failed.failWriteExit = true
+        failed.apply(true, attempt = 1)
+        testScheduler.runCurrent()
+        assertEquals(listOf("yes"), failed.writes)
+        assertEquals("auto", failed.mode)
+
+        failed.failWriteExit = false
+        testScheduler.advanceTimeBy(1_000)
+        failed.apply(true, attempt = 1)
+        testScheduler.runCurrent()
+        assertEquals(listOf("yes", "yes"), failed.writes)
+        assertEquals("yes", failed.mode)
+
+        // 2) Second apply arriving while initial exec is still in-flight still respects full cooldown.
+        var mode = "auto"
+        var backup = ""
+        val writeStarted = mutableListOf<String>()
+        val writes = mutableListOf<String>()
+        val bridge = CarPlusNightModeBridge(
+            scope = backgroundScope,
+            log = {},
+            exec = { cmd, _ ->
+                if (cmd == "timeout 2 cmd uimode night") {
+                    ExecResult(0, "Night mode: $mode", "")
+                } else {
+                    val target = cmd.substringAfterLast(' ')
+                    writeStarted.add(target)
+                    delay(2_000)
+                    writes.add(target)
+                    mode = target
+                    ExecResult(0, "", "")
+                }
+            },
+            shizukuReady = { true },
+            readBackup = { backup },
+            writeBackup = { backup = it; true },
+            debounceMs = 5_000L,
+            minSwitchIntervalMs = 15_000L,
+            nowMs = { testScheduler.currentTime },
+        )
+        bridge.apply(1, night = true) { true }
+        testScheduler.advanceTimeBy(500) // initial exec still running (finishes at t=2000)
+        assertEquals(listOf("yes"), writeStarted)
+        bridge.apply(1, night = false) { true }
+        // At t=16_999 (14_999ms after completion at t=2000), cooldown must still hold.
+        testScheduler.advanceTimeBy(16_499)
+        assertEquals(listOf("yes"), writeStarted)
+        assertEquals(listOf("yes"), writes)
+        // At t=17_000 (15_000ms after completion at t=2000), deferred switch starts immediately and finishes at t=19_000.
+        testScheduler.advanceTimeBy(1)
+        testScheduler.runCurrent()
+        assertEquals(listOf("yes", "no"), writeStarted)
+        testScheduler.advanceTimeBy(2_000)
+        testScheduler.runCurrent()
+        assertEquals(listOf("yes", "no"), writes)
     }
 
     @Test fun nightTransitionsStayOrderedAndDeduplicateWrites() = runTest {
@@ -830,6 +948,7 @@ class OppoColorOsControllerTest {
             scope = backgroundScope,
             log = {},
             debounceMs = 0L,
+            minSwitchIntervalMs = 0L,
         )
         bridge.apply(1, night = true) { true }
         testScheduler.runCurrent()

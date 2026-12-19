@@ -283,6 +283,28 @@ pub(crate) fn route_display_key(
     key: u32,
     local_key: impl FnOnce(u32),
 ) {
+    route_display_key_guarded(hub, key, None, None, local_key);
+}
+
+pub(crate) fn route_display_key_guarded(
+    hub: Option<&crate::carlife::CarLifeHub>,
+    key: u32,
+    expires: Option<std::time::Instant>,
+    call_epoch: Option<u64>,
+    local_key: impl FnOnce(u32),
+) {
+    if let Some(phone) = crate::consumer_hid::carwith_phone_key(key) {
+        if expires.is_some_and(|at| std::time::Instant::now() >= at) {
+            return;
+        }
+        if call_epoch.is_some_and(|epoch| epoch != crate::current_phone_call_epoch()) {
+            return;
+        }
+        if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) {
+            hub.handle_phone_key_guarded(phone, expires, call_epoch);
+        }
+        return;
+    }
     if crate::consumer_hid::is_phone_key(key) {
         if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) { hub.handle_phone_key(key); }
         else { local_key(key); }
@@ -300,6 +322,11 @@ fn phone_hid_reaches_local_call_control_and_retains_its_usage_page() {
         let mut received = None;
         route_display_key(None, key, |key| received = Some(key));
         assert_eq!(received, Some(key));
+    }
+    for key in [crate::consumer_hid::CARWITH_PHONE_HOOK, crate::consumer_hid::CARWITH_PHONE_DROP] {
+        let mut received = None;
+        route_display_key(None, key, |key| received = Some(key));
+        assert_eq!(received, None, "CarWith-only phone fallback must never invoke local call control");
     }
 }
 
@@ -523,7 +550,8 @@ pub async fn run_engine(
                                 } else {crate::emit_voice_assistant();}
                             }
                         } else {
-                            route_display_key(input_hub.as_deref(), key.usage, |_| {
+                            let (usage, expires, call_epoch) = (key.usage, key.expires, key.call_epoch);
+                            route_display_key_guarded(input_hub.as_deref(), usage, expires, call_epoch, |_| {
                                 key.dispatch(crate::emit_media_key, crate::run_media_key);
                             });
                         }

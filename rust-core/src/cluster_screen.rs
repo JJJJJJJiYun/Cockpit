@@ -1413,6 +1413,35 @@ impl Drop for ClusterStateReset<'_> {
     }
 }
 
+fn update_deferred_main_window(
+    desired: &Request,
+    displays: &[Display],
+    main_ready: bool,
+    now: Instant,
+    deferred_show_for_main: &mut Option<u64>,
+    main_ready_deadline: &mut Option<(u64, Instant)>,
+) -> Option<u64> {
+    if !desired.has_live_grant() {
+        *deferred_show_for_main = None;
+        *main_ready_deadline = None;
+        return None;
+    }
+    let display = desired.display_index.and_then(|idx| displays.get(idx))?;
+    if desired.first_idr_deadline(display).is_none() {
+        return None;
+    }
+    if !main_ready {
+        *deferred_show_for_main = Some(desired.show_revision);
+        None
+    } else if *deferred_show_for_main == Some(desired.show_revision) {
+        *deferred_show_for_main = None;
+        *main_ready_deadline = Some((desired.show_revision, now + BMW_FIRST_IDR_WINDOW));
+        Some(desired.show_revision)
+    } else {
+        None
+    }
+}
+
 async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, mut rx: watch::Receiver<Request>,
     open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus,
     mut map_context: Option<ForegroundMapContext>, probe_before_show: bool) {
@@ -1439,8 +1468,23 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
     let mut late_setup_reply = None;
     let mut reported_probe_waits = Vec::new();
     let mut reported_show = 0;
+    let mut deferred_show_for_main: Option<u64> = None;
+    let mut main_ready_deadline: Option<(u64, Instant)> = None;
     while session.session_is_live() {
         let desired = rx.borrow_and_update().clone();
+        // Track showUI arriving before the main display is ready independently of map readiness
+        // and pending cleanup so main becoming ready before the map still opens the type111 window.
+        let main_ready_for_grant = desired.grant.as_ref()
+            .is_some_and(|grant| active_main_connection(&session, grant).is_some());
+        if let Some(rev) = update_deferred_main_window(
+            &desired, &displays, main_ready_for_grant, Instant::now(),
+            &mut deferred_show_for_main, &mut main_ready_deadline,
+        ) {
+            crate::emit_log(&format!(
+                "CLUSTER: RTSP#{} main ready after deferred showUI revision={rev}; opening type111 window",
+                session.control.trace_id()
+            ));
+        }
         let context_ack = map_context.as_mut().and_then(|context| *context.received.borrow_and_update());
         if let Some((origin, worker)) = retiring_probe.as_mut() {
             tokio::select! {
@@ -1821,10 +1865,14 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
             (&pending_cleanup, desired.grant.as_ref(), ready_round, desired.display_index) {
             let display = &displays[display_index];
             let main = active_main_connection(&session, grant);
-            let initial_deadline = desired.first_idr_deadline(display).map(|deadline|
+            let initial_deadline = desired.first_idr_deadline(display).map(|deadline| {
+                let deadline = main_ready_deadline
+                    .filter(|(rev, _)| *rev == desired.show_revision)
+                    .map_or(deadline, |(_, ready_end)| deadline.max(ready_end));
                 handoff_first_deadline.filter(|(attempt, _)|
                     Some(*attempt) == main.map(|main| (main, desired.show_revision, display_index)))
-                    .map_or(deadline, |(_, deadline)| deadline));
+                    .map_or(deadline, |(_, deadline)| deadline)
+            });
             let recovering = initial_deadline.is_some() && !before_first_idr_deadline(initial_deadline) &&
                 recovered_show != Some(desired.show_revision);
             let recovery_matches = |&(show, _, scope): &(u64, Instant, Option<(u64, u64)>)| {
@@ -3228,7 +3276,8 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         let mut parked = false;
         loop {
             if !main_grant_current() {
-                if !(first_written || standby_reused) || !session.session_is_live() || !selected(&rx.borrow()) {
+                let before_deadline = bmw_instrument && !first_written && !standby_reused && before_first_idr_deadline(first_idr_deadline);
+                if !(first_written || standby_reused || before_deadline) || !session.session_is_live() || !selected(&rx.borrow()) {
                     borrowed_streaming.store(false, Ordering::Release);
                     break;
                 }
@@ -3237,7 +3286,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                         borrowed_streaming.store(false, Ordering::Release);
                         break;
                     }
-                    Some(None) if bmw_instrument => {
+                    Some(None) if bmw_instrument && (first_written || standby_reused) => {
                         // Main screen already returned and we are waiting briefly for the new main
                         // sender to finish installing: hold off encoding/writing borrowed delta frames
                         // until `Some(Some(id))` triggers the clean avcC + IDR replay.
@@ -3254,7 +3303,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     }
                     Some(None) => {
                         if !parked {
-                            crate::emit_log(&format!("{log_tag}: main borrowed; holding type111 connection={connection}"));
+                            crate::emit_log(&format!("{log_tag}: main borrowed; holding type111 connection={connection} first_written={first_written}"));
                             parked = true;
                         }
                         tokio::select! {
@@ -9757,5 +9806,51 @@ mod tests {
             assert_eq!(streams[0].get("streamConnectionID").and_then(Value::as_int),connection);
         }
         assert!(!first_idr(&[0,0,1,0x67,0,0,1,0x68,0,0,1,0x65],&d));
+    }
+
+    #[test]
+    fn deferred_show_tracks_main_readiness_independently_of_map_readiness() {
+        let displays = vec![Display {
+            uuid: BMW_IC_UUID.into(),
+            width: 1280,
+            height: 480,
+            safe: [0, 0, 1280, 480],
+            background: [0, 0, 1280, 480],
+            view_areas: vec![],
+            initial_appearance: (None, None),
+            encoder_fps: 5,
+            initial_map: None,
+            suggest_urls: vec![],
+            bmw_instrument: true,
+        }];
+        let t0 = Instant::now();
+        let req = Request {
+            display_index: Some(0),
+            grant: Some(Arc::new(AtomicBool::new(true))),
+            grant_since: Some(t0),
+            first_idr_written: Arc::new(AtomicBool::new(false)),
+            show_revision: 1,
+            bmw_instrument: true,
+            ..Default::default()
+        };
+        let mut deferred = None;
+        let mut ready_deadline = None;
+        // Order A: showUI arrives before both main and map are ready; original 3s window expires;
+        // main becomes ready first (while map is still not ready), then map becomes ready with no second showUI.
+        assert_eq!(update_deferred_main_window(&req, &displays, false, t0, &mut deferred, &mut ready_deadline), None);
+        assert_eq!(deferred, Some(1));
+        let t_main_ready = t0 + BMW_FIRST_IDR_WINDOW + Duration::from_secs(1);
+        assert_eq!(update_deferred_main_window(&req, &displays, true, t_main_ready, &mut deferred, &mut ready_deadline), Some(1));
+        assert_eq!(deferred, None);
+        let (_, end) = ready_deadline.expect("window opened once main became ready");
+        assert_eq!(end, t_main_ready + BMW_FIRST_IDR_WINDOW);
+        let effective = req.first_idr_deadline(&displays[0]).unwrap().max(end);
+        assert!(effective > t_main_ready + Duration::from_secs(2));
+
+        // Order B: stopUI clears both states cleanly.
+        let stopped = Request { grant: None, ..req.clone() };
+        assert_eq!(update_deferred_main_window(&stopped, &displays, true, t_main_ready, &mut deferred, &mut ready_deadline), None);
+        assert_eq!(deferred, None);
+        assert_eq!(ready_deadline, None);
     }
 }

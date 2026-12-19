@@ -1192,6 +1192,50 @@ async fn write_touch_frames(
     Ok(true)
 }
 
+enum GuardedPhoneWrite {
+    Written,
+    DroppedBeforeFirstByte(&'static str),
+    Stopped,
+    Io(std::io::Error),
+}
+
+async fn write_guarded_phone_frame(
+    stream: &mut TcpStream,
+    wire: &[u8],
+    expires: Option<std::time::Instant>,
+    call_epoch: Option<u64>,
+    stop: &Notify,
+) -> GuardedPhoneWrite {
+    let mut written = 0;
+    while written < wire.len() {
+        tokio::select! {
+            biased;
+            _ = stop.notified() => return GuardedPhoneWrite::Stopped,
+            ready = stream.writable() => if let Err(error) = ready {
+                return GuardedPhoneWrite::Io(error);
+            }
+        }
+        // Recheck expiry and call epoch immediately before writing the first byte so a
+        // stalled TCP socket cannot emit a stale phone command. Once the first byte is on
+        // the wire, finish the frame so the encrypted CTRL stream stays aligned.
+        if written == 0 {
+            if expires.is_some_and(|at| std::time::Instant::now() >= at) {
+                return GuardedPhoneWrite::DroppedBeforeFirstByte("expired-before-write");
+            }
+            if call_epoch.is_some_and(|epoch| epoch != crate::current_phone_call_epoch()) {
+                return GuardedPhoneWrite::DroppedBeforeFirstByte("call-epoch-changed-before-write");
+            }
+        }
+        match stream.try_write(&wire[written..]) {
+            Ok(0) => return GuardedPhoneWrite::Io(std::io::ErrorKind::WriteZero.into()),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(error) => return GuardedPhoneWrite::Io(error),
+        }
+    }
+    GuardedPhoneWrite::Written
+}
+
 pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedControl>>>, state: Shared, stop: Arc<Notify>) -> ChannelEnd {
     let mut sent=0u64;
     let mut last_selector: Option<(u64, std::time::Instant)> = None;
@@ -1283,6 +1327,10 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
                 if let Some(code) = phone_key { crate::emit_hid_log(&format!("PHONE-KEY: key={code} dropped expired")); }
                 continue;
             }
+            if packet.call_epoch.is_some_and(|epoch| epoch != crate::current_phone_call_epoch()) {
+                if let Some(code) = phone_key { crate::emit_hid_log(&format!("PHONE-KEY: key={code} dropped call-epoch-changed")); }
+                continue;
+            }
             let wire={
                 let s=state.lock();
                 if phone_key.is_some() && (s.dialect != CarLifeDialect::CarWithEncrypted41 || !s.started || !s.navigation_ready()) {
@@ -1293,8 +1341,20 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
                 let Ok(body)=s.encrypt(&body) else {return ChannelEnd::new("CTRL", "encryptFailed")};
                 build_cmd_frame(kind,&body)
             };
-            if let Err(error) = stream.write_all(&wire).await {
-                if let Some(code) = phone_key { crate::emit_hid_log(&format!("PHONE-KEY: key={code} CTRL write failed")); }
+            if let Some(code) = phone_key {
+                match write_guarded_phone_frame(&mut stream, &wire, packet.expires, packet.call_epoch, &stop).await {
+                    GuardedPhoneWrite::Written => {}
+                    GuardedPhoneWrite::DroppedBeforeFirstByte(reason) => {
+                        crate::emit_hid_log(&format!("PHONE-KEY: key={code} dropped {reason}"));
+                        continue;
+                    }
+                    GuardedPhoneWrite::Stopped => return ChannelEnd::new("CTRL", "stopped"),
+                    GuardedPhoneWrite::Io(error) => {
+                        crate::emit_hid_log(&format!("PHONE-KEY: key={code} CTRL write failed"));
+                        return ChannelEnd::io("CTRL", "write", error);
+                    }
+                }
+            } else if let Err(error) = stream.write_all(&wire).await {
                 return ChannelEnd::io("CTRL", "write", error);
             }
             sent+=1;
@@ -1376,6 +1436,7 @@ mod tests {
             queue.lock().push(QueuedControl {
                 bytes: build_cmd_frame(0x68008, &[8, code]),
                 expires: None,
+                call_epoch: None,
                 touch: None,
             });
         }
@@ -1439,8 +1500,12 @@ mod tests {
         }
     }
 
+    static PHONE_EPOCH_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
     #[test]
     fn phone_keys_preserve_carwith_commands_and_route_other_sources_to_local_call_control() {
+        let _epoch_guard = PHONE_EPOCH_TEST_LOCK.blocking_lock();
         let queue=Arc::new(Mutex::new(Vec::new()));
         let mut hub=CarLifeHub{system_voice:None,stop:Arc::new(DialStop::default()),input_queue:queue.clone(),
             encoder_size:Arc::new(Mutex::new((1920,720))),keyframe_request:Arc::default()};
@@ -1461,7 +1526,32 @@ mod tests {
             assert!(queue.lock().is_empty(),"system CarLife must not receive CarWith phone operations");
             assert_eq!(local.pop(), Some(key));
         }
+        for key in [crate::consumer_hid::CARWITH_PHONE_HOOK, crate::consumer_hid::CARWITH_PHONE_DROP] {
+            crate::engine::route_display_key(Some(&hub),key,|key|local.push(key));
+            assert!(queue.lock().is_empty(),"system CarLife must not receive CarWith-only phone fallback");
+            assert!(local.is_empty(),"CarWith-only phone fallback must not reach local call control");
+        }
         hub.system_voice=None;
+        for (key,code) in [(crate::consumer_hid::CARWITH_PHONE_HOOK,2),(crate::consumer_hid::CARWITH_PHONE_DROP,3)] {
+            crate::engine::route_display_key(Some(&hub),key,|key|local.push(key));
+            assert!(local.is_empty());
+            assert_eq!(queue.lock().remove(0).bytes,[0,2,0,0,0,6,128,8,8,code]);
+        }
+        // Guarded fallback preserves remaining deadline (never extends) and drops stale call_epoch.
+        let current_epoch = crate::current_phone_call_epoch() + 100;
+        crate::set_phone_call_epoch(current_epoch);
+        let short_deadline = std::time::Instant::now() + Duration::from_millis(200);
+        crate::engine::route_display_key_guarded(Some(&hub), crate::consumer_hid::CARWITH_PHONE_DROP,
+            Some(short_deadline), Some(current_epoch), |k| local.push(k));
+        let guarded = queue.lock().remove(0);
+        assert_eq!(guarded.expires, Some(short_deadline));
+        assert_eq!(guarded.call_epoch, Some(current_epoch));
+        // Stale call epoch or expired deadline is dropped before queueing.
+        crate::engine::route_display_key_guarded(Some(&hub), crate::consumer_hid::CARWITH_PHONE_DROP,
+            Some(short_deadline), Some(current_epoch - 1), |k| local.push(k));
+        crate::engine::route_display_key_guarded(Some(&hub), crate::consumer_hid::CARWITH_PHONE_DROP,
+            Some(std::time::Instant::now() - Duration::from_millis(1)), Some(current_epoch), |k| local.push(k));
+        assert!(queue.lock().is_empty());
         hub.stop.cancel();
         crate::engine::route_display_key(Some(&hub),0xb0026,|key|local.push(key));
         assert!(queue.lock().is_empty());assert!(local.is_empty());
@@ -1469,6 +1559,7 @@ mod tests {
 
     #[tokio::test]
     async fn phone_ctrl_encrypts_native_commands_and_drops_expired_or_unauthenticated_input() {
+        let _epoch_guard = PHONE_EPOCH_TEST_LOCK.lock().await;
         let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (mut peer,_)=listener.accept().await.unwrap();
@@ -1484,6 +1575,7 @@ mod tests {
             }
             queue.lock().push(QueuedControl{
                 bytes:build_cmd_frame(0x68008,&[8,2]),touch:None,
+                call_epoch: None,
                 expires:Some(if missing==4 {std::time::Instant::now()-Duration::from_secs(1)}
                     else {std::time::Instant::now()+Duration::from_secs(1)}),
             });
@@ -1493,8 +1585,24 @@ mod tests {
             assert!(tokio::time::timeout(Duration::from_millis(30),peer.read_u8()).await.is_err(),
                 "unready/expired telephone command was written: {missing}");
         }
+        // Stale call_epoch queued on CTRL is dropped right before write when a call transitions.
+        let epoch_a = crate::current_phone_call_epoch() + 1;
+        crate::set_phone_call_epoch(epoch_a);
+        crate::set_phone_call_epoch(epoch_a + 1);
+        queue.lock().push(QueuedControl {
+            bytes: build_cmd_frame(0x68008, &[8, 3]),
+            touch: None,
+            call_epoch: Some(epoch_a),
+            expires: Some(std::time::Instant::now() + Duration::from_secs(1)),
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !queue.lock().is_empty() { tokio::time::sleep(Duration::from_millis(1)).await; }
+        }).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(30), peer.read_u8()).await.is_err(),
+            "stale call_epoch telephone command was written");
         for code in [2,3] {
             queue.lock().push(QueuedControl{bytes:build_cmd_frame(0x68008,&[8,code]),touch:None,
+                call_epoch: Some(epoch_a + 1),
                 expires:Some(std::time::Instant::now()+Duration::from_secs(1))});
             let mut frame=[0;24];
             tokio::time::timeout(Duration::from_secs(1),peer.read_exact(&mut frame)).await.unwrap().unwrap();
@@ -1505,6 +1613,69 @@ mod tests {
         stop.notify_one();
         let end = tokio::time::timeout(Duration::from_secs(1),writer).await.unwrap().unwrap();
         assert_eq!(end.to_string(), "channel=CTRL reason=stopped");
+    }
+
+    #[tokio::test]
+    async fn phone_ctrl_drops_stale_call_epoch_while_waiting_for_writable_socket() {
+        let _epoch_guard = PHONE_EPOCH_TEST_LOCK.lock().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        // Saturate the loopback TCP send buffer so writable() blocks before the first byte of the phone frame.
+        let filler = vec![0xAAu8; 64 * 1024];
+        let mut filled_bytes = 0usize;
+        loop {
+            match client.try_write(&filler) {
+                Ok(0) => break,
+                Ok(n) => filled_bytes += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected fill error: {e}"),
+            }
+        }
+        assert!(filled_bytes > 0);
+        let epoch_a = crate::current_phone_call_epoch() + 10;
+        crate::set_phone_call_epoch(epoch_a);
+        let stop = Arc::new(Notify::new());
+        let wire = build_cmd_frame(0x68008, &[8, 3]);
+        let stop_clone = stop.clone();
+        let write_task = tokio::spawn(async move {
+            let result = write_guarded_phone_frame(
+                &mut client,
+                &wire,
+                Some(std::time::Instant::now() + Duration::from_secs(1)),
+                Some(epoch_a),
+                &stop_clone,
+            ).await;
+            (client, result)
+        });
+        // Wait briefly to ensure write_task is parked on stream.writable(), then transition the call epoch.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        crate::set_phone_call_epoch(epoch_a + 1);
+        // Drain the filler bytes from peer to make client writable again.
+        let mut drained = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        while drained < filled_bytes {
+            let n = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut buf)).await.unwrap().unwrap();
+            assert!(n > 0);
+            drained += n;
+        }
+        let (mut client, outcome) = tokio::time::timeout(Duration::from_secs(1), write_task).await.unwrap().unwrap();
+        assert!(matches!(outcome, GuardedPhoneWrite::DroppedBeforeFirstByte("call-epoch-changed-before-write")));
+        // Confirm zero bytes of the stale phone command reached the peer.
+        assert!(tokio::time::timeout(Duration::from_millis(30), peer.read_u8()).await.is_err());
+        // A fresh command for the new epoch writes cleanly and completely.
+        let fresh_wire = build_cmd_frame(0x68008, &[8, 2]);
+        let fresh_outcome = write_guarded_phone_frame(
+            &mut client,
+            &fresh_wire,
+            Some(std::time::Instant::now() + Duration::from_secs(1)),
+            Some(epoch_a + 1),
+            &stop,
+        ).await;
+        assert!(matches!(fresh_outcome, GuardedPhoneWrite::Written));
+        let mut received = vec![0u8; fresh_wire.len()];
+        tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut received)).await.unwrap().unwrap();
+        assert_eq!(received, fresh_wire);
     }
     use tokio::net::TcpListener;
     fn cfg()->CarLifeConfig {CarLifeConfig{dialect:CarLifeDialect::default(),manufacturer:String::new(),model:String::new(),width:1280,height:720,fps:60,source_max_edge:None,source_budget:None,recover_missing_first_frame:false,cached_system_canvas:None,navigation_updates:false,microphone:None,vehicle_gps:None,theme:None,bt_address:"00:11:22:33:44:55".into(),bt_name:"Cockpit".into()}}
@@ -3032,7 +3203,7 @@ mod system_plain_tests {
         let stream=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();let (mut peer,_)=listener.accept().await.unwrap();
         let queue=Arc::new(Mutex::new(Vec::new()));let cancel=Arc::new(Notify::new());
         let writer=tokio::spawn(control(stream,queue.clone(),state.clone(),cancel.clone()));
-        let touch=|action,size,x| QueuedControl{bytes:Vec::new(),expires:None,touch:Some(QueuedTouch::Report(
+        let touch=|action,size,x| QueuedControl{bytes:Vec::new(),expires:None,call_epoch:None,touch:Some(QueuedTouch::Report(
             crate::airplay::TouchInput{action,x,y:20,pointers:Vec::new(),mapped_size:None,grant:None},size))};
         queue.lock().push(touch(TOUCH_DOWN,(1280,720),10));assert_eq!(next_frame(&mut peer).await.0,0x68002);
         state.lock().reconfigure(ReceiverDisplay{size:(1600,600),confirmed:true,max_fps:None,preserve_source_canvas:false},&cfg).unwrap();

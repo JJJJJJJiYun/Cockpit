@@ -100,4 +100,14 @@ class Iap2CallControlTest {
         sent.onWritten?.invoke()
         assertEquals(listOf(Iap2CallState.RINGING), written)
     }
+
+    @Test fun callCommandParserRejectsWhitespaceOnlyExplicitCallIds() {
+        val blankAccept = Iap2Csm.u8(0, 0) + Iap2Csm.string(1, "   ")
+        val blankEnd = Iap2Csm.u8(0, 0) + Iap2Csm.string(1, "\t ")
+        assertNull(Iap2CallCommand.parse(0x415b, blankAccept))
+        assertNull(Iap2CallCommand.parse(0x415c, blankEnd))
+        assertEquals(Iap2CallCommand.Accept("call-9", endAndAccept = false),
+            Iap2CallCommand.parse(0x415b, Iap2Csm.u8(0, 0) + Iap2Csm.string(1, "call-9")))
+        assertEquals(Iap2CallCommand.End(null), Iap2CallCommand.parse(0x415c, Iap2Csm.u8(0, 0)))
+    }
 }

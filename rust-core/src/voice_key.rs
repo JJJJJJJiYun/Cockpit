@@ -186,6 +186,19 @@ impl Input {
         token == self.token && matches!(action, 2 | 3) &&
             self.sender.send((base + action as u32).into()).is_ok()
     }
+    /// Generation-scoped CarWith/Car+-only phone control fallback (e.g. BMW ID8.5 iAP2 AcceptCall/EndCall).
+    pub fn send_carwith_phone(&self, token: u64, usage: u32, ttl_ms: u64, call_epoch: u64) -> bool {
+        if !(1..=1_000).contains(&ttl_ms) || call_epoch == 0 {
+            return false;
+        }
+        let key = match usage {
+            crate::consumer_hid::PHONE_HOOK => crate::consumer_hid::CARWITH_PHONE_HOOK,
+            crate::consumer_hid::PHONE_DROP => crate::consumer_hid::CARWITH_PHONE_DROP,
+            _ => return false,
+        };
+        let expires = std::time::Instant::now() + std::time::Duration::from_millis(ttl_ms);
+        token == self.token && self.sender.send(crate::media_key::QueuedKey::from(key).with_call_guard(expires, call_epoch)).is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -232,5 +245,28 @@ mod input_tests {
         let accepted: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().and_then(|key| event(key.usage)))
             .enumerate().map(|(i, edge)| voice.receive(edge, i as u64)).collect();
         assert_eq!(accepted, [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn carwith_phone_fallback_checks_token_and_usage() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let input = Input::new(tx.clone());
+        let other = Input::new(tx);
+        assert!(!other.send_carwith_phone(input.token, crate::consumer_hid::PHONE_HOOK, 500, 7));
+        assert!(!input.send_carwith_phone(input.token, 0xb5, 500, 7));
+        assert!(!input.send_carwith_phone(input.token, crate::consumer_hid::PHONE_HOOK, 0, 7));
+        assert!(!input.send_carwith_phone(input.token, crate::consumer_hid::PHONE_HOOK, 1_001, 7));
+        assert!(!input.send_carwith_phone(input.token, crate::consumer_hid::PHONE_HOOK, 500, 0));
+        assert!(rx.try_recv().is_err());
+        assert!(input.send_carwith_phone(input.token, crate::consumer_hid::PHONE_HOOK, 400, 7));
+        assert!(input.send_carwith_phone(input.token, crate::consumer_hid::PHONE_DROP, 250, 8));
+        let hook = rx.try_recv().unwrap();
+        let drop_key = rx.try_recv().unwrap();
+        assert_eq!(hook.usage, crate::consumer_hid::CARWITH_PHONE_HOOK);
+        assert_eq!(hook.call_epoch, Some(7));
+        assert!(hook.expires.is_some());
+        assert_eq!(drop_key.usage, crate::consumer_hid::CARWITH_PHONE_DROP);
+        assert_eq!(drop_key.call_epoch, Some(8));
+        assert!(drop_key.expires.is_some());
     }
 }

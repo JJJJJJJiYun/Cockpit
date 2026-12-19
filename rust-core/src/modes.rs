@@ -8,6 +8,10 @@ const NEVER: i64 = 1000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BorrowId {
     Anonymous,
+    // BMW MGU-81/77 may send borrowID="" in /info.modes while omitting borrowID in UNBORROW.
+    // Keep initial empty-string holds distinct from runtime Anonymous so UNBORROW("") can never
+    // accidentally pop an unrelated runtime anonymous borrow.
+    InitialEmpty,
     Number(i64),
     Text(String),
     // Keep /info ownership intact on malformed input. Only a formal release can clear it.
@@ -20,6 +24,13 @@ impl BorrowId {
             Some(Value::Int(n)) => Some(Self::Number(*n)),
             Some(Value::String(s)) if s.len() <= 256 => Some(Self::Text(s.clone())),
             _ => None, // A malformed release must never pop an anonymous borrow.
+        }
+    }
+
+    fn parse_initial(value: &Value) -> Option<Self> {
+        match value.get("borrowID") {
+            Some(Value::String(s)) if s.is_empty() => Some(Self::InitialEmpty),
+            _ => Self::parse(value),
         }
     }
 }
@@ -149,7 +160,14 @@ impl Resource {
                 if !release_fields_empty(value) { return false; }
                 let Some(id) = BorrowId::parse(value) else { return false; };
                 if self.current == actor {
-                    if let Some(index) = self.borrows.iter().rposition(|b| b.id == id) {
+                    let index = self.borrows.iter().rposition(|b| b.id == id).or_else(|| {
+                        let matches_initial_empty = id == BorrowId::Anonymous
+                            || matches!(&id, BorrowId::Text(s) if s.is_empty());
+                        matches_initial_empty
+                            .then(|| self.borrows.iter().rposition(|b| b.id == BorrowId::InitialEmpty))
+                            .flatten()
+                    });
+                    if let Some(index) = index {
                         self.borrows.remove(index);
                         if self.borrows.is_empty() { self.current = self.permanent; }
                     }
@@ -625,7 +643,7 @@ impl Modes {
                     }
                     3 => if id == 0 || r.permanent != 2 {
                         r.current = 2;
-                        let borrow_id = BorrowId::parse(v).unwrap_or(BorrowId::UnknownInitial);
+                        let borrow_id = BorrowId::parse_initial(v).unwrap_or(BorrowId::UnknownInitial);
                         r.record_borrow(borrow_id, optional_constraint(v, "unborrowConstraint")?);
                         if id == 0 { fields[0].current = true; fields[0].unborrow = v.get("unborrowConstraint").is_some(); }
                     },
@@ -1009,15 +1027,40 @@ mod tests {
     }
 
     #[test]
-    fn borrow_id_empty_string_in_initial_modes_is_distinct_from_absence() {
+    fn borrow_id_empty_string_in_initial_modes_matches_anonymous_unborrow() {
+        // Real BMW MGU-81 sends borrowID="" in /info.modes and omits borrowID in UNBORROW (#392).
         let info = Value::dict(vec![("modes", resources(vec![
             held(1, Value::str("")), held(2, Value::bool(false)),
         ]))]);
         let mut m = Modes::from_info(&info, true, false);
         assert!(m.change(&resources(vec![resource(1, 4), resource(2, 4)])));
-        assert!(!m.screen_owned() && !m.audio_owned());
-        assert!(m.change(&resources(vec![named(1, 4, Value::str("")), resource(2, 2)])));
+        assert!(m.screen_owned() && !m.audio_owned());
+        assert!(m.change(&resources(vec![resource(2, 2)])));
         assert!(m.screen_owned() && m.audio_owned());
+
+        // Explicit borrowID="" UNBORROW also releases an initial borrowID="" hold.
+        let mut m2 = Modes::from_info(&info, true, false);
+        assert!(m2.change(&resources(vec![named(1, 4, Value::str("")), resource(2, 2)])));
+        assert!(m2.screen_owned() && m2.audio_owned());
+
+        // Live repeated borrowID="" stays idempotent (named) instead of nesting anonymously.
+        let mut live = Modes::initial();
+        assert!(live.change(&resources(vec![named(1, 3, Value::str(""))])));
+        assert!(live.change(&resources(vec![named(1, 3, Value::str(""))])));
+        assert!(!live.screen_owned());
+        assert!(live.change(&resources(vec![named(1, 4, Value::str(""))])));
+        assert!(live.screen_owned());
+
+        // Repeated UNBORROW("") must NEVER pop an unrelated runtime Anonymous borrow.
+        let mut mixed = Modes::initial();
+        assert!(mixed.change(&resources(vec![resource(1, 3)])));
+        assert!(mixed.change(&resources(vec![named(1, 3, Value::str(""))])));
+        assert!(mixed.change(&resources(vec![named(1, 4, Value::str(""))])));
+        assert!(!mixed.screen_owned());
+        assert!(mixed.change(&resources(vec![named(1, 4, Value::str(""))])));
+        assert!(!mixed.screen_owned(), "repeated UNBORROW(\"\") must not pop runtime Anonymous borrow");
+        assert!(mixed.change(&resources(vec![resource(1, 4)])));
+        assert!(mixed.screen_owned());
     }
 
     #[test]

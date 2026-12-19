@@ -254,6 +254,7 @@ impl AacInput {
         ready.clear();
         let partial_len = self.partial_len_for(timing, trimmed_recovery);
         if partial_len == 0 {
+            let mut force_gap_splice = false;
             if !self.partial.is_empty() {
                 let discarded_frames = self.partial.len() / CHANNELS;
                 if let Some(start) = self.timing {
@@ -265,10 +266,21 @@ impl AacInput {
                             start.rtp_generation == timing.rtp_generation,
                             start.playback_generation == timing.playback_generation,
                         ));
+                        // Force a short 5ms media fade-in on the post-gap waveform whenever a
+                        // live non-silent partial AU is cut (or active audio resumes after a gap),
+                        // without resetting the software encoder's MDCT overlap (keeps TDAC intact
+                        // with the receiver's continuous decoder).
+                        force_gap_splice =
+                            self.partial.iter().any(|&s| s != 0) || pcm.iter().any(|&s| s != 0);
                     }
                 }
             }
             self.retire_partial_splice();
+            if force_gap_splice {
+                if let Some(tag) = scope {
+                    self.splice_at_next_input = Some(tag);
+                }
+            }
             self.clear_partial();
         } else if partial_len > self.partial.len() {
             // Keep the live partial on its original clock. Pad only up to its AU
@@ -1629,5 +1641,57 @@ mod tests {
         // The completed AU must start with sample 77 (preserved auxiliary tail), and no overlap reset interrupts it.
         assert_eq!(rx.recv_timeout(timeout).unwrap(), (EncoderReset::None, AU_SAMPLES, Some(77)));
         assert_eq!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap(), Some(vec![77]));
+    }
+
+    #[test]
+    fn partial_discard_on_live_gap_forces_media_fade_in_without_resetting_software_overlap() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let (tx, rx) = mpsc::channel();
+        let worker = AacWorker::spawn_with_reset(owner.subscribe(), 48_000, true, move |_gen, reset, pcm| {
+            tx.send(reset).unwrap();
+            Ok(pcm.chunks_exact(AU_SAMPLES).map(|au| {
+                [au[0], au[120 * CHANNELS], au[240 * CHANNELS]]
+                    .into_iter()
+                    .flat_map(i16::to_be_bytes)
+                    .collect()
+            }).collect())
+        }).unwrap();
+        let timeout = Duration::from_secs(1);
+        let mk = |ts| AacTiming {
+            ts, recover_until: None, live_until: None, schedule: None,
+            rtp_generation: Some(0), playback_generation: Some(1),
+            auxiliary: AuxiliaryPcm::None, media_fade: None,
+        };
+        let mix = |samples, epoch| {
+            let frames = vec![MediaFrame { gain: Some(1.0), ..MediaFrame::default() }; samples / CHANNELS];
+            Some(MediaMix { frames: frames.into(), epoch })
+        };
+        let samples = |values: [i16; 3]| values.into_iter().flat_map(i16::to_be_bytes).collect::<Vec<u8>>();
+        let epoch = worker.fade_epoch();
+
+        // 1) Startup silence partial discarded across a gap with silent input must NOT arm media_fade.
+        assert!(worker.submit_mixed(0, &[0; BLOCK_SAMPLES], mk(0), mix(BLOCK_SAMPLES, epoch), Some(1)).unwrap());
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), EncoderReset::None);
+        assert_eq!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap(), None);
+
+        assert!(worker.submit_mixed(0, &[0; AU_SAMPLES], mk(1024), mix(AU_SAMPLES, epoch), Some(1)).unwrap());
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), EncoderReset::None);
+        let silent_out = worker.output.recv_timeout(timeout).unwrap();
+        assert_eq!(silent_out.payload.unwrap().unwrap(), samples([0, 0, 0]));
+        assert_eq!(silent_out.timing.unwrap().media_fade, None);
+
+        // 2) Live non-silent partial discarded across a timestamp gap (e.g. skipped>0, discard==0)
+        //    must force a 5ms fade-in [0, 500, 1000] on the post-gap AU while preserving EncoderReset::None.
+        assert!(worker.submit_mixed(0, &[1000; BLOCK_SAMPLES], mk(2048), mix(BLOCK_SAMPLES, epoch), Some(1)).unwrap());
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), EncoderReset::None);
+        assert_eq!(worker.output.recv_timeout(timeout).unwrap().payload.unwrap(), None);
+
+        // Jump +704 frames past expected (2048 + 352 = 2400 -> 3104) with splice=false.
+        assert!(worker.submit_mixed(0, &[1000; AU_SAMPLES], mk(3104), mix(AU_SAMPLES, epoch), Some(1)).unwrap());
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), EncoderReset::None);
+        let post_gap = worker.output.recv_timeout(timeout).unwrap();
+        assert_eq!(post_gap.payload.unwrap().unwrap(), samples([0, 500, 1000]));
+        assert!(post_gap.timing.unwrap().media_fade.is_some());
     }
 }

@@ -32,8 +32,12 @@ class Iap2InCallService : InCallService() {
 
     override fun onBind(intent: Intent): IBinder? = super.onBind(intent)?.also {
         active?.takeIf { it !== this }?.dtmf?.clear()
-        active = this
-        reports.value = null
+        val now = millis()
+        io.github.cockpit.carui.CarCallPopup.publishCallState(changedAtMillis = now) {
+            active = this
+            dtmfCallScope = Iap2DtmfCallScope(now)
+            reports.value = null
+        }
         confirmedIdleAt = null
     }
 
@@ -79,24 +83,34 @@ class Iap2InCallService : InCallService() {
     }
 
     private fun clear() {
-        dtmfCallScope = Iap2DtmfCallScope(millis())
-        dtmf.clear()
-        if (active === this) {
-            active = null
-            reports.value = null
+        val now = millis()
+        io.github.cockpit.carui.CarCallPopup.publishCallState(changedAtMillis = now) {
+            dtmfCallScope = Iap2DtmfCallScope(now)
+            if (active === this) {
+                active = null
+                reports.value = null
+            }
         }
+        dtmf.clear()
         entries.forEach { (call, entry) -> call.unregisterCallback(entry.callback) }
         entries.clear()
     }
 
     private fun publish(callChanged: Boolean = false) {
-        if (callChanged) dtmfCallScope = Iap2DtmfCallScope(millis())
-        dtmf.discardInvalid()
-        if (active === this) {
+        val now = millis()
+        val isActive = active === this
+        val next = if (isActive) {
             if (entries.isNotEmpty()) confirmedIdleAt = null
-            reports.value = entries.mapNotNull { (call, entry) -> call.report(entry.id) }
+            entries.mapNotNull { (call, entry) -> call.report(entry.id) }
                 .takeIf { it.size == entries.size }
+        } else null
+        if (callChanged || (isActive && reports.value != next)) {
+            io.github.cockpit.carui.CarCallPopup.publishCallState(changedAtMillis = now) {
+                if (callChanged) dtmfCallScope = Iap2DtmfCallScope(now)
+                if (active === this) reports.value = next
+            }
         }
+        dtmf.discardInvalid()
     }
 
     private fun Call.report(id: String): Iap2CallReport? {
@@ -212,6 +226,8 @@ class Iap2InCallService : InCallService() {
                 getSystemService(TelephonyManager::class.java)?.isEmergencyNumber(number)
             } != false
 
+    internal enum class DispatchOutcome { QUEUED, BUSY, DROPPED, FALLBACK }
+
     companion object {
         private val handler by lazy { Handler(Looper.getMainLooper()) }
         private val pending = AtomicBoolean()
@@ -241,27 +257,77 @@ class Iap2InCallService : InCallService() {
             manageOngoingCalls = hasManageOngoingCallsPermission(context),
         )
 
-        internal fun dispatch(context: Context, command: Iap2CallCommand, current: () -> Boolean) {
+        internal fun dispatch(
+            context: Context,
+            command: Iap2CallCommand,
+            current: () -> Boolean,
+            startedAtMillis: Long? = null,
+        ): DispatchOutcome {
             val service = active
             val expected = reports.value
-            val received = millis()
-            if (command !is Iap2CallCommand.Dial && (service == null || expected.isNullOrEmpty())) return
-            if (!pending.compareAndSet(false, true)) return
+            val now = millis()
+            val effectiveStart = startedAtMillis ?: now
+            val cmdName = command::class.simpleName ?: "Unknown"
+            if (now - effectiveStart !in 0L until 1_000L) {
+                io.github.cockpit.session.CockpitRepo.log("CALL-CONTROL: inCall drop cmd=$cmdName reason=expired")
+                return DispatchOutcome.DROPPED
+            }
+            val checkScope = startedAtMillis != null && when (command) {
+                is Iap2CallCommand.Accept -> command.id == null
+                is Iap2CallCommand.End -> command.id == null
+                is Iap2CallCommand.Hold -> command.id == null
+                is Iap2CallCommand.Mute, Iap2CallCommand.Swap -> true
+                is Iap2CallCommand.Dial, is Iap2CallCommand.Dtmf -> false
+            }
+            if (checkScope && service != null && !service.dtmfCallScope.accepts(effectiveStart, now)) {
+                io.github.cockpit.session.CockpitRepo.log("CALL-CONTROL: inCall drop cmd=$cmdName reason=call-changed-after-ingress")
+                return DispatchOutcome.DROPPED
+            }
+            if (command !is Iap2CallCommand.Dial && (service == null || expected.isNullOrEmpty())) {
+                io.github.cockpit.session.CockpitRepo.log(
+                    "CALL-CONTROL: inCall skip cmd=$cmdName reason=${if (service == null) "service-unbound" else "no-call-reports"}",
+                )
+                return DispatchOutcome.FALLBACK
+            }
+            if (!access(context).allows(command)) {
+                io.github.cockpit.session.CockpitRepo.log("CALL-CONTROL: inCall skip cmd=$cmdName reason=permission-denied")
+                return DispatchOutcome.FALLBACK
+            }
+            if (!pending.compareAndSet(false, true)) {
+                io.github.cockpit.session.CockpitRepo.log("CALL-CONTROL: inCall busy cmd=$cmdName")
+                return DispatchOutcome.BUSY
+            }
             if (!handler.post {
-                fun mayApply() = millis() - received < 1_000 && active === service && reports.value == expected && current()
+                fun mayApply(): Boolean {
+                    val currentNow = millis()
+                    val fresh = currentNow - effectiveStart in 0L until 1_000L
+                    val scopeOk = !checkScope || service == null || service.dtmfCallScope.accepts(effectiveStart, currentNow)
+                    return fresh && scopeOk && active === service && reports.value == expected && current()
+                }
                 try {
                     runCatching {
                         if (mayApply() && access(context).allows(command) && mayApply()) {
-                            if (command is Iap2CallCommand.Dial) dial(context, command.number, ::mayApply)
-                            else service?.perform(command, ::mayApply)
+                            val applied = if (command is Iap2CallCommand.Dial) {
+                                dial(context, command.number, ::mayApply)
+                            } else {
+                                service?.perform(command, ::mayApply) == true
+                            }
+                            io.github.cockpit.session.CockpitRepo.log("CALL-CONTROL: inCall exec cmd=$cmdName applied=$applied")
+                        } else {
+                            io.github.cockpit.session.CockpitRepo.log("CALL-CONTROL: inCall drop-async cmd=$cmdName reason=stale-or-denied")
                         }
+                    }.onFailure {
+                        io.github.cockpit.session.CockpitRepo.log("CALL-CONTROL: inCall error cmd=$cmdName ${it.javaClass.simpleName}")
                     }
                 } finally {
                     pending.set(false)
                 }
             }) {
                 pending.set(false)
+                io.github.cockpit.session.CockpitRepo.log("CALL-CONTROL: inCall skip cmd=$cmdName reason=handler-post-failed")
+                return DispatchOutcome.FALLBACK
             }
+            return DispatchOutcome.QUEUED
         }
 
         internal fun dispatchDtmf(context: Context, command: Iap2CallCommand.Dtmf, startedAtMillis: Long,

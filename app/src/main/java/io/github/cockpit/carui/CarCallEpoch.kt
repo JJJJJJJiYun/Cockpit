@@ -6,10 +6,12 @@ internal class CarCallEpoch(initialState: Int) {
     @Volatile var current: Any = Any()
         private set
 
-    @Synchronized fun update(next: Int) {
-        if (state != next) {
+    @Synchronized fun update(next: Int, publish: (() -> Unit) -> Unit = { it() }): Boolean {
+        if (state == next) return false
+        publish {
             state = next
             current = Any()
         }
+        return true
     }
 }

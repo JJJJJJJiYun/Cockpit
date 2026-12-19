@@ -349,7 +349,12 @@ pub struct AudioOut {
     resume_trace: Option<AudioResumeTrace>,
     media_recovery_fade: Option<MediaRecoveryFade>,
     pub(crate) scheduled_main_clock: bool,
+    pub(crate) feedback_resync_enabled: bool,
     nbt_synced_generation: Option<u64>,
+    last_feedback_resync_sample_ns: u64,
+    last_feedback_resync_at: Option<Instant>,
+    feedback_resync_pending: bool,
+    feedback_resync_anchor_ts: Option<u32>,
     pub(crate) realtime_flush_enabled: bool,
     pub(crate) main_playback_generation: Option<u64>,
     pub(crate) main_media_epoch: u64,
@@ -444,7 +449,12 @@ impl AudioOut {
             resume_trace: None,
             media_recovery_fade: None,
             scheduled_main_clock: false,
+            feedback_resync_enabled: false,
             nbt_synced_generation: None,
+            last_feedback_resync_sample_ns: 0,
+            last_feedback_resync_at: None,
+            feedback_resync_pending: false,
+            feedback_resync_anchor_ts: None,
             realtime_flush_enabled: false,
             main_playback_generation: None,
             main_media_epoch: 0,
@@ -708,7 +718,7 @@ impl AudioOut {
 
     pub(crate) fn enable_nbt_media_resume(&mut self) {
         self.nbt_synced_generation = self.rtp_ownership().map(|state| {
-            if !state.owned && state.lost_at.is_some() { state.losses.wrapping_sub(1) } else { state.losses }
+            if !state.owned { state.losses.wrapping_sub(1) } else { state.losses }
         });
     }
 
@@ -1071,9 +1081,55 @@ impl AudioOut {
         self.uses_realtime_pcm() || self.uses_realtime_aac_worker()
     }
 
+    fn resync_realtime_audio_from_feedback(&mut self, rtp_generation: Option<u64>, batch_frames: u32) {
+        let is_aac = self.uses_realtime_aac_worker();
+        if batch_frames == 0 || !self.feedback_resync_enabled || (!self.uses_realtime_pcm() && !is_aac) || !self.owns_audio() { return; }
+        let Some(generation) = rtp_generation else { return; };
+        if self.last_feedback_resync_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) { return; }
+        let Some(reading) = self.rtp_position.as_ref().and_then(|(pos, _)| pos.receiver_reading(generation)) else { return; };
+        if reading.mono_ns <= self.last_feedback_resync_sample_ns { return; }
+        let now_ns = crate::timing::monotonic_nanos();
+        let age_ns = now_ns.saturating_sub(reading.mono_ns);
+        if age_ns > 2_000_000_000 { return; }
+        let elapsed_frames = (age_ns as u128 * u128::from(self.sample_rate) / 1_000_000_000) as u32;
+        let receiver_now = reading.sample.wrapping_add(elapsed_frames);
+        let current_ts = if is_aac { self.aac_input_ts } else { self.ts };
+        // Compare receiver_now against the live playback slot at the tail of a catch-up recovery batch
+        // so valid multi-block AAC/PCM recovery frames are never misclassified as clock lag.
+        let recovery_frames = batch_frames.saturating_sub(SAMPLES_PER_PACKET as u32);
+        let live_slot_ts = current_ts.wrapping_add(recovery_frames);
+        let ahead = live_slot_ts.wrapping_sub(receiver_now) as i32;
+        let lag_threshold = -(self.sample_rate as i32 / 10);
+        if ahead >= lag_threshold { return; }
+        let live_target_ts = receiver_now.wrapping_add(self.sample_rate / 2);
+        let batch_offset = recovery_frames.min(self.sample_rate / 4);
+        let target_ts = live_target_ts.wrapping_sub(batch_offset);
+        if is_aac {
+            self.aac_input_ts = target_ts;
+            self.media_timestamp_floor = Some(target_ts);
+            self.feedback_resync_anchor_ts = Some(target_ts);
+        } else {
+            self.ts = target_ts;
+        }
+        self.marker_pending = true;
+        if self.nbt_synced_generation.is_some() {
+            self.nbt_synced_generation = Some(generation.wrapping_sub(1));
+        } else {
+            self.feedback_resync_pending = true;
+        }
+        self.last_feedback_resync_sample_ns = reading.mono_ns;
+        self.last_feedback_resync_at = Some(Instant::now());
+        crate::emit_log(&format!(
+            "AUDIO-RESYNC: receiver sampleTime ahead of RTP type={} (ahead={ahead} frames, recovery={recovery_frames}, receiver_now={receiver_now}); jumping ts {current_ts} -> {target_ts}",
+            self.pt
+        ));
+    }
+
     pub(crate) async fn send_main_tick_with_recovery(&mut self, frames: &[i16], generation: Option<u64>,
         recover_until: Option<Instant>, due: Instant, rtp_generation: Option<u64>,
         mix: Option<MainAudioMix<'_>>) -> std::io::Result<()> {
+        let batch_frames = (frames.len() / CHANNELS) as u32;
+        self.resync_realtime_audio_from_feedback(rtp_generation, batch_frames);
         // The mixer has already advanced missed slots. Each frame presented here
         // consumes source time even if the grant is lost before the UDP syscall or
         // AAC admission. For AAC the wire clock follows the actual encoded AU.
@@ -1473,13 +1529,16 @@ impl AudioOut {
                 }
                 let mut flush = None;
                 let mut flush_resync = false;
+                let mut feedback_resync_anchor = false;
                 if let Some(timing) = output.timing {
                     let now = Instant::now();
                     if timing.deadline().is_some_and(|deadline| now >= deadline) {
                         self.retire_aac_output(timing, generation);
                         continue;
                     }
-                    if self.realtime_flush_enabled &&
+                    feedback_resync_anchor = self.feedback_resync_anchor_ts
+                        .is_some_and(|anchor| (timing.ts.wrapping_sub(anchor) as i32) >= 0);
+                    if self.realtime_flush_enabled && !feedback_resync_anchor &&
                         timing.playback_generation == self.main_playback_generation &&
                         prepared_generation.and_then(|generation| self.rtp_position.as_ref()?.0.read(generation))
                             .is_some_and(|last| crate::realtime_flush::severe_gap(
@@ -1497,7 +1556,9 @@ impl AudioOut {
                     if timing.ts != self.ts || flush_resync {
                         self.ts = timing.ts;
                         self.marker_pending = true;
-                        if self.pt == 102 {
+                        let will_immediate_sync = self.feedback_resync_pending ||
+                            self.nbt_synced_generation.zip(prepared_generation).is_some_and(|(synced, current)| synced != current);
+                        if self.pt == 102 && !will_immediate_sync {
                             let nanos = timing.schedule.map_or_else(crate::timing::monotonic_nanos, |schedule| schedule.nanos);
                             let _ = self.send_sync_with_frames(self.ts, nanos, self.samples_per_packet() as u32, prepared_generation).await;
                         }
@@ -1535,6 +1596,7 @@ impl AudioOut {
                 }
                 if !written? { return Ok(false); }
                 if packets != self.packets {
+                    if feedback_resync_anchor { self.feedback_resync_anchor_ts = None; }
                     if flush_resync { self.realtime_flush_resync = None; }
                     self.realtime_flush_cut = flush;
                     if let Some(timing) = output.timing {
@@ -1664,9 +1726,11 @@ impl AudioOut {
             return Ok(true);
         }
         let nbt_resume = self.nbt_synced_generation.zip(rtp_generation).is_some_and(|(synced, current)| synced != current);
+        let feedback_resync = self.feedback_resync_pending;
+        let immediate_sync = nbt_resume || feedback_resync;
         let mut header = [0u8; RTP_HEADER_LEN];
         header[0] = 0x80;
-        header[1] = (self.pt & 0x7f) | if self.marker_pending || nbt_resume { 0x80 } else { 0 };
+        header[1] = (self.pt & 0x7f) | if self.marker_pending || immediate_sync { 0x80 } else { 0 };
         header[2..4].copy_from_slice(&self.seq.to_be_bytes());
         header[4..8].copy_from_slice(&self.ts.to_be_bytes());
         let rtp = RtpHeader { marker: header[1] & 0x80 != 0, seq: self.seq, rtp_ts: self.ts };
@@ -1696,7 +1760,7 @@ impl AudioOut {
             // The mixer or encoder may have met the deadline before waiting on ownership
             // or sealing RTP. Expiration here must not consume a sequence or AEAD nonce.
             if deadline.is_some_and(|at| Instant::now() >= at) { return Ok(false); }
-            if nbt_resume {
+            if immediate_sync {
                 // Use the first current PCM packet or encoded AU as the new anchor.
                 // The grant stays locked through both datagrams, so a stale packet
                 // cannot announce a new anchor after another take or return.
@@ -1742,6 +1806,9 @@ impl AudioOut {
         }
         if sent.as_ref().is_ok_and(|bytes| *bytes == wire.len()) {
             self.record_media_rtp(rtp_generation, rtp.rtp_ts);
+            if feedback_resync && resume_sync.as_ref().is_none_or(|result| result.is_ok()) {
+                self.feedback_resync_pending = false;
+            }
             if nbt_resume && resume_sync.as_ref().is_none_or(|result| result.is_ok()) {
                 self.nbt_synced_generation = rtp_generation;
                 crate::emit_log(&format!("AUDIO-RESUME: NBT retained={:?} type={} generation={rtp_generation:?} rate={} rtp={} sync={}",
@@ -3975,5 +4042,157 @@ mod ownership_tests {
         assert_eq!(received,payload.len()+12+16+8);
         assert_eq!(audio.payload_bytes_sent(),32);
         assert_eq!(audio.packets_sent(),1);
+    }
+
+    #[tokio::test]
+    async fn feedback_resync_jumps_when_receiver_leads_and_respects_cooldown() {
+        let (mut sender, peer, control, _owner, _gate) = nbt_media(48_000, 100).await;
+        let source = sender.feedback_source().expect("feedback source");
+        let mut trace = crate::audio_diagnostics::FeedbackTrace::default();
+        let feed = |trace: &mut crate::audio_diagnostics::FeedbackTrace, cseq: i32, sample: i64| {
+            let before = source.snapshot(0);
+            let after = source.snapshot(0);
+            trace.set_observation_snapshots(Some(before), Some(after));
+            let row = crate::bplist::Value::dict(vec![
+                ("type", crate::bplist::Value::int(100)),
+                ("streamConnectionID", crate::bplist::Value::int(23)),
+                ("sampleTime", crate::bplist::Value::int(sample)),
+                ("sr", crate::bplist::Value::int(48_000)),
+            ]);
+            let body = crate::bplist::encode(&crate::bplist::Value::dict(vec![
+                ("streams", crate::bplist::Value::array(vec![row])),
+            ]));
+            trace.observe(9, Some(cseq), &body);
+        };
+        let pcm = [1i16; SAMPLES_PER_PACKET * CHANNELS];
+        // Disabled by default (non-BMW profiles): receiver lead must NOT jump.
+        feed(&mut trace, 1, 100_000);
+        sender.send_main_tick(&pcm, Some(0), None, Instant::now(), Some(0)).await.unwrap();
+        let gated = receive(&peer).await;
+        assert_eq!(u32::from_be_bytes(gated[4..8].try_into().unwrap()), 0);
+
+        sender.feedback_resync_enabled = true;
+        // Receiver only 20ms ahead (<100ms threshold): no jump.
+        feed(&mut trace, 2, 1_312);
+        sender.send_main_tick(&pcm, Some(0), None, Instant::now(), Some(0)).await.unwrap();
+        let first = receive(&peer).await;
+        assert_eq!(u32::from_be_bytes(first[4..8].try_into().unwrap()), SAMPLES_PER_PACKET as u32);
+        // Receiver 200ms ahead (>100ms threshold): jumps to receiver_now + 500ms and sends immediate SYNC.
+        feed(&mut trace, 3, 100_000);
+        sender.send_main_tick(&pcm, Some(0), None, Instant::now(), Some(0)).await.unwrap();
+        let jumped = receive(&peer).await;
+        let sync = receive(&control).await;
+        let jumped_ts = u32::from_be_bytes(jumped[4..8].try_into().unwrap());
+        assert_eq!(jumped[1] & 0x80, 0x80);
+        assert!(jumped_ts >= 124_000 && jumped_ts < 140_000, "unexpected jumped_ts={jumped_ts}");
+        assert_eq!(sync[1], 0xd4);
+        assert_eq!(&sync[4..8], &jumped_ts.to_be_bytes());
+        // Within 3s cooldown: another receiver lead does NOT trigger a second jump.
+        feed(&mut trace, 4, 500_000);
+        sender.send_main_tick(&pcm, Some(0), None, Instant::now(), Some(0)).await.unwrap();
+        let next = receive(&peer).await;
+        let next_ts = u32::from_be_bytes(next[4..8].try_into().unwrap());
+        assert_eq!(next_ts, jumped_ts.wrapping_add(SAMPLES_PER_PACKET as u32));
+    }
+
+    #[tokio::test]
+    async fn feedback_resync_does_not_misfire_on_aac_recovery_batch_and_jumps_on_true_lag() {
+        let (mut sender, peer, control, _owner, _gate) = nbt_media(48_000, 102).await;
+        sender.feedback_resync_enabled = true;
+        sender.realtime_flush_enabled = true;
+        sender.main_playback_generation = Some(1);
+        let source = sender.feedback_source().expect("feedback source");
+        let mut trace = crate::audio_diagnostics::FeedbackTrace::default();
+        let feed = |trace: &mut crate::audio_diagnostics::FeedbackTrace, cseq: i32, sample: i64| {
+            let before = source.snapshot(0);
+            let after = source.snapshot(0);
+            trace.set_observation_snapshots(Some(before), Some(after));
+            let row = crate::bplist::Value::dict(vec![
+                ("type", crate::bplist::Value::int(102)),
+                ("streamConnectionID", crate::bplist::Value::int(23)),
+                ("sampleTime", crate::bplist::Value::int(sample)),
+                ("sr", crate::bplist::Value::int(48_000)),
+            ]);
+            let body = crate::bplist::encode(&crate::bplist::Value::dict(vec![
+                ("streams", crate::bplist::Value::array(vec![row])),
+            ]));
+            trace.observe(9, Some(cseq), &body);
+        };
+        // Simulate a 155ms ColorOS stall recovery batch: 21 recovered blocks + 1 live block (22 * 352 = 7744 frames).
+        // Batch starts at ts=0 while receiver is at 7392 frames (aligned with live slot 21 * 352 = 7392).
+        // Old logic compared start ts=0 vs receiver=7392 (-154ms < -100ms) and misfired a +500ms jump.
+        let recovery_batch = vec![1i16; 22 * SAMPLES_PER_PACKET * CHANNELS];
+        feed(&mut trace, 1, (21 * SAMPLES_PER_PACKET) as i64);
+        sender.send_main_tick(&recovery_batch, Some(0), None, Instant::now(), Some(0)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sender.packets_sent() == 0 {
+                sender.send_main_tick(&[], Some(0), None, Instant::now(), Some(0)).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let first = receive(&peer).await;
+        let first_ts = u32::from_be_bytes(first[4..8].try_into().unwrap());
+        assert_eq!(first_ts, 0, "valid AAC catch-up batch must not be misclassified as clock lag");
+        assert!(sender.last_feedback_resync_at.is_none());
+
+        // Drain the rest of the encoded recovery AUs.
+        for _ in 0..16 {
+            sender.send_main_tick(&[], Some(0), None, Instant::now(), Some(0)).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        while tokio::time::timeout(Duration::from_millis(20), peer.recv(&mut [0u8; 4096])).await.is_ok() {}
+        while tokio::time::timeout(Duration::from_millis(20), control.recv(&mut [0u8; 64])).await.is_ok() {}
+
+        // Now receiver truly leads live playback slot by exactly 200ms (9_600 frames at 48kHz):
+        // live_slot_ts = aac_input_ts + 3 * 352; set receiver_sample = live_slot_ts + 9_600.
+        let live_block = vec![2i16; 4 * SAMPLES_PER_PACKET * CHANNELS];
+        let live_slot_ts = sender.aac_input_ts.wrapping_add((3 * SAMPLES_PER_PACKET) as u32);
+        let true_receiver = i64::from(live_slot_ts.wrapping_add(9_600));
+        feed(&mut trace, 2, true_receiver);
+        let before_jump_packets = sender.packets_sent();
+        // Force the first resync AU to expire right before UDP write (returning Ok(false) with packets unchanged)
+        // so we prove feedback_resync_anchor_ts survives a failed write and still guards the next AU against severe_gap FLUSH.
+        let expire_first = Instant::now() + Duration::from_millis(200);
+        sender.send_main_tick(&live_block, Some(0), Some(expire_first), Instant::now(), Some(0)).await.unwrap();
+        let anchor_before_write = sender.feedback_resync_anchor_ts.expect("resync anchor must stay armed before write");
+        assert!(anchor_before_write > live_slot_ts + 20_000, "unexpected anchor={anchor_before_write}");
+        let first_expired = Arc::new(AtomicBool::new(false));
+        let fail_flag = first_expired.clone();
+        sender.before_rtp_write = Some(Box::new(move || {
+            std::thread::sleep(Duration::from_millis(220));
+            fail_flag.store(true, Ordering::Release);
+        }));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !first_expired.load(Ordering::Acquire) {
+                sender.send_main_tick(&[], Some(0), None, Instant::now(), Some(0)).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        // First AU failed before UDP write: packets unchanged and anchor MUST still be armed.
+        assert_eq!(sender.packets_sent(), before_jump_packets);
+        assert_eq!(sender.feedback_resync_anchor_ts, Some(anchor_before_write));
+        // Now feed the next AU without short expiration; it writes cleanly and clears the anchor without FLUSH.
+        let extra_block = vec![3i16; 4 * SAMPLES_PER_PACKET * CHANNELS];
+        sender.send_main_tick(&extra_block, Some(0), None, Instant::now(), Some(0)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sender.packets_sent() == before_jump_packets {
+                sender.send_main_tick(&[], Some(0), None, Instant::now(), Some(0)).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let jumped = receive(&peer).await;
+        let sync = receive(&control).await;
+        let jumped_ts = u32::from_be_bytes(jumped[4..8].try_into().unwrap());
+        assert_eq!(jumped[1] & 0x80, 0x80);
+        assert!(jumped_ts >= anchor_before_write && jumped_ts < anchor_before_write + 16_000,
+            "unexpected AAC jumped_ts={jumped_ts} anchor={anchor_before_write}");
+        assert_eq!(sync[1], 0xd4);
+        assert_eq!(&sync[4..8], &jumped_ts.to_be_bytes());
+        // Anchor is cleared once the resynced AU is actually written on UDP.
+        assert!(sender.feedback_resync_anchor_ts.is_none());
+        // No duplicate SYNC datagram emitted before send_payload_checked.
+        assert!(tokio::time::timeout(Duration::from_millis(20), control.recv(&mut [0u8; 64])).await.is_err());
+        // Intentional resync jump must not raise a severe_gap realtime FLUSH cut.
+        assert!(sender.take_realtime_flush(Some(1)).is_none());
     }
 }

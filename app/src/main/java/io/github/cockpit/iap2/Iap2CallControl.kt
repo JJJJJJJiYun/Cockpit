@@ -31,7 +31,7 @@ internal sealed interface Iap2CallCommand {
                 } }) return null
             val action = fields[0]?.singleOrNull()?.toInt() ?: return null
             val target = fields[1]?.let { value ->
-                value.iap2String()?.takeIf { it.isNotEmpty() } ?: return null
+                value.iap2String()?.takeIf { it.isNotBlank() } ?: return null
             }
             if (id == 0x4161) return DTMF_DIGITS.getOrNull(action)?.let { Dtmf(target, it) }
             if (action !in 0..1) return null

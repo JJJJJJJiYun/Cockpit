@@ -540,8 +540,11 @@ async fn negotiate_connection(
     let cluster = crate::cluster_screen::Offer::prepare(&info, shared_secret.is_some(), p.mbux_screen_bootstrap,
         bmw_mgu);
     let local_focus = p.carwith_display.is_none() && !p.mbux_screen_bootstrap && !p.desktop_receiver;
+    // Enable receiver /feedback sampleTime collection on BMW ID8.5 without turning on
+    // debug-only AAC self-check decoding or experimental realtime RTSP FLUSH.
+    let stats_collection = p.request_receiver_stats || (p.head_unit_profile == "bmw_id85" && !effective_desktop(p, &info));
     let (root, session_info, hevc_proposed, buffered_offered) = setup_and_read_info(
-        &channel, &p.device_id, &p.device_name, timing.port, shared_secret.is_some(), info, p.mbux_screen_bootstrap, p.id9_screen_bootstrap, mbux_media_compat, p.bmw_capabilities, prefer_hevc, propose_buffered, Some(&mut *cleanup), p.wifi_mac_address.as_deref(), cluster, p.request_receiver_stats, bmw_mgu && !p.desktop_receiver, local_focus).await?;
+        &channel, &p.device_id, &p.device_name, timing.port, shared_secret.is_some(), info, p.mbux_screen_bootstrap, p.id9_screen_bootstrap, mbux_media_compat, p.bmw_capabilities, prefer_hevc, propose_buffered, Some(&mut *cleanup), p.wifi_mac_address.as_deref(), cluster, stats_collection, bmw_mgu && !p.desktop_receiver, local_focus).await?;
     let same_connection = early_connection == channel.trace_id();
     session_info.bind_main_media_latency_source(&channel, early_connection);
     let auxiliary_info = session_info.audio_capabilities(same_connection);
@@ -6902,8 +6905,9 @@ pub(crate) async fn negotiate_realtime_audio(
         emit_log(&format!("AUDIO-RTCP: RTSP#{} type={} streamConnectionID={conn_id} SETUP advertisedControlPort={port}", channel.trace_id(), codec.stream_type()));
     }
     emit_log(&format!("AUDIO: SETUP {codec:?} {}Hz stereo SPF{} desktop={desktop} latencyMs={latency_ms}", codec.rate(), codec.spf()));
-    // The BMW box uses its session URI for both sides of a stream replacement.
-    let use_session_uri = replacing && uses_bmw_box_aac_restart(p, desktop);
+    // The BMW box uses its session URI for type 102 initial SETUP and stream replacement.
+    let use_session_uri = (replacing && uses_bmw_box_aac_restart(p, desktop))
+        || (codec.stream_type() == 102 && !desktop && p.head_unit_profile == "bmw_id85");
     let legacy_uri;
     let audio_uri = match channel.absolute_session_uri().filter(|_| use_session_uri) {
         Some(uri) => uri,
@@ -7079,9 +7083,11 @@ pub(crate) async fn negotiate_realtime_audio(
         out.scheduled_main_clock = p.head_unit_profile == "bmw_id85";
         out.realtime_flush_enabled = out.scheduled_main_clock && !p.desktop_receiver &&
             p.request_receiver_stats && codec.stream_type() == 102;
-        if p.head_unit_profile == "bmw_id6" && !desktop && crate::nbt::matches(info) {
+        if !desktop && ((p.head_unit_profile == "bmw_id6" && crate::nbt::matches(info))
+            || p.head_unit_profile == "bmw_id85") {
             out.enable_nbt_media_resume();
         }
+        out.feedback_resync_enabled = !desktop && p.head_unit_profile == "bmw_id85";
         if p.head_unit_profile == "bmw_id9" {
             out.observe_id9_resume(channel.audio_unborrow_generation.clone());
         }
@@ -7577,6 +7583,11 @@ fn spawn_event_dispatcher(
                     if owned {
                         if let Some(url) = crate::receiver_ui::destination(&command) {
                             crate::emit_receiver_ui(cmd_type, serde_json::json!({"url": url}));
+                            if url == "mobilephone:" {
+                                let _ = key_tx.send(crate::media_key::QueuedKey::from(
+                                    crate::consumer_hid::CARWITH_PHONE_HOOK,
+                                ));
+                            }
                         }
                     }
                     mode_feedback.schedule(ModeFeedback::RequestUi(msg.received_at));
