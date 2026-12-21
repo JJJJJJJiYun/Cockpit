@@ -46,7 +46,16 @@ class AutomaticConnectionPolicyTest {
         assertEquals(AutomaticConnectionPolicy.Standby.LISTENING, AutomaticConnectionPolicy.standby(false, false))
         assertEquals(AutomaticConnectionPolicy.Standby.MANUAL_PAUSE, AutomaticConnectionPolicy.standby(true, false))
         assertEquals(AutomaticConnectionPolicy.Standby.MANUAL_PAUSE, AutomaticConnectionPolicy.standby(true, true))
+        assertEquals(AutomaticConnectionPolicy.Standby.MANUAL_PAUSE, AutomaticConnectionPolicy.standby(true, true, quietHours = true))
+        assertEquals(AutomaticConnectionPolicy.Standby.QUIET_HOURS, AutomaticConnectionPolicy.standby(false, false, quietHours = true))
+        assertEquals(AutomaticConnectionPolicy.Standby.QUIET_HOURS, AutomaticConnectionPolicy.standby(false, true, quietHours = true))
         assertEquals(AutomaticConnectionPolicy.Standby.COOLDOWN, AutomaticConnectionPolicy.standby(false, true))
+
+        assertFalse(AutomaticConnectionPolicy.acceptsStandbyAction(
+            enabled = true, sessionActive = false,
+            shown = AutomaticConnectionPolicy.Standby.QUIET_HOURS,
+            current = AutomaticConnectionPolicy.Standby.QUIET_HOURS,
+        ))
 
         assertTrue(AutomaticConnectionPolicy.acceptsStandbyAction(
             enabled = true, sessionActive = false,

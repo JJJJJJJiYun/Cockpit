@@ -185,7 +185,7 @@ object CarCompanionWake {
             val presence = CockpitRepo.companionPresence()
             val associations = cdm.myAssociations
             val suspended = SettingsStore.autoConnect && !CockpitRepo.hasCurrentSession &&
-                SettingsStore.standbyPaused
+                CockpitRepo.isStandbySuspendedNow()
             val observe = SettingsStore.autoConnect && !suspended
             if (presence != null && (!presence.address.equals(target, ignoreCase = true) || !observe ||
                     associations.none { info -> info.deviceMacAddress?.toString()?.let { presence.matches(info.id, it) } == true })) {

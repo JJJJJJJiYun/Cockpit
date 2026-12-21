@@ -15,6 +15,7 @@ import io.github.cockpit.settings.SettingsStore
 class AutomaticConnectionResume : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val result = goAsync()
+        io.github.cockpit.settings.SettingsRevision.bump()
         CockpitRepo.startAutomaticListening(context).invokeOnCompletion { result.finish() }
     }
 

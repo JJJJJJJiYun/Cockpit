@@ -296,17 +296,32 @@ private fun HeroHeadline(
     linkAlert: String?,
 ) {
     val context = LocalContext.current
+    val settingsRev = io.github.cockpit.settings.SettingsRevision.value
+    var quietTick by remember { mutableLongStateOf(0L) }
     val pauseRemaining = io.github.cockpit.session.CockpitRepo.automaticPauseRemaining
-    val manuallyPaused = autoConnectEnabled && remember(io.github.cockpit.settings.SettingsRevision.value) {
+    val manuallyPaused = autoConnectEnabled && remember(settingsRev) {
         io.github.cockpit.settings.SettingsStore.standbyPaused
     }
-    val paused = autoConnectEnabled && (pauseRemaining > 0 || manuallyPaused)
+    val quietNow = remember(settingsRev, quietTick) { java.time.ZonedDateTime.now() }
+    val quietState = remember(settingsRev, quietTick) {
+        io.github.cockpit.session.CockpitRepo.quietHoursState(quietNow)
+    }
+    val quietActive = autoConnectEnabled && !manuallyPaused && quietState.active
+    LaunchedEffect(link is LinkState.Idle, autoConnectEnabled, quietState.nextTransitionEpochMillis) {
+        if (link !is LinkState.Idle || !autoConnectEnabled) return@LaunchedEffect
+        val nextMs = quietState.nextTransitionEpochMillis ?: return@LaunchedEffect
+        val waitMs = maxOf(1_000L, nextMs - System.currentTimeMillis() + 300L)
+        delay(waitMs)
+        quietTick += 1L
+    }
+    val paused = autoConnectEnabled && (pauseRemaining > 0 || manuallyPaused || quietActive)
 
     when (link) {
         is LinkState.Idle -> {
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
-                    text = if (paused) stringResource(R.string.phone_auto_connect_paused)
+                    text = if (quietActive) stringResource(R.string.phone_quiet_hours_home_title)
+                    else if (paused) stringResource(R.string.phone_auto_connect_paused)
                     else if (autoConnectEnabled) stringResource(R.string.phone_waiting_for_your_car)
                     else stringResource(R.string.phone_manual_connection),
                     style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
@@ -314,10 +329,20 @@ private fun HeroHeadline(
                 )
                 Text(
                     text = idleHint
-                        ?: if (pauseRemaining > 0 && autoConnectEnabled) {
-                            stringResource(R.string.phone_auto_connect_pause_remaining, (pauseRemaining + 59_999) / 60_000)
-                        } else if (manuallyPaused) {
+                        ?: if (manuallyPaused) {
                             stringResource(R.string.notification_standby_paused)
+                        } else if (quietActive) {
+                            val until = quietState.activeUntilLocal
+                            if (until != null) {
+                                val label = io.github.cockpit.session.QuietHoursPolicy.formatUntil(
+                                    until, quietNow, stringResource(R.string.phone_quiet_hours_tomorrow),
+                                )
+                                stringResource(R.string.phone_quiet_hours_home_hint_until, label)
+                            } else {
+                                stringResource(R.string.phone_quiet_hours_home_hint)
+                            }
+                        } else if (pauseRemaining > 0 && autoConnectEnabled) {
+                            stringResource(R.string.phone_auto_connect_pause_remaining, (pauseRemaining + 59_999) / 60_000)
                         } else if (autoConnectEnabled) {
                             stringResource(R.string.phone_automatic_listening_hint)
                         } else {

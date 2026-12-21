@@ -7,6 +7,8 @@
     <string name="notification_pause">Pause listening</string>
     <string name="notification_resume">Resume listening</string>
     <string name="notification_standby_paused">Listening paused. Resume here or connect manually.</string>
+    <string name="notification_standby_quiet_hours">Quiet hours active. Auto-connect paused; manual connect still works.</string>
+    <string name="notification_standby_quiet_hours_until">Quiet hours active until %1$s. Manual connect still works.</string>
     <string name="notification_resume_blocked">Check Bluetooth, Wi-Fi and auto-connect permissions first.</string>
     <string name="notification_listen">Listening for a vehicle to connect</string>
     <string name="notification_allow_discoverability">Open Cockpit to allow Bluetooth discovery</string>

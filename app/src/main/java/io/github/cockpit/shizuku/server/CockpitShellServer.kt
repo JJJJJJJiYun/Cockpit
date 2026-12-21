@@ -24,6 +24,8 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.channels.FileLock
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.system.exitProcess
 
@@ -307,24 +309,66 @@ internal class ReattachWatcherGate {
 }
 
 /**
+ * 宿主身份核验四态结果（支持 JVM 单元测试）：
+ * - [SameApk]：包名、UID、用户与 APK 路径均完全一致；
+ * - [UpgradedApk]：包名、UID、用户完全一致（Android 包管理器已保证同签名证书），仅 APK 路径因覆盖升级变化；
+ * - [Missing]：包查询返回空（卸载或覆盖安装瞬间切换窗口）；
+ * - [Invalid]：跨用户 UID 不一致、非固定包名或非法参数，必须立即 fail-closed 退出。
+ */
+internal sealed class HostIdentityCheck {
+    data class SameApk(val identity: VerifiedAppIdentity) : HostIdentityCheck()
+    data class UpgradedApk(val identity: VerifiedAppIdentity) : HostIdentityCheck()
+    data object Missing : HostIdentityCheck()
+    data object Invalid : HostIdentityCheck()
+}
+
+/**
  * 宿主身份核验逻辑（支持 JVM 单元测试）：
- * 拒绝任何跨用户 UID 不一致、非固定宿主包名、缺失或变更 APK 路径的启动/重连/派生请求。
+ * 拒绝任何跨用户 UID 不一致、非固定宿主包名或缺失参数的请求，并精确区分同 APK 与同签名覆盖升级。
  */
 internal object ServerIdentityVerifier {
     const val FIXED_PACKAGE: String = BuildConfig.APPLICATION_ID
+
+    fun classify(
+        requestedUid: Int,
+        resolved: VerifiedAppIdentity?,
+        expectedApkPath: String,
+    ): HostIdentityCheck {
+        if (requestedUid < 0 || expectedApkPath.isBlank()) return HostIdentityCheck.Invalid
+        if (resolved == null) return HostIdentityCheck.Missing
+        if (resolved.packageName != FIXED_PACKAGE) return HostIdentityCheck.Invalid
+        if (resolved.uid != requestedUid) return HostIdentityCheck.Invalid
+        if (resolved.userId != requestedUid / 100_000) return HostIdentityCheck.Invalid
+        if (resolved.sourceDir.isBlank()) return HostIdentityCheck.Invalid
+        return if (resolved.sourceDir == expectedApkPath) {
+            HostIdentityCheck.SameApk(resolved)
+        } else {
+            HostIdentityCheck.UpgradedApk(resolved)
+        }
+    }
 
     fun verify(
         requestedUid: Int,
         resolved: VerifiedAppIdentity?,
         expectedApkPath: String,
-    ): VerifiedAppIdentity? {
-        if (requestedUid < 0 || resolved == null || expectedApkPath.isBlank()) return null
-        if (resolved.packageName != FIXED_PACKAGE) return null
-        if (resolved.uid != requestedUid) return null
-        if (resolved.userId != requestedUid / 100_000) return null
-        if (resolved.sourceDir.isBlank()) return null
-        if (resolved.sourceDir != expectedApkPath) return null
-        return resolved
+    ): VerifiedAppIdentity? =
+        (classify(requestedUid, resolved, expectedApkPath) as? HostIdentityCheck.SameApk)?.identity
+}
+
+/**
+ * 覆盖安装替换目录瞬间的缺失宽限计数器（支持 JVM 单元测试）：
+ * 连续缺失达到阈值才判定宿主已卸载并退出，避免包管理器原子切换瞬间误杀守护进程。
+ */
+internal class MissingIdentityGrace(private val maxConsecutiveMissing: Int = 4) {
+    private var consecutiveMissing = 0
+
+    fun onMissing(): Boolean {
+        consecutiveMissing += 1
+        return consecutiveMissing >= maxConsecutiveMissing
+    }
+
+    fun reset() {
+        consecutiveMissing = 0
     }
 }
 
@@ -387,8 +431,8 @@ internal class SingletonFileLock private constructor(
  *
  * 安全与稳定性设计：
  * 1. 宿主包名硬编码为 [BuildConfig.APPLICATION_ID]，启动必须传入完整 `--uid` 与非空 `--apk`，
- *    按目标 `userId` 经系统 `IPackageManager` 核验真实身份，后续持续核对同一 `verifiedApkPath`，
- *    宿主更新或卸载时立即清理并退出；
+ *    按目标 `userId` 经系统 `IPackageManager` 核验真实身份，后续持续核对宿主身份：
+ *    卸载或 UID/包名异常时立即清理并退出，同包同 UID 覆盖升级时原地热接力至新版 APK；
  * 2. 所有 Binder 事务严格限制仅允许 `targetUid` 与 `UID 2000/0`；
  * 3. [SingletonFileLock] 强 fail-closed 保证按用户原子单例；
  * 4. [UserServiceRegistry] 代际隔离并持有真实子进程句柄，超时/替换/卸载/退出均强制回收；
@@ -415,6 +459,7 @@ class CockpitShellServer private constructor(
 
     @Volatile
     private var shuttingDown = false
+    private val terminalStarted = AtomicBoolean(false)
 
     private val activeProcesses = ActiveProcessRegistry<RemoteProcessHolder> { it.destroy() }
 
@@ -657,15 +702,51 @@ class CockpitShellServer private constructor(
     }
 
     private fun shutdownAndExit(reason: String, code: Int) {
-        if (shuttingDown) return
+        if (!terminalStarted.compareAndSet(false, true)) return
         shuttingDown = true
+        cleanupOwnedResources(reason)
+        runCatching { singletonLock.close() }
+        mainHandler.postDelayed({ exitProcess(code) }, 120L)
+    }
+
+    private fun cleanupOwnedResources(reason: String) {
         val reaped = activeProcesses.closeAndDestroyAll()
         val cleanup = registry.clearAllAndCollect()
         for (b in cleanup.bindersToDestroy) destroyRemoteUserService(b)
         for (p in cleanup.processesToDestroy) destroyChildProcess(p, reason)
-        Log.i(TAG, "shutdown reason=$reason reapedProcs=$reaped destroyedServices=${cleanup.bindersToDestroy.size} killedChildren=${cleanup.processesToDestroy.size}")
+        Log.i(TAG, "cleanup reason=$reason reapedProcs=$reaped destroyedServices=${cleanup.bindersToDestroy.size} killedChildren=${cleanup.processesToDestroy.size}")
+    }
+
+    /**
+     * 覆盖安装原地热接力：
+     * 1. 单次防重入并先回收旧命令与旧子服务；
+     * 2. 先释放单例文件锁，再以当前 UID 2000 派生新版 APK 的守护进程（消除锁争抢）；
+     * 3. 限时等待外层 shell 后台化返回后退出旧进程，由新守护进程自动向新版宿主投递 Binder。
+     */
+    private fun handoffToUpgradedApk(upgraded: VerifiedAppIdentity, stage: String) {
+        if (!terminalStarted.compareAndSet(false, true)) return
+        shuttingDown = true
+        val reason = "upgrade_handoff_$stage"
+        Log.i(TAG, "detected in-place APK upgrade stage=$stage userId=$userId targetUid=$targetUid oldApk=$verifiedApkPath newApk=${upgraded.sourceDir}")
+        cleanupOwnedResources(reason)
         runCatching { singletonLock.close() }
-        mainHandler.postDelayed({ exitProcess(code) }, 120L)
+        val shellCmd = buildReexecShellCommand(appUid = targetUid, newApkPath = upgraded.sourceDir)
+        runCatching {
+            val proc = ProcessBuilder("/system/bin/sh", "-c", shellCmd)
+                .redirectErrorStream(true)
+                .start()
+            val finished = proc.waitFor(REEXEC_WRAPPER_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                Log.w(TAG, "reexec wrapper timed out stage=$stage userId=$userId")
+                proc.destroyForcibly()
+            } else {
+                val out = runCatching { proc.inputStream.bufferedReader().readText().trim().take(160) }.getOrDefault("")
+                Log.i(TAG, "reexec wrapper exited code=${proc.exitValue()} stage=$stage userId=$userId out=$out")
+            }
+        }.onFailure {
+            Log.e(TAG, "reexec into upgraded APK failed stage=$stage userId=$userId err=${it.javaClass.simpleName}: ${it.message}")
+        }
+        mainHandler.postDelayed({ exitProcess(0) }, 120L)
     }
 
     private fun destroyRemoteUserService(serviceBinder: IBinder) {
@@ -695,24 +776,39 @@ class CockpitShellServer private constructor(
         }
     }
 
-    private fun verifyHostIdentityOrShutdown(stage: String): VerifiedAppIdentity? {
-        val verified = ServerIdentityVerifier.verify(
-            requestedUid = targetUid,
-            resolved = BinderDeliveryCompat.resolveAppIdentity(targetPackage, userId),
-            expectedApkPath = verifiedApkPath,
-        )
-        if (verified == null) {
-            Log.w(TAG, "host identity changed or uninstalled stage=$stage userId=$userId targetUid=$targetUid, shutting down")
-            shutdownAndExit("identity_changed_$stage", 0)
+    private fun verifyHostIdentityOrHandle(stage: String, allowMissingGrace: Boolean): VerifiedAppIdentity? {
+        return when (
+            val check = ServerIdentityVerifier.classify(
+                requestedUid = targetUid,
+                resolved = BinderDeliveryCompat.resolveAppIdentity(targetPackage, userId),
+                expectedApkPath = verifiedApkPath,
+            )
+        ) {
+            is HostIdentityCheck.SameApk -> check.identity
+            is HostIdentityCheck.UpgradedApk -> {
+                handoffToUpgradedApk(check.identity, stage)
+                null
+            }
+            HostIdentityCheck.Missing -> {
+                if (!allowMissingGrace) {
+                    Log.w(TAG, "host package missing stage=$stage userId=$userId targetUid=$targetUid, shutting down")
+                    shutdownAndExit("identity_missing_$stage", 0)
+                }
+                null
+            }
+            HostIdentityCheck.Invalid -> {
+                Log.w(TAG, "host identity invalid stage=$stage userId=$userId targetUid=$targetUid, shutting down")
+                shutdownAndExit("identity_invalid_$stage", 0)
+                null
+            }
         }
-        return verified
     }
 
     private fun spawnChildUserService(
         entry: UserServiceRegistry.Entry<IBinder, ICockpitUserServiceConnection, IBinder.DeathRecipient, java.lang.Process>,
         token: String,
     ) {
-        val verified = verifyHostIdentityOrShutdown("spawn") ?: run {
+        val verified = verifyHostIdentityOrHandle("spawn", allowMissingGrace = false) ?: run {
             failPendingSpawn(token, "identity_mismatch")
             return
         }
@@ -787,7 +883,7 @@ class CockpitShellServer private constructor(
     private fun deliverBinderToApp(): Boolean {
         if (shuttingDown) return false
         val startedAt = SystemClock.elapsedRealtime()
-        verifyHostIdentityOrShutdown("deliver") ?: return false
+        verifyHostIdentityOrHandle("deliver", allowMissingGrace = true) ?: return false
         BinderDeliveryCompat.grantTempPowerWhitelist(targetPackage, userId)
         val extras = Bundle().apply {
             putBinder(ShellBrokerHub.EXTRA_BINDER, this@CockpitShellServer)
@@ -855,14 +951,35 @@ class CockpitShellServer private constructor(
         if (!reattachGate.requestWatch()) return
         Thread({
             var finishedCleanly = false
+            val missingGrace = MissingIdentityGrace(REATTACH_MISSING_GRACE_TICKS)
             try {
                 while (!shuttingDown) {
                     val alive = synchronized(clientLock) { clientToken?.isBinderAlive == true }
                     if (!alive) {
-                        verifyHostIdentityOrShutdown("reattach") ?: return@Thread
-                        if (BinderDeliveryCompat.isAppProcessRunning(targetUid)) {
-                            deliverBinderToApp()
+                        val verified = verifyHostIdentityOrHandle("reattach", allowMissingGrace = true)
+                        if (shuttingDown) {
+                            finishedCleanly = true
+                            return@Thread
                         }
+                        if (verified == null) {
+                            if (missingGrace.onMissing()) {
+                                Log.w(TAG, "host missing for $REATTACH_MISSING_GRACE_TICKS checks userId=$userId targetUid=$targetUid, shutting down")
+                                shutdownAndExit("identity_missing_reattach", 0)
+                                finishedCleanly = true
+                                return@Thread
+                            }
+                        } else {
+                            missingGrace.reset()
+                            if (BinderDeliveryCompat.isAppProcessRunning(targetUid)) {
+                                deliverBinderToApp()
+                            }
+                        }
+                    } else {
+                        missingGrace.reset()
+                    }
+                    if (shuttingDown) {
+                        finishedCleanly = true
+                        return@Thread
                     }
                     val stillDead = synchronized(clientLock) { clientToken?.isBinderAlive != true }
                     if (!stillDead) {
@@ -905,14 +1022,30 @@ class CockpitShellServer private constructor(
     companion object {
         private const val TAG = "CockpitShellServer"
         private const val REATTACH_POLL_MS = 500L
+        private const val REATTACH_MISSING_GRACE_TICKS = 4
+        private const val REEXEC_WRAPPER_TIMEOUT_MS = 2_000L
         private const val USER_SERVICE_SPAWN_TIMEOUT_MS = 15_000L
+
+        internal fun posixShellQuote(arg: String): String = "'${arg.replace("'", "'\"'\"'")}'"
+
+        internal fun buildReexecShellCommand(appUid: Int, newApkPath: String): String {
+            val userId = appUid / 100_000
+            val logFile = "/data/local/tmp/cockpit_shell_u$userId.log"
+            val appProc = "CLASSPATH=${posixShellQuote(newApkPath)} /system/bin/app_process /system/bin " +
+                "--nice-name=cockpit_shell ${CockpitShellServer::class.java.name} " +
+                "--uid=$appUid --apk=${posixShellQuote(newApkPath)} --ver=0 " +
+                ">${posixShellQuote(logFile)} 2>&1 </dev/null"
+            return "if command -v setsid >/dev/null 2>&1; then " +
+                "setsid sh -c ${posixShellQuote(appProc)} </dev/null >/dev/null 2>&1 & " +
+                "else nohup sh -c ${posixShellQuote(appProc)} </dev/null >/dev/null 2>&1 & fi"
+        }
 
         @JvmStatic
         fun main(args: Array<String>) {
             val parsed = parseArgs(args)
             val requestedUid = parsed["--uid"]?.toIntOrNull()
             val expectedApk = parsed["--apk"]?.takeIf { it.isNotBlank() }
-            val ver = parsed["--ver"]?.toIntOrNull() ?: 0
+            val ver = parsed["--ver"]?.toIntOrNull()?.takeIf { it > 0 } ?: BuildConfig.VERSION_CODE
 
             if (requestedUid == null || requestedUid < 0 || expectedApk == null) {
                 Log.e(TAG, "startup rejected: missing or invalid --uid/--apk")

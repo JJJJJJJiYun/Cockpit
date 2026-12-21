@@ -766,21 +766,84 @@ object CockpitRepo {
     val automaticPauseRemaining: Long get() = appContext()?.let {
         io.github.cockpit.autowake.AutomaticConnectionResume.remaining(it)
     } ?: 0L
-    private val standbyEnabled: Boolean get() = SettingsStore.autoConnect && !SettingsStore.standbyPaused
+
+    fun quietHoursState(now: java.time.ZonedDateTime = java.time.ZonedDateTime.now()): QuietHoursPolicy.QuietHoursState =
+        QuietHoursPolicy.evaluate(
+            rules = SettingsStore.quietHoursRules,
+            now = now,
+            isChinaWorkday = ChinaHolidaySync::isChinaWorkday,
+        )
+
+    fun isQuietHoursActiveNow(): Boolean = quietHoursState().active
+
+    internal fun isStandbySuspendedNow(): Boolean = SettingsStore.standbyPaused || isQuietHoursActiveNow()
+
+    private val standbyEnabled: Boolean get() = SettingsStore.autoConnect && !isStandbySuspendedNow()
     val automaticConnectionAllowed: Boolean get() = SettingsStore.projectionTarget == ProjectionTarget.CarPlay &&
         automaticPauseRemaining == 0L && standbyEnabled
+
+    private fun nextAutomaticResumeDelayMillis(context: Context): Long {
+        if (!SettingsStore.autoConnect) return 0L
+        val pauseRemaining = io.github.cockpit.autowake.AutomaticConnectionResume.remaining(context)
+        val now = java.time.ZonedDateTime.now()
+        val nowMs = now.toInstant().toEpochMilli()
+        val quietDelay = quietHoursState(now).nextTransitionEpochMillis?.let { targetMs ->
+            maxOf(1_000L, targetMs - nowMs + 250L)
+        } ?: 0L
+        return when {
+            pauseRemaining > 0L && quietDelay > 0L -> minOf(pauseRemaining, quietDelay)
+            pauseRemaining > 0L -> pauseRemaining
+            quietDelay > 0L -> quietDelay
+            else -> 0L
+        }
+    }
 
     private fun scheduleAutomaticResume(context: Context) {
         automaticResumeJob?.cancel()
         automaticResumeJob = null
-        val remaining = automaticPauseRemaining
+        val remaining = nextAutomaticResumeDelayMillis(context)
         runCatching { io.github.cockpit.autowake.AutomaticConnectionResume.schedule(context, remaining) }
-            .onFailure { log("AUTO: 暂停恢复闹钟未登记：${it.message}；保留进程内定时器") }
+            .onFailure { log("AUTO: 暂停/免打扰恢复闹钟未登记：${it.message}；保留进程内定时器") }
         if (!SettingsStore.autoConnect || remaining <= 0) return
         automaticResumeJob = scope.launch {
             delay(remaining)
-            startAutomaticListening(context) // recheck the persisted deadline before restoring listeners
+            SettingsRevision.bump()
+            startAutomaticListening(context) // recheck persisted deadline & quiet-hours schedule
         }
+    }
+
+    /** 仅重新登记 AlarmManager 闹钟，不冷拉前台服务（供开机广播等受限场景使用）。 */
+    fun rescheduleAutomaticAlarms(context: Context) {
+        val app = context.applicationContext
+        ChinaHolidaySync.init(app)
+        val remaining = nextAutomaticResumeDelayMillis(app)
+        runCatching { io.github.cockpit.autowake.AutomaticConnectionResume.schedule(app, remaining) }
+            .onFailure { log("AUTO: 重建免打扰/恢复闹钟失败：${it.message}") }
+    }
+
+    /** 系统时间或时区被用户修改后重算免打扰状态与闹钟。 */
+    fun onClockOrTimezoneChanged(context: Context): Job {
+        val app = context.applicationContext
+        ChinaHolidaySync.init(app)
+        return if (SettingsStore.autoConnect && SettingsStore.quietHoursRules.any { it.enabled }) {
+            SettingsRevision.bump()
+            startAutomaticListening(app)
+        } else {
+            rescheduleAutomaticAlarms(app)
+            kotlinx.coroutines.CompletableDeferred(Unit)
+        }
+    }
+
+    /** 保存用户编辑后的自动连接免打扰规则，立即生效并刷新闹钟与节假日缓存。 */
+    fun updateQuietHoursRules(context: Context, rules: List<QuietHoursPolicy.QuietHoursRule>) {
+        val app = context.applicationContext
+        ChinaHolidaySync.init(app)
+        SettingsStore.quietHoursRules = rules
+        val state = quietHoursState()
+        log("QUIET-HOURS: 规则更新 total=${rules.size} enabled=${rules.count { it.enabled }} active=${state.active}")
+        ChinaHolidaySync.syncIfStale(app)
+        if (SettingsStore.autoConnect) startAutomaticListening(app)
+        else rescheduleAutomaticAlarms(app)
     }
 
     /** 连续失败次数（成功进 connected 时清零），用来做退避与上限。 */
@@ -2310,6 +2373,7 @@ object CockpitRepo {
         if (SettingsStore.autoConnect) {
             if (wasSuspended) CarCompanionWake.sync(context)
             startWifiReconnectMonitor(context)
+            scheduleAutomaticResume(context)
         }
     }
 
@@ -2362,6 +2426,7 @@ object CockpitRepo {
                     graceful = userInitiated, lossNetwork = lossNetwork,
                     stopOrigin = if (userInitiated) "app_stop" else "transport_or_policy")
                 if (keepListening) startStandbyListening()
+                else if (SettingsStore.autoConnect && isStandbySuspendedNow()) appContext()?.let { pauseStandby(it) }
                 else if (keepIdleIdentity) startIdentityOnly()
                 else stopStandbyListening()
                 appContext()?.let { scheduleAutomaticResume(it) }
@@ -2441,7 +2506,7 @@ object CockpitRepo {
                     if (!isCarPlayServiceStartCurrent(serviceCheck, automatic = true) ||
                         hasCurrentSession || !SettingsStore.autoConnect) return@launch
                     val readiness = StartupRequirements.read(app)
-                    if (!readiness.bluetoothEnabled || readiness.waitingOnlyForShizuku || SettingsStore.standbyPaused ||
+                    if (!readiness.bluetoothEnabled || readiness.waitingOnlyForShizuku || isStandbySuspendedNow() ||
                         readiness.automaticStandbyIssues.isEmpty()) return@launch
                 }
                 if (enabled) {
@@ -2471,7 +2536,7 @@ object CockpitRepo {
     }
 
     internal val standbyMode get() = AutomaticConnectionPolicy.standby(
-        SettingsStore.standbyPaused, automaticPauseRemaining > 0)
+        SettingsStore.standbyPaused, automaticPauseRemaining > 0, isQuietHoursActiveNow())
 
     internal fun standbyNotificationAction(context: Context, start: ProjectionTargetEpoch.ServiceStart,
                                            shown: AutomaticConnectionPolicy.Standby) {
@@ -2526,7 +2591,8 @@ object CockpitRepo {
                 }
                 scheduleAutomaticResume(context)
                 val enabled = SettingsStore.autoConnect
-                if (enabled && SettingsStore.standbyPaused) {
+                if (enabled) ChinaHolidaySync.syncIfStale(context)
+                if (enabled && isStandbySuspendedNow()) {
                     if (!hasCurrentSession) pauseStandby(context)
                     return@launch
                 }
@@ -2694,7 +2760,7 @@ object CockpitRepo {
 
     private fun startStandbyListening() {
         val context = appContext() ?: return
-        if (SettingsStore.autoConnect && SettingsStore.standbyPaused) {
+        if (SettingsStore.autoConnect && isStandbySuspendedNow()) {
             pauseStandby(context)
             return
         }
@@ -9470,7 +9536,10 @@ object CockpitRepo {
         scope.launch {
             withTimeoutOrNull(JOIN_TIMEOUT_MILLIS) { previous?.join() }
             autoConnectChanges.lock()
-            try { if (keepIdleIdentity) startIdentityOnly() else startStandbyListening() }
+            try {
+                if (keepIdleIdentity) startIdentityOnly() else startStandbyListening()
+                appContext()?.let { scheduleAutomaticResume(it) }
+            }
             finally { autoConnectChanges.unlock() }
         }
     }

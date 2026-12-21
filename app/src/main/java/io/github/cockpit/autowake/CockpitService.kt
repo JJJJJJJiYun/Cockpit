@@ -123,7 +123,7 @@ class CockpitService : Service() {
             return ignoreServiceStart(startId)
         }
         val paused = autoEnabled && io.github.cockpit.session.CockpitRepo.automaticPauseRemaining > 0
-        val suspended = autoEnabled && automatic && SettingsStore.standbyPaused
+        val suspended = autoEnabled && automatic && CockpitRepo.isStandbySuspendedNow()
         val requestedIdentity = intent?.action == ACTION_IDENTITY || (intent == null && paused)
         if (automatic && io.github.cockpit.session.CockpitRepo.hasCurrentSession &&
             (requestedIdentity || intent == null || intent.action == ACTION_LISTEN)) {
@@ -358,7 +358,7 @@ class CockpitService : Service() {
         notificationLocales = resources.configuration.locales
         val standby = if (!starting && listeningOnly && SettingsStore.autoConnect && !CockpitRepo.hasCurrentSession)
             CockpitRepo.standbyMode else null
-        val aclDiscovery = !starting && standby != Standby.MANUAL_PAUSE &&
+        val aclDiscovery = !starting && standby != Standby.MANUAL_PAUSE && standby != Standby.QUIET_HOURS &&
             ReconnectDiscoverability.bmwInvitationOffer.value?.urgent == true
         // **点通知回 App 首页**（2026-10-31）：之前这条例行通知点了没反应。
         // 用 MainActivity 的 launcher intent，FLAG_ACTIVITY_SINGLE_TOP+RESET_TASK_IF_NEEDED
@@ -381,6 +381,18 @@ class CockpitService : Service() {
             starting -> getString(R.string.notification_start)
             aclDiscovery -> getString(R.string.notification_allow_discoverability)
             standby == Standby.MANUAL_PAUSE -> getString(R.string.notification_standby_paused)
+            standby == Standby.QUIET_HOURS -> {
+                val now = java.time.ZonedDateTime.now()
+                val until = CockpitRepo.quietHoursState(now).activeUntilLocal
+                if (until != null) {
+                    val label = io.github.cockpit.session.QuietHoursPolicy.formatUntil(
+                        until, now, getString(R.string.phone_quiet_hours_tomorrow),
+                    )
+                    getString(R.string.notification_standby_quiet_hours_until, label)
+                } else {
+                    getString(R.string.notification_standby_quiet_hours)
+                }
+            }
             identityOnly -> getString(R.string.notification_identity)
             listeningOnly -> getString(R.string.notification_listen)
             else -> getString(R.string.notification_connected)
@@ -391,7 +403,7 @@ class CockpitService : Service() {
             .setContentText(status)
             .setContentIntent(pending)
             .apply {
-                if (standby != null && !aclDiscovery) {
+                if (standby != null && standby != Standby.QUIET_HOURS && !aclDiscovery) {
                     val pause = standby == Standby.LISTENING
                     val command = serviceIntent(this@CockpitService, ACTION_STANDBY)
                         .putExtra(EXTRA_STANDBY, standby.name)

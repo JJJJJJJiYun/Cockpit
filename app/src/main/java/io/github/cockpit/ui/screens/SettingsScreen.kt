@@ -235,6 +235,7 @@ fun SettingsScreen(
                     }
                     SettingsPage.Car -> {
                         AutoConnectSection(startup, connected = linkConnected)
+                        QuietHoursSection()
                         HeadUnitSection(target = target, connected = linkConnected, onOpenPicker = null)
                         TargetCarSection()
                     }
@@ -1530,13 +1531,30 @@ private fun AutoConnectSection(
     val target = SettingsStore.targetCarMac
     val supportsCompatibility = profile?.offersCompatibilityCaff == true
     val compatibilityEnabled = supportsCompatibility && SettingsStore.compatibilityCaffEnabled(target)
+    val autoPauseSubtitle = when {
+        autoConnect && SettingsStore.standbyPaused -> stringResource(R.string.notification_standby_paused)
+        autoConnect && CockpitRepo.isQuietHoursActiveNow() -> {
+            val now = java.time.ZonedDateTime.now()
+            val until = CockpitRepo.quietHoursState(now).activeUntilLocal
+            if (until != null) {
+                val label = io.github.cockpit.session.QuietHoursPolicy.formatUntil(
+                    until, now, stringResource(R.string.phone_quiet_hours_tomorrow),
+                )
+                stringResource(R.string.phone_quiet_hours_home_hint_until, label)
+            } else {
+                stringResource(R.string.phone_quiet_hours_home_hint)
+            }
+        }
+        startup.automaticReady -> stringResource(R.string.phone_auto_connect_ready)
+        else -> stringResource(
+            R.string.phone_complete_first,
+            startup.automaticIssues.joinToString(stringResource(R.string.phone_issue_separator)) { it.localizedStatus(context) },
+        )
+    }
     GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
             SwitchRow(
                 title = stringResource(R.string.phone_auto_connect_setting),
-                subtitle = if (autoConnect && SettingsStore.standbyPaused) stringResource(R.string.notification_standby_paused)
-                    else if (startup.automaticReady) stringResource(R.string.phone_auto_connect_ready)
-                    else stringResource(R.string.phone_complete_first,
-                        startup.automaticIssues.joinToString(stringResource(R.string.phone_issue_separator)) { it.localizedStatus(context) }),
+                subtitle = autoPauseSubtitle,
                 checked = autoConnect,
                 enabled = startup.automaticReady || autoConnect,
                 onCheckedChange = {

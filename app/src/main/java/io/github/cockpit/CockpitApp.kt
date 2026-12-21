@@ -26,6 +26,7 @@ class CockpitApp : Application() {
         io.github.cockpit.iap2.WifiIap2Bridge.init(this)
         io.github.cockpit.iap2.Iap2MediaLibrary.init(this)
         SettingsStore.init(this)
+        io.github.cockpit.session.ChinaHolidaySync.init(this)
         io.github.cockpit.shizuku.adb.EngineWakeReminder.init(this)
         // 兼容已安装的临时排查版：恢复被禁用的组件，将旧停用状态迁移至自动连接开关。
         SettingsStore.migrateLegacyListeningMode(this)
@@ -35,6 +36,7 @@ class CockpitApp : Application() {
         CockpitRepo.init(this)
         CockpitRepo.log("DEVICE-NAME: display=${io.github.cockpit.bluetooth.LocalDeviceName.snapshot()}（会话开始时读取，不修改系统蓝牙名）")
         if (SettingsStore.autoConnect) CockpitRepo.startAutomaticListening(this)
+        io.github.cockpit.session.ChinaHolidaySync.syncIfStale(this)
         io.github.cockpit.carui.MusicNotificationListener.sync(this)
         // 触发 RustCoreBridge 类加载（loadLibrary + nativeInitLogger）。
         // 注意：这里绝不能再 setListener(null)——Repo 刚注册的监听会被清掉。

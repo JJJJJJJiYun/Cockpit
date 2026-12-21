@@ -133,7 +133,7 @@ internal object BinderDeliveryCompat {
             api.getApplicationInfoInt != null -> api.getApplicationInfoInt.invoke(api.pm, packageName, 0, userId)
             else -> null
         }) as? ApplicationInfo ?: return null
-        val sourceDir = info.sourceDir?.takeIf { it.isNotBlank() && File(it).exists() } ?: return null
+        val sourceDir = info.sourceDir?.takeIf { it.isNotBlank() && File(it).let { f -> f.exists() && f.canRead() } } ?: return null
         if (info.uid / 100_000 != userId) return null
         VerifiedAppIdentity(
             packageName = packageName,

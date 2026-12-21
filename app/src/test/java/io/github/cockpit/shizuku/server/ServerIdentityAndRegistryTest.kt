@@ -38,17 +38,65 @@ class ServerIdentityAndRegistryTest {
         // Blank expectedApkPath must fail closed
         assertNull(ServerIdentityVerifier.verify(secondaryUid, validSecondary, ""))
 
-        // APK path changed after app update -> must reject so old daemon exits
+        // APK path changed after app update -> startup verify rejects, while runtime classify recognizes UpgradedApk
         val updatedApk = validSecondary.copy(sourceDir = "/data/app/cockpit-v2/base.apk")
         assertNull(ServerIdentityVerifier.verify(secondaryUid, updatedApk, "/data/app/cockpit/base.apk"))
+        assertEquals(
+            HostIdentityCheck.UpgradedApk(updatedApk),
+            ServerIdentityVerifier.classify(secondaryUid, updatedApk, "/data/app/cockpit/base.apk"),
+        )
+        assertEquals(
+            HostIdentityCheck.SameApk(validSecondary),
+            ServerIdentityVerifier.classify(secondaryUid, validSecondary, "/data/app/cockpit/base.apk"),
+        )
+        assertEquals(
+            HostIdentityCheck.Missing,
+            ServerIdentityVerifier.classify(secondaryUid, null, "/data/app/cockpit/base.apk"),
+        )
 
         // User 0 resolved UID must be rejected when secondary user requested startup
         val userZeroMismatch = validSecondary.copy(userId = 0, uid = 10_250)
         assertNull(ServerIdentityVerifier.verify(secondaryUid, userZeroMismatch, "/data/app/cockpit/base.apk"))
+        assertEquals(
+            HostIdentityCheck.Invalid,
+            ServerIdentityVerifier.classify(secondaryUid, userZeroMismatch, "/data/app/cockpit/base.apk"),
+        )
 
         // Foreign package name must be rejected
         val foreignPkg = validSecondary.copy(packageName = "com.evil.spoof")
         assertNull(ServerIdentityVerifier.verify(secondaryUid, foreignPkg, "/data/app/cockpit/base.apk"))
+        assertEquals(
+            HostIdentityCheck.Invalid,
+            ServerIdentityVerifier.classify(secondaryUid, foreignPkg, "/data/app/cockpit/base.apk"),
+        )
+    }
+
+    @Test
+    fun missingIdentityGraceToleratesTransientUpgradeSwapAndExitsOnSustainedUninstall() {
+        val grace = MissingIdentityGrace(maxConsecutiveMissing = 4)
+        assertFalse(grace.onMissing())
+        assertFalse(grace.onMissing())
+        assertFalse(grace.onMissing())
+        // Package reappears after upgrade swap -> counter resets
+        grace.reset()
+        assertFalse(grace.onMissing())
+        assertFalse(grace.onMissing())
+        assertFalse(grace.onMissing())
+        // 4th consecutive missing check triggers uninstall shutdown
+        assertTrue(grace.onMissing())
+    }
+
+    @Test
+    fun reexecShellCommandPassesNewApkUidSelfVersionAndQuotesSpecialChars() {
+        val apkPath = "/data/app/~~a'b==/io.github.cockpit-v2/base.apk"
+        val cmd = CockpitShellServer.buildReexecShellCommand(appUid = 1_010_250, newApkPath = apkPath)
+        assertTrue(cmd.contains("setsid sh -c"))
+        assertTrue(cmd.contains("nohup sh -c"))
+        assertTrue(cmd.contains("--uid=1010250"))
+        assertTrue(cmd.contains("--ver=0"))
+        assertTrue(cmd.contains("cockpit_shell_u10.log"))
+        assertTrue(cmd.contains(CockpitShellServer::class.java.name))
+        assertEquals("'a'\"'\"'b'", CockpitShellServer.posixShellQuote("a'b"))
     }
 
     @Test

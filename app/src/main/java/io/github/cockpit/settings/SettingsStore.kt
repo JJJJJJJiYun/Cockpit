@@ -98,6 +98,10 @@ object SettingsStore {
     private const val KEY_TARGET_NAME = "target_car_name"
     private const val KEY_AUTO_CONNECT = "auto_connect_on_bt"
     private const val KEY_AUTO_ENABLE_WIFI = "auto_enable_wifi_on_connect"
+    private const val KEY_QUIET_HOURS_RULES = "auto_connect_quiet_hours_rules"
+
+    @Volatile
+    private var cachedQuietHours: Pair<String, List<io.github.cockpit.session.QuietHoursPolicy.QuietHoursRule>>? = null
     private const val KEY_COMPATIBILITY_CAFF = "compatibility_caff."
     private const val KEY_MANUAL_BT_MAC = "manual_bt_mac"
     private const val KEY_MANUAL_BT_MAC_EXPLICIT = "manual_bt_mac_explicit"
@@ -187,6 +191,24 @@ object SettingsStore {
 
     val standbyPaused: Boolean
         get() = automaticPause == io.github.cockpit.session.AutomaticConnectionPause.UNTIL_RESUMED
+
+    /** 自动连接免打扰时段规则列表（默认空，由用户在设置页按需添加）。 */
+    var quietHoursRules: List<io.github.cockpit.session.QuietHoursPolicy.QuietHoursRule>
+        get() {
+            val raw = p().getString(KEY_QUIET_HOURS_RULES, "").orEmpty()
+            val cached = cachedQuietHours
+            if (cached != null && cached.first == raw) return cached.second
+            val decoded = io.github.cockpit.session.QuietHoursPolicy.decodeRules(raw)
+            cachedQuietHours = raw to decoded
+            return decoded
+        }
+        set(value) {
+            val encoded = io.github.cockpit.session.QuietHoursPolicy.encodeRules(value)
+            val normalized = io.github.cockpit.session.QuietHoursPolicy.decodeRules(encoded)
+            cachedQuietHours = encoded to normalized
+            p().edit().putString(KEY_QUIET_HOURS_RULES, encoded).apply()
+            SettingsRevision.bump()
+        }
 
     /** 默认开启，启动条件满足后开始监听。 */
     var autoConnect: Boolean
