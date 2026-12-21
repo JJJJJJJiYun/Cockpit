@@ -115,6 +115,7 @@ class CarBluetoothReceiver : BroadcastReceiver() {
                 device.bondState == BluetoothDevice.BOND_BONDED &&
                     device.uuids?.any { it.uuid == io.github.cockpit.iap2.Iap2Bluetooth.ACCESSORY_IAP2_UUID } == true
             }.getOrDefault(false),
+            deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull(),
         )
 
     @Suppress("DEPRECATION")

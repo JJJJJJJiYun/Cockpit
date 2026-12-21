@@ -2086,12 +2086,60 @@ mod shutdown_tests {
         assert_eq!(bmw.retries_for(Some(false), false), BMW_ID85_FEEDBACK_TIMEOUT_RETRIES);
         assert_eq!(bmw.retries_for(Some(false), true), BMW_ID85_BORROWED_SCREEN_FEEDBACK_TIMEOUT_RETRIES);
         assert!(!FeedbackTimeoutPolicy::timing_fresh(None, 50_000));
-        assert!(FeedbackTimeoutPolicy::timing_fresh(Some(35_000), 55_000));
-        assert!(!FeedbackTimeoutPolicy::timing_fresh(Some(34_999), 55_000));
+        assert!(FeedbackTimeoutPolicy::timing_fresh(Some(47_000), 55_000));
+        assert!(!FeedbackTimeoutPolicy::timing_fresh(Some(46_999), 55_000));
+        assert!(!FeedbackTimeoutPolicy::timing_fresh(Some(35_000), 55_000));
         let other = FeedbackTimeoutPolicy::for_profile("generic");
         assert_eq!(other.retries_for(None, true), 1);
         assert_eq!(other.retries_for(Some(true), true), 1);
         assert_eq!(other.retries_for(Some(false), true), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bmw_id85_borrowed_screen_blackhole_disconnects_in_normal_budget_after_8s_timing_expiry() {
+        // 0ms: 黑洞与最后一包 TIMING 同时发生；
+        // 1500ms: 第 3 轮发出(t=9s)时未过期但超时返回(t=12s)时刚过期；
+        // 6000ms: 第 4 轮发出(t=13s)时 7000ms<=8000ms 仍未过期，但超时返回(t=16s)时 10000ms>8000ms 刚过期，
+        // 专门区分实时 live_timeout_budget()（立刻收紧在 t=16s 判死）与旧 .max() 实现（多拖一轮到 t=20s）。
+        for last_timing_ms in [0u64, 1_500u64, 6_000u64] {
+            let (control, mut peer) = pair().await;
+            let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
+            let started = tokio::time::Instant::now();
+            {
+                let mut guard = pipeline.lock();
+                guard.screen_owned = Some(false);
+                // 0ms: 黑洞与最后一包 TIMING 同时发生；1500ms: 第 3 轮发出(t=9s)时未过期但超时返回(t=12s)时刚过期。
+                guard.timing.last_request_ms = Some(last_timing_ms);
+            }
+            let control_for_task = control.clone();
+            let pipeline_for_task = pipeline.clone();
+            let mut task = tokio::spawn(async move {
+                run_feedback_with_timeout_retries_at(
+                    &control_for_task,
+                    None,
+                    &pipeline_for_task,
+                    false,
+                    FeedbackTimeoutPolicy::for_profile("bmw_id85"),
+                    move || started.elapsed().as_millis() as u64,
+                ).await
+            });
+            let mut cseqs = Vec::new();
+            for _ in 1..=4 {
+                let req = read_request_with_timeout(&mut peer, Duration::from_secs(6)).await;
+                assert_eq!(req.first_line, "POST /feedback RTSP/1.0");
+                cseqs.push(req.cseq().unwrap());
+            }
+            let cause = tokio::time::timeout(Duration::from_secs(5), &mut task)
+                .await
+                .expect("bmw_id85 blackhole must stop on 4th unanswered feedback once 8s TIMING expires")
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert!(matches!(cause, RtspEndCause::FeedbackFailed));
+            assert_eq!(cseqs.len(), 4);
+            assert!(elapsed >= Duration::from_secs(15) && elapsed <= Duration::from_secs(17),
+                "last_timing_ms={last_timing_ms}: expected ~16s from blackhole start to disconnect, got {elapsed:?}");
+            assert_eq!(control.end_detail(RtspEndCause::EventClosed), "控制保活失败");
+        }
     }
 
     #[tokio::test]
@@ -7121,8 +7169,9 @@ impl Drop for KeepaliveTasks {
 const BMW_ID85_FEEDBACK_TIMEOUT_RETRIES: u8 = 3;
 /// BMW ID8.5 倒车影像/车机借屏期间（`screen_owned == Some(false)` 且对端 Timing 仍活跃）放宽至连续 7 次超时重试（≈ 31s）。
 const BMW_ID85_BORROWED_SCREEN_FEEDBACK_TIMEOUT_RETRIES: u8 = 7;
-/// 判定对端 Timing 仍活跃的窗口：宝马借屏卡顿期 Timing 间隔可拉长至 ~15s，窗口设为 20s，超过则视为全通道失活。
-const BMW_ID85_BORROWED_SCREEN_TIMING_FRESH_MS: u64 = 20_000;
+/// 判定对端 Timing 仍活跃的窗口：实测宝马 MGU-77 稳定期 Timing 间隔约 2.5s（p99=2.64s、max=2.77s），
+/// 窗口设为 8s（覆盖约 2.8–3 个周期）；无线黑洞超过 8s 无回包即收紧回常规 3 次重试预算，避免借屏期间空等 ~23–27s。
+const BMW_ID85_BORROWED_SCREEN_TIMING_FRESH_MS: u64 = 8_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FeedbackTimeoutPolicy {
@@ -7235,6 +7284,24 @@ pub(crate) async fn run_feedback_with_timeout_retries(
     trace_buffered_recovery: bool,
     timeout_policy: FeedbackTimeoutPolicy,
 ) -> RtspEndCause {
+    run_feedback_with_timeout_retries_at(
+        channel,
+        wifi_iap_id,
+        pipeline,
+        trace_buffered_recovery,
+        timeout_policy,
+        || crate::timing::monotonic_nanos() / 1_000_000,
+    ).await
+}
+
+async fn run_feedback_with_timeout_retries_at(
+    channel: &RtspChannel,
+    wifi_iap_id: Option<u64>,
+    pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>,
+    trace_buffered_recovery: bool,
+    timeout_policy: FeedbackTimeoutPolicy,
+    now_ms: impl Fn() -> u64,
+) -> RtspEndCause {
     let mut first_reply = true;
     let mut previous_failure = None;
     let mut consecutive_timeouts: u8 = 0;
@@ -7259,7 +7326,7 @@ pub(crate) async fn run_feedback_with_timeout_retries(
         snapshot.filter(|_| current.owned == ownership.owned && current.losses == ownership.losses)
     };
     let live_timeout_budget = || {
-        let now_ms = crate::timing::monotonic_nanos() / 1_000_000;
+        let now_ms = now_ms();
         let guard = pipeline.lock();
         let peer_timing_alive = FeedbackTimeoutPolicy::timing_fresh(guard.timing.last_request_ms, now_ms);
         timeout_policy.retries_for(guard.screen_owned, peer_timing_alive)
@@ -7268,7 +7335,7 @@ pub(crate) async fn run_feedback_with_timeout_retries(
         tokio::time::sleep(Duration::from_secs(1)).await;
         let rtsp = channel.trace_id();
         let (target, instrument, max_timeout_retries) = {
-            let now_ms = crate::timing::monotonic_nanos() / 1_000_000;
+            let now_ms = now_ms();
             let guard = pipeline.lock();
             let peer_timing_alive = FeedbackTimeoutPolicy::timing_fresh(guard.timing.last_request_ms, now_ms);
             (
@@ -7345,8 +7412,9 @@ pub(crate) async fn run_feedback_with_timeout_retries(
             }
             Err(crate::rtsp::RequestError::ReplyTimeout(detail)) => {
                 // Re-evaluate screen ownership & peer Timing freshness on timeout return so a Timing
-                // packet that arrived during the 3s wait immediately restores the borrowed-screen budget.
-                let effective_max_retries = live_timeout_budget().max(max_timeout_retries);
+                // packet that arrived during the 3s wait restores the borrowed-screen budget, while
+                // a Timing window that expired during the wait immediately tightens back to normal.
+                let effective_max_retries = live_timeout_budget();
                 if !channel.is_closed()
                     && (previous_failure.is_none()
                         || (previous_failure == Some(FeedbackFailure::Timeout)

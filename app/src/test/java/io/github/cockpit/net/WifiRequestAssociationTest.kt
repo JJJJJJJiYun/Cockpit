@@ -222,4 +222,32 @@ class WifiRequestAssociationTest {
         assertNull(state.cancelPending(owner))
         assertTrue(state.owns(current))
     }
+
+    @Test fun settlePendingAndFinishRespectExpectedAttemptAcrossAdoption() {
+        val state = WifiRequestAssociation<Any, Int>(1)
+        val owner = Any()
+        state.register(owner)
+        state.available(owner, 7)
+        assertTrue(state.adopt(7, 2) { true })
+        assertNull(state.networkFor(owner, expectedAttempt = 1))
+        assertEquals(7, state.networkFor(owner, expectedAttempt = 2))
+        var unregistered = false
+        assertNull(state.settlePending(owner, expectedAttempt = 1) { unregistered = true })
+        assertFalse(unregistered)
+        assertEquals(7, state.settlePending(owner, expectedAttempt = 2) { unregistered = true })
+        assertFalse(unregistered)
+        assertNull(state.finish(keepConnected = false, expectedAttempt = 1) { unregistered = true })
+        assertFalse(unregistered)
+        assertTrue(state.owns(7))
+    }
+
+    @Test fun ownerIsNullAfterPendingDetachAndSubsequentSafeCancelReturnsNull() {
+        val state = WifiRequestAssociation<Any, Int>(1)
+        val owner = Any()
+        assertTrue(state.register(owner))
+        assertSame(owner, state.cancelPending(owner, expectedAttempt = 1))
+        assertNull(state.owner())
+        // 模拟系统网络接管后 canReuse() 复核失败再次尝试安全清理的场景。
+        assertNull(state.owner()?.let { state.cancelPending(it, expectedAttempt = 1) })
+    }
 }

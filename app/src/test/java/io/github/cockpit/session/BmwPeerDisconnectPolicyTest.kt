@@ -26,6 +26,7 @@ class BmwPeerDisconnectPolicyTest {
             )
             assertTrue("expected wifi reset for $reason", decision.forceResetWifiLease)
             assertTrue("expected reconnect suppression for $reason", decision.suppressAutoReconnect)
+            assertFalse("non-feedback peer close should not skip pinned AP for $reason", decision.skipPinnedApOnNextJoin)
             assertEquals("宝马车机主动关闭通道（$reason）", decision.wifiLeaseResetCause)
         }
     }
@@ -40,6 +41,7 @@ class BmwPeerDisconnectPolicyTest {
         )
         assertTrue(decision.forceResetWifiLease)
         assertTrue(decision.suppressAutoReconnect)
+        assertTrue(decision.skipPinnedApOnNextJoin)
         assertEquals("控制保活超时断连（车机 RTSP 疑似卡死）", decision.wifiLeaseResetCause)
     }
 
@@ -126,7 +128,52 @@ class BmwPeerDisconnectPolicyTest {
             )
             assertTrue("profile=$profileId should still reset wifi on feedback fail", feedbackFailed.forceResetWifiLease)
             assertFalse("profile=$profileId should not suppress reconnect on feedback fail", feedbackFailed.suppressAutoReconnect)
+            assertFalse("profile=$profileId should not skip pinned AP", feedbackFailed.skipPinnedApOnNextJoin)
             assertEquals("控制保活超时断连（车机 RTSP 疑似卡死）", feedbackFailed.wifiLeaseResetCause)
         }
+    }
+
+    @Test
+    fun pinnedApSkipWindowScopesToPeerRespectsTtlAndClearsOnBind() {
+        val window = BmwPeerDisconnectPolicy.PinnedApSkipWindow(ttlMs = 120_000L)
+        val bmw = "9C:DF:03:7F:1D:2B"
+        val other = "AA:BB:CC:DD:EE:FF"
+
+        assertFalse(window.shouldSkip(bmw, 1_000L))
+
+        window.arm(bmw, 10_000L)
+        // 缓存抢跑与现场入网共享同一短窗口，重复查询在成功绑定前不会误消费。
+        assertTrue(window.shouldSkip(bmw.lowercase(), 10_000L))
+        assertTrue(window.shouldSkip(bmw, 130_000L))
+        assertTrue(window.shouldSkip(null, 50_000L))
+        assertFalse(window.shouldSkip(other, 50_000L))
+
+        // 超过 120s TTL 自动失效且清零。
+        assertFalse(window.shouldSkip(bmw, 130_001L))
+        assertFalse(window.shouldSkip(bmw, 130_000L))
+
+        // 成功绑定或手动断开后 clear() 立即恢复正常 5GHz 定向秒连。
+        window.arm(bmw, 200_000L)
+        assertTrue(window.shouldSkip(bmw, 210_000L))
+        window.clear()
+        assertFalse(window.shouldSkip(bmw, 210_001L))
+    }
+
+    @Test
+    fun pinnedApSkipWindowPreservesCarIsolationForReconnectBudgetRetryKeys() {
+        val window = BmwPeerDisconnectPolicy.PinnedApSkipWindow(ttlMs = 120_000L)
+        val bmwA = "9C:DF:03:7F:1D:2B"
+        val bmwB = "9C:DF:03:7F:1D:99"
+        val retryKeyA = ReconnectBudget.receiverForRetry(HeadUnitProfiles.BMW_ID85.id, bmwA, null, null, null)
+
+        window.arm(retryKeyA, 1_000L)
+        assertTrue(window.shouldSkip(bmwA, 2_000L))
+        assertTrue(window.shouldSkip(bmwA.lowercase(), 2_000L))
+        assertFalse("must not leak skip window to another BMW ID8.5 car", window.shouldSkip(bmwB, 2_000L))
+
+        // 即使遇到未知自定义键，也不得退化为 null 匹配任意车机。
+        window.arm("custom-receiver-a", 10_000L)
+        assertTrue(window.shouldSkip("CUSTOM-RECEIVER-A", 11_000L))
+        assertFalse(window.shouldSkip(bmwB, 11_000L))
     }
 }

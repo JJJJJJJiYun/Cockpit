@@ -96,11 +96,9 @@ object AppPermissions {
     }
 
     /** 当前版本下**必需**的运行时权限组。 */
-    fun requiredGroups(): List<PermGroup> = buildList {
+    fun requiredGroups(sdk: Int = Build.VERSION.SDK_INT): List<PermGroup> = buildList {
         add(PermGroup.Nearby)
-        if (Build.VERSION.SDK_INT <= 32) add(PermGroup.Location)
-        if (Build.VERSION.SDK_INT >= 33) add(PermGroup.Notification)
-            // 音频经 AudioPlaybackCapture 采集时再申请（当前无麦克风代码）
+        if (sdk <= 32) add(PermGroup.Location) else add(PermGroup.Notification)
     }
 
     /** 缺失的必需组（用于一键申请与连接前预检）。 */
@@ -150,13 +148,13 @@ object AppPermissions {
         }
     }
 
-    /** 定位服务是否开启（仅 12/12L 的 specifier 需要）。 */
-    fun isLocationServiceOn(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT >= 33) return true
-        return runCatching {
-            context.getSystemService(android.location.LocationManager::class.java)?.isLocationEnabled == true
-        }.getOrDefault(false)
-    }
+    /** 连接前检查只在 Android 12/12L 要求开启定位。 */
+    fun isLocationServiceOn(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= 33 || systemLocationEnabled(context) == true
+
+    fun systemLocationEnabled(context: Context): Boolean? = runCatching {
+        context.getSystemService(android.location.LocationManager::class.java)?.isLocationEnabled
+    }.getOrNull()
 
     fun hasOverlay(context: Context): Boolean =
         if (Build.VERSION.SDK_INT >= 23) Settings.canDrawOverlays(context) else true
@@ -193,7 +191,7 @@ object AppPermissions {
     fun summary(context: Context): PermissionSummary = PermissionSummary(
         nearby = isGranted(context, PermGroup.Nearby),
         location = isGranted(context, PermGroup.Location),
-        locationRequired = Build.VERSION.SDK_INT <= 32,
+        locationRequired = PermGroup.Location in requiredGroups(),
         notification = isGranted(context, PermGroup.Notification),
         notificationRequired = Build.VERSION.SDK_INT >= 33,
         overlay = hasOverlay(context),

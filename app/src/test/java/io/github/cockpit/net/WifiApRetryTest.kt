@@ -762,4 +762,96 @@ class WifiApRetryTest {
         assertNull(blocked)
         assertEquals(listOf(5785), blockedFreqs)
     }
+
+    @Test fun skipPinnedApBypassesOldBssidAndSharedDeadlineCapsRetryBudget() = runTest {
+        val now = { testScheduler.currentTime }
+        val seenTargets = mutableListOf<WifiApRetry.Target>()
+        val seenBudgets = mutableListOf<WifiApRetry.Budget>()
+        val result = WifiApRetry.join(
+            hint = null,
+            normalWaitMs = 60_000,
+            current = { true },
+            associated = { false },
+            protocolFrequency = 5785,
+            preferSuccessfulAp = true,
+            successfulAp = null,
+            now = now,
+            deadlineMillis = 12_000L,
+        ) { target, budget ->
+            seenTargets += target
+            seenBudgets += budget
+            if (target.frequency != null) {
+                delay(6_000L)
+                null
+            } else {
+                "connected-24g"
+            }
+        }
+        assertEquals("connected-24g", result)
+        assertEquals(2, seenTargets.size)
+        assertNull("skipPinnedAp must not pin stale 5GHz BSSID", seenTargets.first().bssid)
+        assertEquals(5785, seenTargets.first().frequency)
+        assertNull(seenTargets.last().frequency)
+        assertEquals(listOf(12_000L, 12_000L), seenBudgets.map { it.deadlineMillis })
+        assertEquals(6_000L, seenBudgets.last().associationWaitMs)
+
+        // 对照 1：无历史 AP、无声明频率，skipPinnedAp=false 启用扫描提示与 2.4GHz 抑制；skipPinnedAp=true 两者均关闭。
+        val normalScan = WifiJoiner.resolveSkipAwarePlan(
+            preferSuccessfulAp = true,
+            skipPinnedAp = false,
+            successfulAp = null,
+            declaredFrequency = null,
+            prefer5Ghz = true,
+            shizukuReady = true,
+            announcedAp = null,
+            require5GhzForCachedJoin = true,
+        )
+        assertNull(normalScan.directed)
+        assertTrue(normalScan.shouldResolveScanHint)
+        assertTrue(normalScan.suppressEarly2g)
+
+        val skippedNoHistory = WifiJoiner.resolveSkipAwarePlan(
+            preferSuccessfulAp = true,
+            skipPinnedAp = true,
+            successfulAp = null,
+            declaredFrequency = null,
+            prefer5Ghz = true,
+            shizukuReady = true,
+            announcedAp = null,
+            require5GhzForCachedJoin = true,
+        )
+        assertNull(skippedNoHistory.directed)
+        assertFalse(skippedNoHistory.shouldResolveScanHint)
+        assertFalse(skippedNoHistory.suppressEarly2g)
+
+        // 对照 2：保留历史 5GHz AP、无声明频率，skipPinnedAp=true 不锁定历史 AP 且解除 2.4GHz 抑制；skipPinnedAp=false 锁定历史 AP。
+        val old5gAp = CarWifiApMemory.AccessPoint("aa:bb:cc:dd:ee:55", 5785)
+        val skippedWithHistory = WifiJoiner.resolveSkipAwarePlan(
+            preferSuccessfulAp = true,
+            skipPinnedAp = true,
+            successfulAp = old5gAp,
+            declaredFrequency = null,
+            prefer5Ghz = true,
+            shizukuReady = true,
+            announcedAp = null,
+            require5GhzForCachedJoin = true,
+        )
+        assertNull(skippedWithHistory.directed)
+        assertFalse(skippedWithHistory.shouldResolveScanHint)
+        assertFalse(skippedWithHistory.suppressEarly2g)
+
+        val normalWithHistory = WifiJoiner.resolveSkipAwarePlan(
+            preferSuccessfulAp = true,
+            skipPinnedAp = false,
+            successfulAp = old5gAp,
+            declaredFrequency = null,
+            prefer5Ghz = true,
+            shizukuReady = true,
+            announcedAp = null,
+            require5GhzForCachedJoin = true,
+        )
+        assertEquals(old5gAp, normalWithHistory.directed)
+        assertFalse(normalWithHistory.shouldResolveScanHint)
+        assertTrue(normalWithHistory.suppressEarly2g)
+    }
 }

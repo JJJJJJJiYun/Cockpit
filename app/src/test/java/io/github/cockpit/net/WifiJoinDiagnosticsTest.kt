@@ -70,7 +70,20 @@ class WifiJoinDiagnosticsTest {
         assertEquals(StationProgress.ACTIVE, WifiJoinDiagnostics.stationProgress("true", SupplicantState.COMPLETED, false))
         assertEquals(StationProgress.IDLE, WifiJoinDiagnostics.stationProgress("false", SupplicantState.COMPLETED, false))
         assertEquals(StationProgress.IDLE, WifiJoinDiagnostics.stationProgress("unknown", SupplicantState.SCANNING, false))
-        assertEquals(StationProgress.UNKNOWN, WifiJoinDiagnostics.stationProgress("unknown", SupplicantState.COMPLETED, false))
+        assertEquals(StationProgress.COMPLETED_HIDDEN, WifiJoinDiagnostics.stationProgress("unknown", SupplicantState.COMPLETED, false))
+        assertEquals(StationProgress.COMPLETED_HIDDEN, WifiJoinDiagnostics.stationProgress("unknown", SupplicantState.COMPLETED, true))
         assertEquals(StationProgress.UNKNOWN, WifiJoinDiagnostics.stationProgress("false", SupplicantState.COMPLETED, true))
+    }
+
+    @Test fun hiddenCompletedStationProtectsPendingBmwRequestUntilUnavailable() {
+        assertEquals(true, StationProgress.COMPLETED_HIDDEN.mayVerifyNetwork)
+        assertEquals(true, StationProgress.COMPLETED_HIDDEN.ambiguous)
+        assertEquals(true, StationProgress.COMPLETED_HIDDEN.protectBmwRequest)
+        assertEquals(true, StationProgress.COMPLETED_HIDDEN.blocksBmwFallback(joining = false, unavailable = false, delivered = false))
+        assertEquals(false, StationProgress.COMPLETED_HIDDEN.blocksBmwFallback(joining = false, unavailable = true, delivered = false))
+        assertEquals(true, StationProgress.COMPLETED_HIDDEN.blocksBmwFallback(joining = false, unavailable = true, delivered = true))
+        assertEquals(null, WifiJoinDiagnostics.visibilityHint(fine = false, location = false, shizukuReady = true))
+        assertEquals(CarWifiFailure.LOCATION_DISABLED.message, WifiJoinDiagnostics.visibilityHint(fine = false, location = false, shizukuReady = false))
+        assertEquals(CarWifiFailure.SSID_HIDDEN.message, WifiJoinDiagnostics.visibilityHint(fine = false, location = true, shizukuReady = false))
     }
 }

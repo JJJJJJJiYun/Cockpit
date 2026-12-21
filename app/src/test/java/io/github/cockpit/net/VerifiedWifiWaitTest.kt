@@ -174,6 +174,36 @@ class VerifiedWifiWaitTest {
         assertEquals(400L, testScheduler.currentTime)
     }
 
+    @Test fun probeBeforeDeadlinePrefersDeliveredHandleAndRespectsDeadline() = runTest {
+        val now = { testScheduler.currentTime }
+        var delivered: String? = null
+        val wonByDelivery = VerifiedWifiWait.probeBeforeDeadline(
+            deadline = 5_000L, now = now, delivered = { delivered }, ready = { true },
+        ) {
+            delay(200)
+            delivered = "callback-net"
+            "system-net"
+        }
+        assertEquals("callback-net", wonByDelivery)
+
+        delivered = null
+        val timedOut = VerifiedWifiWait.probeBeforeDeadline(
+            deadline = 400L, now = now, delivered = { delivered }, ready = { true },
+        ) {
+            delay(500)
+            "late-net"
+        }
+        assertNull(timedOut)
+    }
+
+    @Test fun claimCandidateOnlyTakesOverWhenPendingCancelSucceeds() {
+        var delivered: String? = null
+        assertEquals("system-net", VerifiedWifiWait.claimCandidate("system-net", { delivered }) { true })
+        assertNull(VerifiedWifiWait.claimCandidate("system-net", { delivered }) { false })
+        delivered = "callback-net"
+        assertEquals("callback-net", VerifiedWifiWait.claimCandidate("system-net", { delivered }) { error("must not cancel") })
+    }
+
     @Test fun association_does_not_bypass_internet_safety_or_wrong_ap_checks() = runTest {
         for ((safe, bssid) in listOf(false to "aa:bb:cc:dd:ee:ff", true to "aa:bb:cc:dd:ee:00")) {
             val result = VerifiedWifiWait.await(600, { testScheduler.currentTime }, { true }) {

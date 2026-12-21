@@ -234,6 +234,7 @@ object CockpitRepo {
 
     @Volatile private var wifiJoiner: WifiJoiner? = null
     private val hotspotHandoff = CarHotspotReconnect.Handoff<WifiJoiner, Network>()
+    private val bmwPinnedApSkip = BmwPeerDisconnectPolicy.PinnedApSkipWindow()
     private val wifiRecoveryLease = io.github.cockpit.net.WifiRecoveryLease<WifiJoiner> { request ->
         if (request.release() == null && wifiJoiner === request) {
             hotspotHandoff.clear(request)
@@ -1012,6 +1013,7 @@ object CockpitRepo {
                             }
                             if (address != aclCarMac) {
                                 aclCarMac = address
+                                if (target == null && currentWifiRetryPeer() == null) iap2?.wakeOutboundForTarget()
                                 log("AUTO: 本轮 iAP2 目标锁定为 ACL 车机 $address（${bluetoothName(device) ?: "?"}）")
                             }
                             CarProfileGuard.noteCar(address)
@@ -3336,6 +3338,7 @@ object CockpitRepo {
                 CarProfileGuard.noteCar(mac)
                 sessionWifiSsid = ssid
                 boundNetwork = network
+                bmwPinnedApSkip.clear()
                 joinedNetwork = network
                 joinedSsid = ssid
                 watchSessionNetwork(context, network)
@@ -3987,8 +3990,12 @@ object CockpitRepo {
                 if (id6) return@runCatching devices.firstOrNull { it.address.equals(target, true) }
                 val bonded = devices.map { it.address }.toSet()
                 val knownBmw = devices.filter {
-                    io.github.cockpit.bluetooth.CarTargetPolicy.acceptsAcl(
-                        null, it.address, it.name.orEmpty(), knownCar = false, hasIap2 = false)
+                    io.github.cockpit.bluetooth.CarTargetPolicy.isBmwFallbackCandidate(
+                        name = it.name,
+                        knownCar = SettingsStore.isCarPaired(it.address),
+                        deviceClass = runCatching { it.bluetoothClass?.deviceClass }.getOrNull(),
+                        deviceType = runCatching { it.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN),
+                    )
                 }.map { it.address }.toSet()
                 val mac = BmwCaffProbe.target(profile.id, target, wakePeer ?: aclCarMac, bonded, knownBmw)
                 devices.firstOrNull { it.address == mac }
@@ -5514,6 +5521,12 @@ object CockpitRepo {
             graceful = graceful,
             wifiLost = wifiLost,
         )
+        if (disconnectPolicy.skipPinnedApOnNextJoin) {
+            bmwPinnedApSkip.arm(wifiReceiverKey() ?: receiver, SystemClock.elapsedRealtime())
+            log("BMW-WIFI-BAND: armed skip_pinned_ap_after_feedback_timeout ttlMs=${BmwPeerDisconnectPolicy.PinnedApSkipWindow.TTL_MS}")
+        } else if (graceful) {
+            bmwPinnedApSkip.clear()
+        }
         if (targetChangeCleanup == null) prepareEndpointHandoff(endOldRfcomm)
         releaseSessionResources(endOldRfcomm, keepListening, graceful, stopOrigin,
             closeTargetRfcommOnly = targetChangeCleanup != null,
@@ -5841,7 +5854,8 @@ object CockpitRepo {
     }
 
     /** Match this paired Bluetooth peer's fresh AP information before asking Wi-Fi to act. */
-    private suspend fun matchingPairedCarNetwork(context: Context, endpoint: CarPlayEndpoint, allowShell: Boolean = true): Network? {
+    private suspend fun matchingPairedCarNetwork(context: Context, endpoint: CarPlayEndpoint,
+        allowShell: Boolean = true, shellDeadlineMillis: Long? = null): Network? {
         val coordinator = iap2 ?: return null
         val peer = coordinator.activePeerAddress ?: return null
         val paired = coordinator.isSessionActive && SettingsStore.isCarPaired(peer) &&
@@ -5853,10 +5867,14 @@ object CockpitRepo {
             val info = cm.getNetworkCapabilities(network)?.transportInfo as? android.net.wifi.WifiInfo
             if (!matchesAdvertisedAp(network, endpoint.bluetoothHotspot?.bssid, info)) return@filter false
             val actual = CarWifiPolicy.visibleSsid(info?.ssid)
-                ?: if (networks.size == 1) currentWifiSsid(context, allowShell = allowShell) else null
+                ?: if (networks.size == 1) singleNetworkSsid(context, network, allowShell = allowShell,
+                    shellDeadlineMillis = shellDeadlineMillis) else null
             io.github.cockpit.net.CarWifiPolicy.samePairedHotspot(paired, !endpoint.proactive, endpoint.ssid, actual)
         }.singleOrNull()
     }
+
+    private fun hasShellQueryBudget(deadlineMillis: Long?): Boolean =
+        deadlineMillis == null || deadlineMillis - SystemClock.uptimeMillis() > 3_000L
 
     private fun matchesAdvertisedAp(network: Network, expected: String?, info: android.net.wifi.WifiInfo?): Boolean =
         wifiJoiner?.matchesAdvertisedAp(network, expected, info?.bssid) ?: CarWifiApMemory.matchesAdvertised(expected, info?.bssid)
@@ -6020,6 +6038,7 @@ object CockpitRepo {
     private suspend fun hotspotAssociation(context: Context, hotspot: BluetoothHotspot,
         includeJoining: Boolean = false,
         manualStations: Map<Network, android.net.wifi.WifiInfo>? = null,
+        shellDeadlineMillis: Long? = null,
     ): BluetoothHotspot.Association<Network> {
         val cm = context.getSystemService(ConnectivityManager::class.java)
         val lincoln = headUnitProfile.id == HeadUnitProfiles.LINCOLN_ID
@@ -6059,7 +6078,7 @@ object CockpitRepo {
         val connectedSsid = CarWifiPolicy.connectedStationSsid(station?.ssid, state)
         if (!includeJoining) {
             val currentSsid = connectedSsid ?: if (state == android.net.wifi.SupplicantState.COMPLETED)
-                currentWifiSsid(context) else null
+                currentWifiSsid(context, shellDeadlineMillis = shellDeadlineMillis) else null
             return hotspot.association(candidates, currentSsid)
         }
         val joiningSsid = CarWifiPolicy.joiningStationSsid(station?.ssid, state)
@@ -6124,6 +6143,7 @@ object CockpitRepo {
     }
 
     private suspend fun awaitBluetoothHotspotNetwork(context: Context, endpoint: CarPlayEndpoint, attempt: Long,
+        shellDeadlineMillis: Long? = null,
         credentialsCurrent: () -> Boolean): BluetoothHotspot.Association<Network> {
         val absent = BluetoothHotspot.Association<Network>(false, null)
         if (endpoint.proactive) return absent
@@ -6132,7 +6152,7 @@ object CockpitRepo {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return absent
         val result = BluetoothHotspot.awaitReadyAssociation(
             isCurrent = { currentBluetoothHotspot(attempt) == hotspot && credentialsCurrent() },
-            observe = { hotspotAssociation(context, hotspot) },
+            observe = { hotspotAssociation(context, hotspot, shellDeadlineMillis = shellDeadlineMillis) },
             isReady = { network -> CarWifiPolicy.hasUsableAddress(cm.getLinkProperties(network)) },
             onPending = {
                 log("WIFI-REUSE: attempt=$attempt 已关联车机热点，等待唯一 Wi-Fi 句柄和地址")
@@ -6146,10 +6166,11 @@ object CockpitRepo {
 
     /** Recheck the live OS link; a remembered handle or a shared SSID alone is insufficient. */
     private suspend fun reusableCarNetwork(context: Context, endpoint: CarPlayEndpoint, explain: Boolean = false,
-        matchedAssociation: Network? = null, allowShell: Boolean = true): Network? {
+        matchedAssociation: Network? = null, allowShell: Boolean = true, shellDeadlineMillis: Long? = null): Network? {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
         val lincoln = headUnitProfile.id == HeadUnitProfiles.LINCOLN_ID
-        val pairedAssociation = matchedAssociation ?: if (lincoln) null else matchingPairedCarNetwork(context, endpoint, allowShell)
+        val pairedAssociation = matchedAssociation ?: if (lincoln) null
+            else matchingPairedCarNetwork(context, endpoint, allowShell, shellDeadlineMillis)
         if (pairedAssociation != null && matchesAdvertisedAp(pairedAssociation, endpoint.bluetoothHotspot?.bssid,
                 cm.getNetworkCapabilities(pairedAssociation)?.transportInfo as? android.net.wifi.WifiInfo)) {
             val hasAddress = CarWifiPolicy.hasUsableAddress(cm.getLinkProperties(pairedAssociation))
@@ -6191,7 +6212,8 @@ object CockpitRepo {
             val info = caps?.transportInfo as? android.net.wifi.WifiInfo
             if (!matchesAdvertisedAp(network, endpoint.bluetoothHotspot?.bssid, info)) return@filter false
             val ssid = CarWifiPolicy.visibleSsid(info?.ssid)
-                ?: if (networks.size == 1) currentWifiSsid(context, allowShell = allowShell) else null
+                ?: if (networks.size == 1) singleNetworkSsid(context, network, allowShell = allowShell,
+                    shellDeadlineMillis = shellDeadlineMillis) else null
             val hasAddress = CarWifiPolicy.hasUsableAddress(lp)
             val route = lp?.routes?.any { r -> r.destination.prefixLength > 0 && peers.any { r.destination.contains(it) } } == true
             val pinnedSame = network == joinedNetwork && !joinedSsid.isNullOrBlank() && joinedSsid == endpoint.ssid
@@ -6559,6 +6581,7 @@ object CockpitRepo {
                 if (retryTarget != null && endpoint.bluetoothHotspot?.peer.equals(retryTarget.peer, true))
                     wifiReceiverMac = retryTarget.peer
                 boundNetwork = reuse
+                bmwPinnedApSkip.clear()
                 commitExtraWifiWakeOnBind(context, attempt, reuse,
                     endpoint.bluetoothHotspot?.peer ?: bmwInvitationPeer(attempt) ?: knownWifiReceiver(endpoint.ssid) ?: wifiReceiverMac,
                     verifiedHandoff = true)
@@ -6633,9 +6656,16 @@ object CockpitRepo {
         val ssid = endpoint.ssid
         val psk = endpoint.passphrase
         var matchingAfterScan: Network? = null
+        var joinDeadline: Long? = null
         val network = if (!ssid.isNullOrBlank() && psk != null) {
             val hotspot = requestHotspot()?.takeIf { endpoint.canRequestHotspot(it) }
             val preferSuccessfulAp = preferSuccessfulBmwAp() && hotspot != null
+            val joinPeer = hotspot?.peer ?: currentBluetoothHotspot(attempt)?.peer ?: sessionReceiverMac ?: wifiReceiverMac
+            val skipPinnedAp = preferSuccessfulAp && bmwPinnedApSkip.shouldSkip(joinPeer, SystemClock.elapsedRealtime())
+            if (skipPinnedAp) {
+                log("BMW-WIFI-BAND: skip_pinned_ap_after_feedback_timeout=true; bypassing exact BSSID pin")
+            }
+            joinDeadline = if (preferSuccessfulAp) SystemClock.uptimeMillis() + WifiJoiner.SPECIFIER_WAIT_MS else null
             val cachedHandoffAdvertiser = ctrlAdvertiser.takeIf { (afterCachedJoin || pairedManualBmw) && !replacingCredentials }
             push(link = LinkState.Negotiating("连接车机局域网，首次请确认系统提示"))
             log("WIFI: 加入热点 $ssid，方式=Cockpit 专用局域网（最多60s）；其它 App 保留系统互联网")
@@ -6643,11 +6673,13 @@ object CockpitRepo {
                 guardEverySubmission = pairedManualBmw,
                 securityType = endpoint.wifiSecurityType, channel = endpoint.wifiChannel,
                 advertisedBssid = hotspot?.bssid,
-                rememberedBssid = SettingsStore.carHotspotBssid(
+                rememberedBssid = if (skipPinnedAp) null else SettingsStore.carHotspotBssid(
                     currentBluetoothHotspot(attempt)?.peer ?: sessionReceiverMac ?: wifiReceiverMac ?: SettingsStore.targetCarMac, ssid),
                 preferSuccessfulAp = preferSuccessfulAp,
+                skipPinnedAp = skipPinnedAp,
                 retryMissingAp = hotspot != null && headUnitProfile.id == HeadUnitProfiles.BMW_ID85.id,
-                successfulAp = if (preferSuccessfulAp) SettingsStore.carHotspotAp(hotspot?.peer, ssid) else null,
+                successfulAp = if (preferSuccessfulAp && !skipPinnedAp) SettingsStore.carHotspotAp(hotspot?.peer, ssid) else null,
+                deadlineMillis = joinDeadline,
                 channelCurrent = { endpoints?.joinChannelChanged(endpoint) != true },
                 associationInProgress = {
                     hotspot != null && endpoint.canRequestHotspot(requestHotspot()) &&
@@ -6657,7 +6689,9 @@ object CockpitRepo {
                     ensureCurrent()
                     if (replacingCredentials) null
                     else {
-                        val association = awaitBluetoothHotspotNetwork(context, endpoint, attempt) { !credentialsSuperseded() }
+                        val association = awaitBluetoothHotspotNetwork(context, endpoint, attempt, shellDeadlineMillis = joinDeadline) {
+                            !credentialsSuperseded()
+                        }
                         matchingAfterScan = association.network
                         associationPendingAfterScan = association.associated && association.network == null
                         association.network
@@ -6665,7 +6699,8 @@ object CockpitRepo {
                 },
                 verifiedFallback = { allowShell ->
                     ensureCurrent()
-                    if (replacingCredentials) null else reusableCarNetwork(context, endpoint, allowShell = allowShell)
+                    if (replacingCredentials) null else reusableCarNetwork(context, endpoint,
+                        allowShell = allowShell, shellDeadlineMillis = joinDeadline)
                 },
                 submitRequest = { request ->
                     if (cachedHandoffAdvertiser == null) {
@@ -6694,11 +6729,19 @@ object CockpitRepo {
         } else null
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
         ensureCurrent()
-        val effective = network ?: if (replacingCredentials || credentialsSuperseded()) null else {
+        suspend fun recheckNetwork(): Network? {
             if (lincoln || (afterCachedJoin || pairedManualBmw) && associationPendingAfterScan) {
-                matchingAfterScan = awaitBluetoothHotspotNetwork(context, endpoint, attempt) { !credentialsSuperseded() }.network
+                matchingAfterScan = awaitBluetoothHotspotNetwork(context, endpoint, attempt, shellDeadlineMillis = joinDeadline) {
+                    !credentialsSuperseded()
+                }.network
             }
-            matchingAfterScan ?: reusableCarNetwork(context, endpoint, explain = true)
+            return matchingAfterScan ?: reusableCarNetwork(context, endpoint, explain = true,
+                allowShell = true, shellDeadlineMillis = joinDeadline)
+        }
+        val effective = network ?: when {
+            replacingCredentials || credentialsSuperseded() -> null
+            joinDeadline == null -> recheckNetwork()
+            else -> withTimeoutOrNull(joinDeadline - SystemClock.uptimeMillis()) { recheckNetwork() }
         }
         autoConnectChanges.lock()
         try {
@@ -6761,6 +6804,7 @@ object CockpitRepo {
             if (retryTarget != null && requestHotspot()?.peer.equals(retryTarget.peer, true))
                 wifiReceiverMac = retryTarget.peer
             boundNetwork = effective
+            bmwPinnedApSkip.clear()
             commitExtraWifiWakeOnBind(context, attempt, effective,
                 endpoint.bluetoothHotspot?.peer ?: bmwInvitationPeer(attempt) ?: knownWifiReceiver(ssid) ?: wifiReceiverMac,
                 verifiedHandoff = true)
@@ -6948,14 +6992,12 @@ object CockpitRepo {
         }
         val restoreWaitMs = 12_000L
         val restoreDeadline = SystemClock.uptimeMillis() + restoreWaitMs
-        fun observedBssid(network: Network): String? {
-            val info = cm.getNetworkCapabilities(network)?.transportInfo as? android.net.wifi.WifiInfo
-            return CarWifiApMemory.normalize(info?.bssid) ?: joiner.observedApFor(network)?.bssid
-        }
         fun acceptsLiveAp(network: Network): Boolean? {
             if (!bmwRecovery) return true
+            val info = cm.getNetworkCapabilities(network)?.transportInfo as? android.net.wifi.WifiInfo
+            if (CarWifiPolicy.visibleSsid(info?.ssid)?.let { it != credentials.ssid } == true) return false
             val report = latestCredentials() ?: return true
-            val observed = observedBssid(network)
+            val observed = CarWifiApMemory.normalize(info?.bssid) ?: joiner.observedApFor(network)?.bssid
             if (cachedJoin.matchesAssociatedAp(report, observed)) return true
             return false.takeIf { observed != null || !cachedJoin.canReuse(report) }
         }
@@ -6963,15 +7005,21 @@ object CockpitRepo {
             val aclAgeMs = acl?.let { SystemClock.elapsedRealtime() - it.observedAt }
             log("CAR-WIFI-RESUME: 尝试重新接入已配对车机的专用 Wi-Fi aclAgeMs=${aclAgeMs ?: "manual"}")
             val preferSuccessfulAp = preferSuccessfulBmwAp()
+            val skipPinnedAp = preferSuccessfulAp && bmwPinnedApSkip.shouldSkip(receiver, SystemClock.elapsedRealtime())
+            if (skipPinnedAp) {
+                log("BMW-WIFI-BAND: skip_pinned_ap_after_feedback_timeout=true; bypassing exact BSSID pin in cached resume")
+            }
             val result = withTimeoutOrNull((restoreDeadline - SystemClock.uptimeMillis()).coerceAtLeast(0)) {
                 joiner.joinCarHotspotSilently(credentials.ssid, credentials.passphrase,
                     securityType = credentials.securityType,
                     guardEverySubmission = pairedManualBmw,
                     credentialsCurrent = { stillNeedsNetwork() && current() },
-                    rememberedBssid = SettingsStore.carHotspotBssid(receiver, credentials.ssid),
+                    rememberedBssid = if (skipPinnedAp) null else SettingsStore.carHotspotBssid(receiver, credentials.ssid),
                     preferSuccessfulAp = preferSuccessfulAp,
-                    successfulAp = if (preferSuccessfulAp) SettingsStore.carHotspotAp(receiver, credentials.ssid) else null,
+                    skipPinnedAp = skipPinnedAp,
+                    successfulAp = if (preferSuccessfulAp && !skipPinnedAp) SettingsStore.carHotspotAp(receiver, credentials.ssid) else null,
                     joinWaitMs = if (preferSuccessfulAp) restoreWaitMs else WifiJoiner.SPECIFIER_WAIT_MS,
+                    deadlineMillis = restoreDeadline.takeIf { preferSuccessfulAp },
                     associationInProgress = { current() && systemAssociationPresent() },
                     mayStartRequest = {
                         if (!yieldedToSystem && (acl != null || pairedManualBmw) && systemAssociationPresent()) yieldedToSystem = true
@@ -6980,7 +7028,7 @@ object CockpitRepo {
                     submitRequest = { request -> submitRequest({ stillNeedsNetwork(beforeSubmit = true) }, request) },
                     onRequestSubmitted = cachedJoin::markSubmitted,
                     latestDeclaredChannel = { latestCredentials()?.wifiChannel },
-                    require5GhzForCachedJoin = preferSuccessfulAp && acl != null)
+                    require5GhzForCachedJoin = preferSuccessfulAp && acl != null && !skipPinnedAp)
             }
             val network = (result as? WifiJoiner.JoinResult.Joined)?.network
             if (network == null) {
@@ -7033,6 +7081,7 @@ object CockpitRepo {
                         joinedSsid = credentials.ssid
                         joinedNetwork = network
                         boundNetwork = network
+                        bmwPinnedApSkip.clear()
                         if (ctrlBinding != null)
                             recoveryApProof.set(RecoveryApProof(advertiser, network, receiver, ctrlBinding.bssid))
                     }
@@ -7181,12 +7230,36 @@ object CockpitRepo {
         CarWifiPolicy.connectedStationSsid(it.ssid, it.supplicantState)
     }
 
-    private suspend fun currentWifiSsid(context: Context, station: android.net.wifi.WifiInfo? = wifiStationInfo(context),
-        allowShell: Boolean = true): String? {
+    /** A shell query can straddle a handover. Its station name must still refer to the same sole Wi-Fi. */
+    private suspend fun singleNetworkSsid(
+        context: Context,
+        network: Network,
+        allowShell: Boolean,
+        shellDeadlineMillis: Long? = null,
+    ): String? {
+        val ssid = currentWifiSsid(context, allowShell = allowShell, shellDeadlineMillis = shellDeadlineMillis) ?: return null
+        return ssid.takeIf { !preferSuccessfulBmwAp() || wifiNetworks(context).singleOrNull() == network }
+    }
+
+    private suspend fun currentWifiSsid(
+        context: Context,
+        station: android.net.wifi.WifiInfo? = wifiStationInfo(context),
+        allowShell: Boolean = true,
+        shellDeadlineMillis: Long? = null,
+    ): String? {
         if (CarWifiPolicy.isStationJoining(station?.supplicantState)) return null
         CarWifiPolicy.connectedStationSsid(station?.ssid, station?.supplicantState)?.let { return it }
-        if (!allowShell || !ShizukuTools.isReady) return null
-        val out = runCatching { ShizukuTools.exec("cmd wifi status", 3_000) }.getOrNull()?.out
+        if (!allowShell || !hasShellQueryBudget(shellDeadlineMillis) || !ShizukuTools.isReady) return null
+        if (preferSuccessfulBmwAp()) {
+            val attempt = connectionAttemptId
+            val request = wifiJoiner
+            return ShizukuTools.readWifi {
+                connectionAttemptId == attempt && wifiJoiner === request && hasShellQueryBudget(shellDeadlineMillis)
+            }?.let(CarWifiApMemory::singleConnectedSsid)
+        }
+        val out = runCatching {
+            ShizukuTools.exec("cmd wifi status", 3_000) { hasShellQueryBudget(shellDeadlineMillis) }
+        }.getOrNull()?.out
         val match = out?.let { Regex("connected\\s+to\\s+\"([^\"]*)\"").find(it) }
         return match?.groupValues?.get(1)?.ifBlank { null }
     }

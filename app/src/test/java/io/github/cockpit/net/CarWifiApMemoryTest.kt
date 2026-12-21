@@ -59,4 +59,16 @@ class CarWifiApMemoryTest {
             "WifiInfo: SSID: \"fake, BSSID: 12:22:33:44:55:66, IP: /172.16.1.2\"", setOf("172.16.1.2"), "car"))
         assertNull(CarWifiApMemory.recordFromStatus(info().replace("COMPLETED", "DISCONNECTED"), setOf("172.16.1.2"), "car"))
     }
+
+    @Test fun singleConnectedSsidRejectsMultiStaAndIncompleteStations() {
+        val single = "Wi-Fi is connected to \"DIRECT-BMW 16194\"\n" +
+            "WifiInfo: SSID: \"DIRECT-BMW 16194\", BSSID: 3a:f9:f5:c6:8c:3c, Supplicant state: COMPLETED"
+        assertEquals("DIRECT-BMW 16194", CarWifiApMemory.singleConnectedSsid(single))
+
+        val multiSta = single + "\nWifiInfo: SSID: \"HomeWiFi\", BSSID: 12:22:33:44:55:66, Supplicant state: COMPLETED"
+        assertNull(CarWifiApMemory.singleConnectedSsid(multiSta))
+
+        val incomplete = single.replace("COMPLETED", "ASSOCIATING")
+        assertNull(CarWifiApMemory.singleConnectedSsid(incomplete))
+    }
 }
