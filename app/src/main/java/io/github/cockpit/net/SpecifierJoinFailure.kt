@@ -1,10 +1,16 @@
 package io.github.cockpit.net
 
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal enum class CarWifiFailure(val code: String, val message: String) {
     BIND_REFUSED("android_refused", "已连接车机热点，但 Android 拒绝为 Cockpit 绑定此网络"),
+    BIND_REFUSED_VPN(
+        "android_refused_vpn",
+        "已连接车机热点，但检测到 VPN 拦截了网络绑定。请在代理软件中将 Cockpit 加入绕过名单，或关闭系统「屏蔽未通过 VPN 的连接」后重试。",
+    ),
     BIND_EXCEPTION("android_exception", "Android 为 Cockpit 绑定车机网络时发生异常"),
     CHECK_EXCEPTION("android_exception", "Android 查询车机网络状态时发生异常"),
     CAPABILITIES_UNAVAILABLE("capabilities_unavailable", "Android 暂未提供车机热点的网络信息"),
@@ -20,7 +26,20 @@ internal enum class CarWifiFailure(val code: String, val message: String) {
     ASSOCIATION_FAILED("association", "Android 报告与车机热点关联失败"),
     AUTHENTICATION_FAILED("authentication", "Android 报告车机热点认证失败"),
     IP_PROVISIONING_FAILED("ip_provisioning", "Android 报告未能为车机热点分配 IP 地址"),
-    USER_REJECTED("user_reject", "Android 报告用户拒绝了车机热点连接请求"),
+    USER_REJECTED("user_reject", "Android 报告用户拒绝了车机热点连接请求");
+
+    companion object {
+        fun classifyBindRefusal(defaultNetworkIsVpn: Boolean): CarWifiFailure =
+            if (defaultNetworkIsVpn) BIND_REFUSED_VPN else BIND_REFUSED
+
+        fun isVpnBindRefusalReason(reason: String): Boolean =
+            reason.contains(BIND_REFUSED_VPN.message)
+
+        fun isActiveDefaultVpn(cm: ConnectivityManager): Boolean = runCatching {
+            val active = cm.activeNetwork ?: return false
+            cm.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }.getOrDefault(false)
+    }
 }
 
 /** onUnavailable covers refusal AND the system request timeout; it does not identify the cause. */

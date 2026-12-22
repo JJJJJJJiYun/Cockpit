@@ -86,4 +86,13 @@ class WifiJoinDiagnosticsTest {
         assertEquals(CarWifiFailure.LOCATION_DISABLED.message, WifiJoinDiagnostics.visibilityHint(fine = false, location = false, shizukuReady = false))
         assertEquals(CarWifiFailure.SSID_HIDDEN.message, WifiJoinDiagnostics.visibilityHint(fine = false, location = true, shizukuReady = false))
     }
+
+    @Test fun vpnDefaultNetworkClassifiesBindRefusalWithActionableReason() {
+        assertEquals(CarWifiFailure.BIND_REFUSED_VPN, CarWifiFailure.classifyBindRefusal(defaultNetworkIsVpn = true))
+        assertEquals(CarWifiFailure.BIND_REFUSED, CarWifiFailure.classifyBindRefusal(defaultNetworkIsVpn = false))
+        assertEquals(true, CarWifiFailure.isVpnBindRefusalReason(CarWifiFailure.BIND_REFUSED_VPN.message))
+        assertEquals(true, CarWifiFailure.isVpnBindRefusalReason("会话异常: ${CarWifiFailure.BIND_REFUSED_VPN.message}"))
+        assertEquals(false, CarWifiFailure.isVpnBindRefusalReason(CarWifiFailure.BIND_REFUSED.message))
+        assertEquals(false, CarWifiFailure.isVpnBindRefusalReason("其他连接错误"))
+    }
 }

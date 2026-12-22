@@ -191,12 +191,15 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "没有匹配本车且可绑定的有效网络" -> R.string.status_no_network
         "没有匹配本车的有效网络" -> R.string.status_no_matching_network
         CarWifiFailure.BIND_REFUSED.message -> R.string.status_car_hotspot_bind_refused
+        CarWifiFailure.BIND_REFUSED_VPN.message -> R.string.status_car_hotspot_bind_refused_vpn
         CarWifiFailure.BIND_EXCEPTION.message -> R.string.status_car_hotspot_bind_exception
         CarWifiFailure.CHECK_EXCEPTION.message -> R.string.status_car_hotspot_check_exception
         CarWifiFailure.CAPABILITIES_UNAVAILABLE.message -> R.string.status_car_hotspot_network_details
         CarWifiFailure.NOT_WIFI.message -> R.string.status_car_hotspot_not_wifi
         CarWifiFailure.AP_MISMATCH.message -> R.string.status_car_hotspot_ap_mismatch
         CarWifiFailure.UNVERIFIED_NETWORK.message -> R.string.status_car_hotspot_unverified
+        CarWifiFailure.SSID_HIDDEN.message -> R.string.status_car_hotspot_ssid_hidden
+        CarWifiFailure.LOCATION_DISABLED.message -> R.string.status_car_hotspot_location_disabled
         CarWifiFailure.NO_USABLE_ADDRESS.message -> R.string.status_car_hotspot_no_usable_address
         CarWifiFailure.NO_INVITATION_ROUTE.message -> R.string.status_car_hotspot_no_invitation_route
         CarWifiFailure.ACCESS_POINT_NOT_FOUND.message -> R.string.status_car_hotspot_not_found

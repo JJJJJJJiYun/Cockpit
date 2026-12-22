@@ -1806,7 +1806,9 @@ object CockpitRepo {
                 context.applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)?.isWifiEnabled == false
             }.getOrDefault(false)
             if (!hasCurrentSession && !ShizukuTools.verifyReady() && !manual &&
-                (SettingsStore.carSource == "car_ui" || (wifiCurrentlyOff && SettingsStore.autoEnableWifiOnConnect))) {
+                (SettingsStore.carSource == "car_ui" ||
+                    (wifiCurrentlyOff && SettingsStore.autoEnableWifiOnConnect) ||
+                    (SettingsStore.internalAdbPaired && io.github.cockpit.net.VpnDisconnectController.hasAnyActiveVpn(context.applicationContext)))) {
                 // Wait outside autoConnectChanges. Keep the original peer, timestamp and service ticket.
                 ShizukuTools.awaitWakeGrant()
             }
@@ -2104,6 +2106,52 @@ object CockpitRepo {
                         )
                     }
                 } else null
+                // 启动连接时自动检测并静默关闭 FlClash 之外的第三方 VPN，避免阻塞车机热点 bindProcessToNetwork。
+                val vpnCleanupJob = if (ShizukuTools.isReady ||
+                    io.github.cockpit.net.VpnDisconnectController.hasAnyActiveVpn(context.applicationContext)) {
+                    val appCtx = context.applicationContext
+                    launch(Dispatchers.IO) {
+                        try {
+                            when (val res = io.github.cockpit.net.VpnDisconnectController.disconnectActiveVpns(
+                                appCtx,
+                                preserveFlClash = true,
+                            )) {
+                                is io.github.cockpit.net.VpnDisconnectResult.Disconnected -> {
+                                    val stopped = res.stoppedPackages.joinToString(",")
+                                    val kept = if (res.keptProtectedLabels.isNotEmpty()) {
+                                        " kept=${res.keptProtectedLabels.joinToString(",")}"
+                                    } else {
+                                        ""
+                                    }
+                                    log("VPN-AUTO-OFF: attempt=$attempt 已自动关闭非 FlClash VPN：pkgs=$stopped$kept")
+                                }
+                                is io.github.cockpit.net.VpnDisconnectResult.ProtectedOnly -> {
+                                    log("VPN-AUTO-OFF: attempt=$attempt 仅检测到受保护 VPN（${res.protectedLabels.joinToString(",")}），按规则保留")
+                                }
+                                is io.github.cockpit.net.VpnDisconnectResult.StillActiveAfterStop -> {
+                                    log("VPN-AUTO-OFF: attempt=$attempt 自动关闭后仍活跃 pkgs=${res.remainingPackages.joinToString(",")} alwaysOn=${res.alwaysOnSuspected}")
+                                }
+                                is io.github.cockpit.net.VpnDisconnectResult.EngineNotReady -> {
+                                    if (res.cmActiveVpn) {
+                                        log("VPN-AUTO-OFF: attempt=$attempt 检测到活跃 VPN 但内置引擎未就绪，跳过自动关闭")
+                                    }
+                                }
+                                is io.github.cockpit.net.VpnDisconnectResult.UnsupportedVpn -> {
+                                    log("VPN-AUTO-OFF: attempt=$attempt 检测到系统/内置 VPN（${res.detail}），无法自动关闭")
+                                }
+                                is io.github.cockpit.net.VpnDisconnectResult.UnknownOwner -> {
+                                    log("VPN-AUTO-OFF: attempt=$attempt 检测到活跃 VPN 但未能识别归属包名，跳过自动关闭")
+                                }
+                                is io.github.cockpit.net.VpnDisconnectResult.NoActiveVpn,
+                                is io.github.cockpit.net.VpnDisconnectResult.Busy -> Unit
+                            }
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (t: Throwable) {
+                            log("VPN-AUTO-OFF: attempt=$attempt 自动检测/关闭异常（忽略并继续连接）：${t.message ?: t.javaClass.simpleName}")
+                        }
+                    }
+                } else null
                 if (OplusDeviceBrand.isOplus() && carWithProvider == CarWithSourceProvider.Oppo) {
                     if (SettingsStore.oppoAutoPauseQuickConnect) {
                         // Trigger SpikeShell bind on the repo-level scope so pre-connect timeout
@@ -2173,6 +2221,16 @@ object CockpitRepo {
                     }
                 }
                 staleSdpRefreshJob?.join()
+                if (vpnCleanupJob != null) {
+                    val vpnWaitStartMs = SystemClock.elapsedRealtime()
+                    val vpnCompleted = kotlinx.coroutines.withTimeoutOrNull(2_000L) {
+                        vpnCleanupJob.join()
+                        true
+                    } == true
+                    if (!vpnCompleted) {
+                        log("VPN-AUTO-OFF: attempt=$attempt 握手前等待已达 2000ms，放行建连并在后台继续收尾（elapsedMs=${SystemClock.elapsedRealtime() - vpnWaitStartMs}）")
+                    }
+                }
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 runConnect(context.applicationContext, attempt, wakePeer, manual, systemPrompt, suppressManualWindow)
             }
@@ -2980,7 +3038,7 @@ object CockpitRepo {
             if (changed) {
                 if (!adoptRetainedWifi(network, PairingEvidence.receiverKey(target))) return
                 if (!cm.bindProcessToNetwork(network)) {
-                    log("WIFI-INVITE: 当前 Wi-Fi 绑定失败，继续等车机热点/邀请")
+                    log("WIFI-INVITE: 当前 Wi-Fi 绑定失败 vpn=${CarWifiFailure.isActiveDefaultVpn(cm)}，继续等车机热点/邀请")
                     return
                 }
                 wifiReceiverMac = target
@@ -3389,7 +3447,7 @@ object CockpitRepo {
                 val previous = cm.boundNetworkForProcess
                 if (!runCatching { cm.bindProcessToNetwork(network) }.getOrDefault(false)) {
                     boundReservation?.let(::releaseExtraWifiWake)
-                    log("WIFI-RESUME: 已知车机网络绑定失败，等待下次检查")
+                    log("WIFI-RESUME: 已知车机网络绑定失败 vpn=${CarWifiFailure.isActiveDefaultVpn(cm)}，等待下次检查")
                     return
                 }
                 if (bmwInvitationPeer(attempt)?.equals(mac, true) == false ||
@@ -6389,7 +6447,7 @@ object CockpitRepo {
         if (failure != null) return reject(failure)
         val bindFailure = try {
             if (cm.boundNetworkForProcess == network || cm.bindProcessToNetwork(network)) null
-            else CarWifiFailure.BIND_REFUSED
+            else CarWifiFailure.classifyBindRefusal(CarWifiFailure.isActiveDefaultVpn(cm))
         } catch (error: RuntimeException) {
             log("WIFI-REUSE: invitation attempt=$attempt bind exception=${error.javaClass.simpleName}")
             CarWifiFailure.BIND_EXCEPTION
@@ -6632,7 +6690,7 @@ object CockpitRepo {
                     when {
                         cm.boundNetworkForProcess == reuse -> { log("$bindTrace phase=bind result=already_bound"); null }
                         cm.bindProcessToNetwork(reuse) -> { log("$bindTrace phase=bind result=ok"); null }
-                        else -> CarWifiFailure.BIND_REFUSED
+                        else -> CarWifiFailure.classifyBindRefusal(CarWifiFailure.isActiveDefaultVpn(cm))
                     }
                 } catch (error: RuntimeException) {
                     log("$bindTrace phase=bind exception=${error.javaClass.simpleName}")

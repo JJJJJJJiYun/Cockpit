@@ -145,12 +145,15 @@
     <string name="status_no_network">No matching receiver network available</string>
     <string name="status_no_matching_network">No network matches this receiver</string>
     <string name="status_car_hotspot_bind_refused">Connected to the receiver hotspot, but Android refused to bind Cockpit to this network</string>
+    <string name="status_car_hotspot_bind_refused_vpn">Connected to the receiver hotspot, but a VPN blocked network binding. Bypass Cockpit in your VPN app or turn off “Block connections without VPN”, then retry.</string>
     <string name="status_car_hotspot_bind_exception">Android encountered an error while binding Cockpit to the receiver network</string>
     <string name="status_car_hotspot_check_exception">Android encountered an error while checking the receiver network</string>
     <string name="status_car_hotspot_network_details">Android has not provided network information for the receiver hotspot yet</string>
     <string name="status_car_hotspot_not_wifi">Android returned a network that is not Wi-Fi</string>
     <string name="status_car_hotspot_ap_mismatch">The current Wi-Fi access point does not match the receiver hotspot for this attempt</string>
     <string name="status_car_hotspot_unverified">Cockpit could not verify that this network belongs to the receiver for this attempt</string>
+    <string name="status_car_hotspot_ssid_hidden">Connected to Wi-Fi, but the SSID is hidden and cannot be verified as the receiver hotspot. Grant precise location permission to Cockpit or verify built-in Shizuku access, then retry.</string>
+    <string name="status_car_hotspot_location_disabled">Connected to Wi-Fi, but the receiver hotspot could not be verified. Enable Location Services and grant precise location permission to Cockpit, or verify built-in Shizuku access, then retry.</string>
     <string name="status_car_hotspot_no_usable_address">The receiver hotspot has no usable local IP address yet</string>
     <string name="status_car_hotspot_no_invitation_route">The receiver hotspot has no local route to the invitation address</string>
     <string name="status_waiting_for_invitation_after_wifi_failure">Waiting for a new receiver invitation · %1$s</string>

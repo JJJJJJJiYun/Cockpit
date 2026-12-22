@@ -484,4 +484,10 @@ class BmwManualReconnectTest {
         retry.bound()
         assertFalse(retry.waiting)
     }
+
+    @Test fun vpnBindRefusalExitsWaitImmediatelyWhilePlainBindRefusalStaysPending() {
+        assertEquals("bind_pending", BmwManualReconnect.bindingWaitStage(CarWifiFailure.BIND_REFUSED))
+        assertEquals("bind_pending", BmwManualReconnect.bindingWaitStage(CarWifiFailure.BIND_EXCEPTION))
+        assertNull(BmwManualReconnect.bindingWaitStage(CarWifiFailure.BIND_REFUSED_VPN))
+    }
 }

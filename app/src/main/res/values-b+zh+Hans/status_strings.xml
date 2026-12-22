@@ -145,12 +145,15 @@
     <string name="status_no_network">没有匹配本车且可绑定的有效网络</string>
     <string name="status_no_matching_network">没有匹配本车的有效网络</string>
     <string name="status_car_hotspot_bind_refused">已连接车机热点，但 Android 拒绝为 Cockpit 绑定此网络</string>
+    <string name="status_car_hotspot_bind_refused_vpn">已连接车机热点，但检测到 VPN 拦截了网络绑定。请在代理软件中将 Cockpit 加入绕过名单，或关闭系统「屏蔽未通过 VPN 的连接」后重试。</string>
     <string name="status_car_hotspot_bind_exception">Android 为 Cockpit 绑定车机网络时发生异常</string>
     <string name="status_car_hotspot_check_exception">Android 查询车机网络状态时发生异常</string>
     <string name="status_car_hotspot_network_details">Android 暂未提供车机热点的网络信息</string>
     <string name="status_car_hotspot_not_wifi">系统返回的网络不是 Wi-Fi</string>
     <string name="status_car_hotspot_ap_mismatch">当前 Wi-Fi 接入点与本轮车机热点不匹配</string>
     <string name="status_car_hotspot_unverified">无法确认当前网络属于本轮车机</string>
+    <string name="status_car_hotspot_ssid_hidden">系统已连接 Wi-Fi，但看不到网络名称，无法确认是否为车机热点。请允许 Cockpit 使用精确位置，或确认内置 Shizuku 授权后重试。</string>
+    <string name="status_car_hotspot_location_disabled">系统已连接 Wi-Fi，但无法确认车机热点。请开启定位服务并允许 Cockpit 使用精确位置，或确认内置 Shizuku 授权后重试。</string>
     <string name="status_car_hotspot_no_usable_address">车机热点尚无可用的本地 IP 地址</string>
     <string name="status_car_hotspot_no_invitation_route">当前车机热点没有通往邀请地址的本地路由</string>
     <string name="status_waiting_for_invitation_after_wifi_failure">等待车机新邀请：%1$s</string>

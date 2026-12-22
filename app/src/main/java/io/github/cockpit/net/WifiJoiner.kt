@@ -1007,9 +1007,14 @@ class WifiJoiner(
             onFailure(CarWifiFailure.BIND_EXCEPTION)
             return false
         }
-        if (ok) boundNetwork.set(network)
-        diagnose("$prefix phase=bind result=${if (ok) "ok" else "android_refused"}")
-        if (!ok) onFailure(CarWifiFailure.BIND_REFUSED)
+        if (ok) {
+            boundNetwork.set(network)
+            diagnose("$prefix phase=bind result=ok")
+        } else {
+            val failure = CarWifiFailure.classifyBindRefusal(CarWifiFailure.isActiveDefaultVpn(connectivityManager))
+            diagnose("$prefix phase=bind result=${failure.code}")
+            onFailure(failure)
+        }
         ok
     }
 

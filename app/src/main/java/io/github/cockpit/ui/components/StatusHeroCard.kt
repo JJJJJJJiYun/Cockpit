@@ -28,13 +28,23 @@ import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import android.widget.Toast
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import io.github.cockpit.net.VpnDisconnectController
+import io.github.cockpit.net.VpnDisconnectResult
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -442,7 +452,7 @@ private fun HeroHeadline(
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary,
-                    maxLines = 3,
+                    maxLines = 4,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
@@ -587,6 +597,109 @@ private fun HeroActionDock(
                     onToggle = { onToggleAutoConnect(!autoConnectEnabled) },
                 )
             }
+        }
+        if (link is LinkState.Failed && io.github.cockpit.net.CarWifiFailure.isVpnBindRefusalReason(link.reason)) {
+            val ctx = LocalContext.current
+            val vpnBusy by VpnDisconnectController.busy.collectAsState()
+            val latestStartEnabled by rememberUpdatedState(startEnabled)
+            val latestOnStartClick by rememberUpdatedState(onStartClick)
+            val dockAlive = remember { AtomicBoolean(true) }
+            DisposableEffect(Unit) {
+                dockAlive.set(true)
+                onDispose { dockAlive.set(false) }
+            }
+            CapsuleButton(
+                text = if (vpnBusy) {
+                    stringResource(R.string.phone_disconnecting_vpn)
+                } else {
+                    stringResource(R.string.phone_disconnect_vpn_and_retry)
+                },
+                onClick = {
+                    val app = ctx.applicationContext
+                    VpnDisconnectController.appScope.launch {
+                        val result = VpnDisconnectController.disconnectActiveVpns(app, preserveFlClash = true)
+                        withContext(Dispatchers.Main) {
+                            val alive = dockAlive.get()
+                            when (result) {
+                                is VpnDisconnectResult.Disconnected -> {
+                                    val stopped = result.stoppedLabels.joinToString(" / ")
+                                    val msg = if (result.keptProtectedLabels.isNotEmpty()) {
+                                        val kept = result.keptProtectedLabels.joinToString(" / ")
+                                        app.getString(R.string.phone_vpn_disconnect_done_with_kept, stopped, kept)
+                                    } else {
+                                        app.getString(R.string.phone_vpn_disconnect_done, stopped)
+                                    }
+                                    Toast.makeText(app, msg, Toast.LENGTH_SHORT).show()
+                                    if (alive && latestStartEnabled) {
+                                        latestOnStartClick()
+                                    }
+                                }
+                                is VpnDisconnectResult.NoActiveVpn -> {
+                                    Toast.makeText(app, app.getString(R.string.phone_vpn_disconnect_none), Toast.LENGTH_SHORT).show()
+                                    if (alive && latestStartEnabled) {
+                                        latestOnStartClick()
+                                    }
+                                }
+                                is VpnDisconnectResult.ProtectedOnly -> {
+                                    val kept = result.protectedLabels.joinToString(" / ")
+                                    Toast.makeText(
+                                        app,
+                                        app.getString(R.string.phone_vpn_disconnect_protected_home, kept),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                                is VpnDisconnectResult.StillActiveAfterStop -> {
+                                    val names = result.remainingLabels.joinToString(" / ")
+                                    Toast.makeText(
+                                        app,
+                                        app.getString(R.string.phone_vpn_disconnect_still_active, names),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                    if (alive) VpnDisconnectController.openVpnSettings(ctx)
+                                }
+                                is VpnDisconnectResult.EngineNotReady -> {
+                                    val msgRes = if (result.cmActiveVpn) {
+                                        R.string.phone_vpn_disconnect_engine_offline_open_settings
+                                    } else {
+                                        R.string.phone_vpn_disconnect_engine_offline_no_vpn
+                                    }
+                                    Toast.makeText(app, app.getString(msgRes), Toast.LENGTH_SHORT).show()
+                                    if (alive && result.cmActiveVpn) {
+                                        VpnDisconnectController.openVpnSettings(ctx)
+                                    }
+                                }
+                                is VpnDisconnectResult.UnsupportedVpn -> {
+                                    Toast.makeText(app, app.getString(R.string.phone_vpn_disconnect_unsupported), Toast.LENGTH_LONG).show()
+                                    if (alive) VpnDisconnectController.openVpnSettings(ctx)
+                                }
+                                is VpnDisconnectResult.UnknownOwner -> {
+                                    Toast.makeText(app, app.getString(R.string.phone_vpn_disconnect_unknown_owner), Toast.LENGTH_LONG).show()
+                                    if (alive) VpnDisconnectController.openVpnSettings(ctx)
+                                }
+                                is VpnDisconnectResult.Busy -> Unit
+                            }
+                        }
+                    }
+                },
+                enabled = !vpnBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(42.dp),
+                filled = true,
+                containerColor = AmberWarning,
+                contentColor = Color(0xFF07080B),
+            )
+            CapsuleButton(
+                text = stringResource(R.string.phone_open_vpn_settings),
+                onClick = { VpnDisconnectController.openVpnSettings(ctx) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(42.dp),
+                filled = false,
+                containerColor = AmberWarning,
+                contentColor = AmberWarning,
+                borderColor = AmberWarning.copy(alpha = 0.56f),
+            )
         }
         if (link is LinkState.Failed && onExportLogs != null) {
             CapsuleButton(
