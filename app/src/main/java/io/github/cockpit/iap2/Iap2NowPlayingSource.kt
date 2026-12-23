@@ -70,11 +70,35 @@ internal object Iap2NowPlayingSource {
             val offsetMs = (System.nanoTime() - SystemClock.elapsedRealtimeNanos()) / 1_000_000L
             it.copy(updatedAtMs = it.updatedAtMs + offsetMs)
         }
-        val nowPlaying = Iap2NowPlaying(state.title, state.artist, state.album, state.appLabel,
-            state.durationMs, state.positionMs, state.playbackStatus, artwork, appBundleId = state.packageName,
-            details = state.mediaDetails, artworkPending = pending,
-            positionAnchor = positionAnchor, canSeek = state.mediaDetails.canSeek)
+        val cleanMedia = io.github.cockpit.settings.SettingsStore.hudDisplayPrefsOrDisabled().cleanMediaText
+        val nowPlaying = buildNowPlaying(state, artwork, pending, positionAnchor, cleanMedia)
         return carLife.enrich(io.github.cockpit.session.CockpitRepo.projectionOwner.value, state, nowPlaying)
+    }
+
+    internal fun buildNowPlaying(
+        state: NowPlaying,
+        artwork: ByteArray?,
+        pending: Boolean,
+        positionAnchor: io.github.cockpit.carui.MediaPlaybackPositionAnchor?,
+        cleanMedia: Boolean,
+    ): Iap2NowPlaying {
+        if (!state.available) return Iap2NowPlaying()
+        val displayTitle = if (cleanMedia) {
+            io.github.cockpit.navigation.HudDisplayFormatter.cleanMediaTitle(state.title)
+                .takeIf { it != state.title }
+        } else null
+        val displayArtist = if (cleanMedia) {
+            io.github.cockpit.navigation.HudDisplayFormatter.cleanMediaArtist(state.artist)
+                .takeIf { it != state.artist }
+        } else null
+        return Iap2NowPlaying(
+            state.title, state.artist, state.album, state.appLabel,
+            state.durationMs, state.positionMs, state.playbackStatus, artwork,
+            appBundleId = state.packageName, details = state.mediaDetails,
+            artworkPending = pending, positionAnchor = positionAnchor,
+            canSeek = state.mediaDetails.canSeek,
+            displayTitle = displayTitle, displayArtist = displayArtist,
+        )
     }
     private fun encode(image: Bitmap): ByteArray? {
         val scale = minOf(1.0, 320.0 / maxOf(image.width, image.height))

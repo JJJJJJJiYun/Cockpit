@@ -399,16 +399,45 @@ object MusicBridge {
     private var qishuiViewer: Any? = null
     private var neteaseBrowser: MediaBrowser? = null
 
+    private fun hudLyricsEnabled(): Boolean =
+        io.github.cockpit.settings.SettingsStore.hudDisplayPrefsOrDisabled().lyricMode !=
+            io.github.cockpit.navigation.HudLyricMode.OFF
+
+    private fun lyricsCollectionAllowed(): Boolean =
+        CarUiCaster.running || (carConnected && hudLyricsEnabled())
+
+    /** 读取当前正在播放曲目的最新单句实时歌词及播放器名（供未导航/并存 HUD 使用，无锁安全）。 */
+    internal fun currentHudLyricSnapshot(): Pair<String, String>? {
+        val music = _state.value
+        val line = lyric.value?.forPlayer(music)?.takeIf { it.isNotBlank() } ?: return null
+        val appName = music.appLabel.ifBlank { if (music.packageName == NETEASE_PACKAGE) "网易云音乐" else "音乐" }
+        return line to appName
+    }
+
+    /** 设置页切换 HUD 歌词开关后立即同步网易云 UCarService 绑定与歌词状态。 */
+    internal fun refreshHudLyricsSetting() = onMusicThread {
+        refreshLyrics(_state.value)
+    }
+
     // Connecting enables LYRICS_WHOLE on the existing session. Never select a
     // browser-provided player or subscribe to the user's library.
     internal fun watchNeteaseLyrics(session: Long): () -> Unit {
         val context = service?.applicationContext
-        if (context == null || !carConnected || !CarUiCaster.running || session != sessionGeneration ||
+        if (context == null || !carConnected || !lyricsCollectionAllowed() || session != sessionGeneration ||
             controller?.packageName != NETEASE_PACKAGE) return {}
         closeNeteaseBrowser()
         val browser = runCatching {
-            MediaBrowser(context, ComponentName(NETEASE_PACKAGE, "$NETEASE_PACKAGE.module.ucar.UCarService"),
-                object : MediaBrowser.ConnectionCallback() {}, null)
+            lateinit var handle: MediaBrowser
+            handle = MediaBrowser(context, ComponentName(NETEASE_PACKAGE, "$NETEASE_PACKAGE.module.ucar.UCarService"),
+                object : MediaBrowser.ConnectionCallback() {
+                    override fun onConnectionFailed() {
+                        if (neteaseBrowser === handle) closeNeteaseBrowser()
+                    }
+                    override fun onConnectionSuspended() {
+                        if (neteaseBrowser === handle) closeNeteaseBrowser()
+                    }
+                }, null)
+            handle
         }.getOrNull() ?: return {}
         neteaseBrowser = browser
         runCatching { browser.connect() }.onFailure { closeNeteaseBrowser() }
@@ -1186,7 +1215,7 @@ object MusicBridge {
     internal fun onLyricNotification(listener: NotificationListenerService,
         sbn: android.service.notification.StatusBarNotification, removed: Boolean): Boolean {
         // NotificationListenerService delivers on the main thread, as do our session callbacks.
-        if (service !== listener || !CarUiCaster.running) return false
+        if (service !== listener || !lyricsCollectionAllowed()) return false
         val player = controller ?: return false
         if (sbn.packageName != player.packageName) return false
         if (removed) {
@@ -1228,7 +1257,7 @@ object MusicBridge {
 
     private val lyricBoundary = object : Runnable {
         override fun run() {
-            if (!CarUiCaster.running) return
+            if (!lyricsCollectionAllowed()) return
             lyrics.advance(_state.value, SystemClock.elapsedRealtime())?.let { main.postDelayed(this, it) }
         }
     }
@@ -1243,9 +1272,26 @@ object MusicBridge {
     }
 
     private fun refreshLyrics(next: NowPlaying) {
+        val allowLyrics = lyricsCollectionAllowed()
+        // OPPO Car+ 下开启 HUD 歌词时按网易云会话复用 UCarService 绑定以接收 LYRICS_WHOLE；关闭或切走其它播放器时立即解绑。
+        if (!CarUiCaster.running) {
+            if (allowLyrics && next.packageName == NETEASE_PACKAGE && controller?.packageName == NETEASE_PACKAGE) {
+                if (neteaseBrowser == null) {
+                    watchNeteaseLyrics(sessionGeneration)
+                }
+            } else if (neteaseBrowser != null) {
+                closeNeteaseBrowser()
+            }
+        }
+        main.removeCallbacks(lyricBoundary)
+        if (!allowLyrics) {
+            qishui.clear()
+            lyrics.clear()
+            return
+        }
         // A whole track can be delivered just once, even while paused.
         val readSession = if (next.retainSessionLyrics) carConnected else next.playing
-        val lrc = if (CarUiCaster.running && readSession && LyricNotice.supports(next.packageName)) {
+        val lrc = if (readSession && LyricNotice.supports(next.packageName)) {
             metadata?.let { md -> runCatching { sessionLrc(md::getString) }.getOrNull() }
         } else null
         val context = service?.applicationContext
@@ -1259,7 +1305,6 @@ object MusicBridge {
             qishui.clear()
             null
         }
-        main.removeCallbacks(lyricBoundary)
         lyrics.update(next, System.currentTimeMillis(), SystemClock.elapsedRealtime(), lrc, timeline,
             playback?.knownActiveQueueId())
         lyricBoundary.run()

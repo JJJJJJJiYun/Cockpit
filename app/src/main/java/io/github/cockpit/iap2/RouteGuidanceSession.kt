@@ -66,6 +66,7 @@ internal class RouteGuidanceSession(
     private var laneSource: LaneSource? = null
     private var guidance: Guidance? = null
     private var sampledInstruction: String? = null
+    private var sampledDisplayRoad: String? = null
     private var sampledSignal: String? = null
     private var sampledPreview: UpcomingNavigationManeuver? = null
     private var guidanceVersion = 0L
@@ -170,7 +171,8 @@ internal class RouteGuidanceSession(
 
     private data class Guidance(val state: Int, val source: String, val routeGeneration: Long?,
                                 val maneuver: Int?, val road: String, val nextRoad: String,
-                                val generatedTurnLabel: Int?, val sourceInstruction: String?) {
+                                val generatedTurnLabel: Int?, val sourceInstruction: String?,
+                                val isLyricDisplay: Boolean = false) {
         val active: Boolean get() = state == 1 || state == 5
     }
 
@@ -179,7 +181,8 @@ internal class RouteGuidanceSession(
             // A generated instruction has a stable turn label. Free-form map instructions can
             // carry a real change of maneuver even when the other fields stay the same.
             Guidance(turn.state, turn.sourceName, turn.routeGeneration, turn.maneuver, turn.currentRoad, turn.nextRoad,
-                turn.generatedTurnLabel, if (turn.generatedTurnLabel == null) turn.instruction else null)
+                turn.generatedTurnLabel, if (turn.generatedTurnLabel == null) turn.instruction else null,
+                turn.isLyricDisplay)
         }
 
     private fun waitingForTrip(cue: NavigationCue?): Boolean = cue?.state == 1 &&
@@ -190,7 +193,7 @@ internal class RouteGuidanceSession(
         // MGU22 retains optional fields after state zero. Keep guidance inactive while
         // its real trip metadata is unavailable, rather than reactivating cached totals.
         cue!!.copy(state = 0, maneuver = null, distanceMeters = null, instruction = "",
-            nextRoad = "", currentRoad = "", estimatedArrivalEpochSeconds = null,
+            nextRoad = "", currentRoad = "", hudSubLine = null, estimatedArrivalEpochSeconds = null,
             remainingDistanceMeters = null, remainingTimeSeconds = null, lanes = emptyList(), upcomingManeuver = null, hudSignal = null)
     } else cue
 
@@ -258,6 +261,7 @@ internal class RouteGuidanceSession(
     fun refreshLaneSource(enabled: Boolean, cue: NavigationCue?) {
         val current = hudCue(cue).takeIf { enabled }
         sampledInstruction = current?.instruction
+        sampledDisplayRoad = current?.let { it.hudSubLine ?: it.currentRoad }
         sampledSignal = current?.hudSignal?.text
         sampledTrip = tripFields(current)
         val preview = current?.takeIf { it.state == 1 && it.maneuver != null }?.upcomingManeuver
@@ -274,7 +278,9 @@ internal class RouteGuidanceSession(
                 (previousGuidance == null || currentGuidance.maneuver != previousGuidance.maneuver ||
                     currentGuidance.nextRoad != previousGuidance.nextRoad ||
                     currentGuidance.routeGeneration != previousGuidance.routeGeneration)
-            if (newCarLifeTurn || previousGuidance?.active == true &&
+            if (newCarLifeTurn ||
+                previousGuidance?.isLyricDisplay != currentGuidance?.isLyricDisplay ||
+                previousGuidance?.active == true &&
                 (currentGuidance?.active != true || currentGuidance.state == 5 && previousGuidance.state != 5)) nextUpdate = 0
             guidanceVersion++
             guidance = currentGuidance
@@ -424,6 +430,7 @@ internal class RouteGuidanceSession(
                         val liveTrip = tripFields(live).forComponent(component)
                         liveEnabled == enabled && route == routeGuidance(live) &&
                             (id != 0x5202 || current?.instruction == live?.instruction) &&
+                            (id != 0x5201 || (current?.hudSubLine ?: current?.currentRoad) == (live?.hudSubLine ?: live?.currentRoad)) &&
                             (!signalOnly || current?.hudSignal?.text == live?.hudSignal?.text) &&
                             (!checksPreview || preview == live?.takeIf { it.state == 1 && it.maneuver != null }?.upcomingManeuver) &&
                             canReplay() &&
@@ -437,6 +444,7 @@ internal class RouteGuidanceSession(
                 frames += Iap2QueuedControl(Iap2Csm.Frame(id, body), canStart = {
                     batchCurrent && subscription.active && version == declarationVersion && routeVersion == guidanceVersion &&
                         (id != 0x5202 || current?.instruction == sampledInstruction) &&
+                        (id != 0x5201 || (current?.hudSubLine ?: current?.currentRoad) == sampledDisplayRoad) &&
                         (!signalOnly || current?.hudSignal?.text == sampledSignal) &&
                         (!checksPreview || preview == sampledPreview) &&
                         (sourceCurrent != null || canReplay()) &&
@@ -567,7 +575,8 @@ internal class RouteGuidanceSession(
             val fields = mutableListOf(Iap2Csm.u16(0, component), Iap2Csm.u8(1, current?.state ?: 0))
             var carriesRoad = false
             if (current?.state == 1) {
-                val road = currentRoadLimits[component]?.let { textField(0x03, current.currentRoad, minOf(it, 512)) }
+                val displayRoad = current.hudSubLine ?: current.currentRoad
+                val road = currentRoadLimits[component]?.let { textField(0x03, displayRoad, minOf(it, 512)) }
                 if (road != null) {
                     fields += road
                     carriesRoad = true
@@ -670,7 +679,7 @@ internal class RouteGuidanceSession(
             val angles = laneAngles(lane.direction) ?: return null
             val status = when {
                 !lane.recommended -> 0
-                selected == 1 -> 2
+                lane.preferred || selected == 1 -> 2
                 else -> 1
             }
             val foreground = lane.foregroundDirection?.let(::laneAngles).orEmpty().intersect(angles.toSet())

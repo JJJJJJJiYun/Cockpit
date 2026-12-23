@@ -137,15 +137,25 @@ internal class CarWithLinkFallbackArbiter(
     private var highestPublishedGeneration: Long = 0L
     private var boundDirectGeneration: Long? = null
     private var boundLinkGeneration: Long? = null
+    private var pendingEndedLinkGeneration: Long? = null
     private var suppressedLinkFloor: Long = 0L
     private var lastEndedPublished: Long? = null
+    private var retainedArrivalCue: NavigationCue? = null
+    private var retainedArrivalUntilMs: Long = Long.MIN_VALUE
+
+    private fun clearRetainedArrival() {
+        retainedArrivalCue = null
+        retainedArrivalUntilMs = Long.MIN_VALUE
+    }
 
     @Synchronized fun reset() {
         publishedGeneration = null
         boundDirectGeneration = null
         boundLinkGeneration = null
+        pendingEndedLinkGeneration = null
         suppressedLinkFloor = 0L
         lastEndedPublished = null
+        clearRetainedArrival()
     }
 
     @Synchronized fun onCarLifeRouteEnded(activeLinkRouteGeneration: Long?) {
@@ -158,6 +168,8 @@ internal class CarWithLinkFallbackArbiter(
         publishedGeneration = null
         boundDirectGeneration = null
         boundLinkGeneration = null
+        pendingEndedLinkGeneration = null
+        clearRetainedArrival()
     }
 
     private fun isLinkSuppressed(linkGeneration: Long?): Boolean =
@@ -211,9 +223,12 @@ internal class CarWithLinkFallbackArbiter(
         allowLinkFallback: Boolean,
         linkCueProvider: () -> NavigationCue?,
         linkOwnedGenerationProvider: () -> Long? = { null },
+        nowMs: Long = 0L,
     ): NavigationCue? {
         if (!allowLinkFallback) return directCue
         if (directCue != null && directCue.isUsableDirect()) {
+            clearRetainedArrival()
+            pendingEndedLinkGeneration = null
             val gen = ensurePublishedForDirect(directCue.routeGeneration)
             if (!directCue.hasTripMetadata()) {
                 val linkCue = linkCueProvider()
@@ -245,26 +260,52 @@ internal class CarWithLinkFallbackArbiter(
                 if (linkCue.isUsableInstrumentGuidance() || directCue == null) {
                     val gen = ensurePublishedForLink(linkCue.routeGeneration ?: linkOwnedGenerationProvider())
                     if (gen != null) {
+                        clearRetainedArrival()
+                        pendingEndedLinkGeneration = null
                         // Track incomplete direct route if present so a later cancel/reset still suppresses cleanly.
                         if (directCue?.routeGeneration != null) boundDirectGeneration = directCue.routeGeneration
                         return linkCue.copy(routeGeneration = gen)
                     }
                 }
             } else if (linkCue.state == 0 || linkCue.state == 2) {
-                if (boundLinkGeneration != null && (linkGen == null || linkGen == boundLinkGeneration)) {
+                val activeLinkGen = boundLinkGeneration ?: pendingEndedLinkGeneration
+                if (activeLinkGen != null && (linkGen == null || linkGen == activeLinkGen)) {
                     val terminalGen = publishedGeneration ?: lastEndedPublished
+                    val terminalCue = linkCue.copy(routeGeneration = terminalGen)
+                    pendingEndedLinkGeneration = null
                     if (linkOwnedGenerationProvider() == null) {
                         publishedGeneration = null
                         boundLinkGeneration = null
                         boundDirectGeneration = null
                     }
-                    return linkCue.copy(routeGeneration = terminalGen)
+                    if (linkCue.state == 2) {
+                        retainedArrivalCue = terminalCue
+                        retainedArrivalUntilMs = nowMs + HudDisplayFormatter.ARRIVAL_SETTLE_MS
+                    } else {
+                        clearRetainedArrival()
+                    }
+                    return terminalCue
+                }
+                if (linkCue.state == 0) {
+                    clearRetainedArrival()
+                    pendingEndedLinkGeneration = null
+                } else if (retainedArrivalCue != null && nowMs < retainedArrivalUntilMs) {
+                    return retainedArrivalCue
+                } else if (retainedArrivalCue != null && nowMs >= retainedArrivalUntilMs) {
+                    clearRetainedArrival()
                 }
             }
         }
         if (directCue != null) {
+            if (directCue.state == 0) clearRetainedArrival()
             val gen = ensurePublishedForDirect(directCue.routeGeneration)
             return directCue.copy(routeGeneration = gen)
+        }
+        if (retainedArrivalCue != null) {
+            if (nowMs < retainedArrivalUntilMs) {
+                return retainedArrivalCue
+            }
+            clearRetainedArrival()
         }
         if (linkOwnedGenerationProvider()?.takeUnless(::isLinkSuppressed) == null) {
             publishedGeneration = null
@@ -284,6 +325,10 @@ internal class CarWithLinkFallbackArbiter(
         val linkGen = linkGenerationProvider()
         if (linkGen != null && !isLinkSuppressed(linkGen)) {
             return ensurePublishedForLink(linkGen)
+        }
+        if (boundLinkGeneration != null) {
+            if (publishedGeneration != null) lastEndedPublished = publishedGeneration
+            pendingEndedLinkGeneration = boundLinkGeneration
         }
         publishedGeneration = null
         boundDirectGeneration = null
@@ -315,6 +360,7 @@ internal object NavigationSources {
             allowLinkFallback = CockpitRepo.carWithLinkHudFallbackAllowed,
             linkCueProvider = { AmapLinkNavigation.carPlusHudSnapshot(now, AmapNavigation.clusterRoute(now)) },
             linkOwnedGenerationProvider = { AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now)) },
+            nowMs = now,
         )
         if ((direct == null || direct.maneuver == null) && cue != null && cue.state == 1 &&
             cue.sourceName != "CarWith" && now >= nextLinkFallbackLogAt) {
@@ -328,23 +374,49 @@ internal object NavigationSources {
         // Local map guidance must survive when a receiver has no HUD subscription/support.
         if (!CockpitRepo.hudNavigationAllowed) return null
         val simulation = if (io.github.cockpit.BuildConfig.DEBUG) preview.get() else null
+        val now = SystemClock.elapsedRealtime()
         val live = when {
-            CockpitRepo.carWithHudNavigationAllowed -> carWithSnapshot(forHud = true)
+            CockpitRepo.carWithHudNavigationAllowed -> carWithSnapshot(now = now, forHud = true)
             CockpitRepo.googleHudNavigationAllowed -> GoogleNavigation.snapshot()
-            else -> {
-                val now = SystemClock.elapsedRealtime()
-                AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
-            }
+            else -> AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
         }
         val cue = if (simulation == null) live else {
             val simulated = if (live == null && ownedRouteGeneration() == null)
-                simulation(SystemClock.elapsedRealtime()) else null
+                simulation(now) else null
             if (simulated == null) preview.compareAndSet(simulation, null)
             live ?: simulated
-        } ?: return null
-        val resources = CockpitRepo.applicationResources ?: return cue
-        return cue.withDisplayInstruction(StatusStrings(resources::getString))
+        }
+        val prefs = io.github.cockpit.settings.SettingsStore.hudDisplayPrefsOrDisabled()
+        val lyricSnapshot = if (prefs.lyricMode != HudLyricMode.OFF) {
+            io.github.cockpit.carui.MusicBridge.currentHudLyricSnapshot()
+        } else null
+        val hasOwnedRoute = ownedRouteGeneration() != null
+        val arrivalSettled = if (cue?.state == 2 && !hasOwnedRoute) {
+            val firstSeen = arrivalStateSeenAt
+            if (firstSeen == 0L) {
+                arrivalStateSeenAt = now
+                false
+            } else {
+                now - firstSeen >= HudDisplayFormatter.ARRIVAL_SETTLE_MS
+            }
+        } else {
+            arrivalStateSeenAt = 0L
+            false
+        }
+        val resources = CockpitRepo.applicationResources
+        return HudDisplayFormatter.resolveHudCue(
+            cue = cue,
+            prefs = prefs,
+            lyricSnapshot = lyricSnapshot,
+            hasOwnedRoute = hasOwnedRoute,
+            arrivalSettled = arrivalSettled,
+            localize = { item ->
+                if (resources != null) item.withDisplayInstruction(StatusStrings(resources::getString)) else item
+            },
+        )
     }
+
+    @Volatile private var arrivalStateSeenAt = 0L
 
     fun ownedRouteGeneration(): Long? {
         if (!CockpitRepo.hudNavigationAllowed) return null

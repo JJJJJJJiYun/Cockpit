@@ -558,4 +558,25 @@
     <string name="phone_vpn_disconnect_engine_offline_no_vpn">Built-in engine is offline and no active VPN was detected</string>
     <string name="phone_vpn_disconnect_unsupported">System built-in VPN cannot be stopped directly; opened VPN settings</string>
     <string name="phone_vpn_disconnect_unknown_owner">Could not identify the active VPN app; opened VPN settings</string>
+    <string name="phone_hud_section_title">Windshield HUD &amp; lyrics</string>
+    <string name="phone_hud_section_subtitle">Tunes structured iAP2 data sent to the car without modifying the head unit</string>
+    <string name="phone_hud_master_enable">Enable HUD customization</string>
+    <string name="phone_hud_master_enable_hint">When off, keeps original navigation, media, and call behavior completely unchanged</string>
+    <string name="phone_hud_compact_nav">Compact navigation text &amp; signals</string>
+    <string name="phone_hud_compact_nav_hint">Strip redundant road suffixes and shorten traffic light countdowns</string>
+    <string name="phone_hud_focus_lane">Focus single best lane</string>
+    <string name="phone_hud_focus_lane_hint">Highlight the best recommended lane (status=2) when multiple lanes are eligible</string>
+    <string name="phone_hud_clean_media">Clean media track titles</string>
+    <string name="phone_hud_clean_media_hint">Strip Remastered/HQ tags and redundant English parentheticals on wheel scroll</string>
+    <string name="phone_hud_format_caller">Format caller phone numbers</string>
+    <string name="phone_hud_format_caller_hint">Group 11-digit mobile numbers as 3-4-4 for HUD legibility</string>
+    <string name="phone_hud_subline_title">Navigation sub-line (current road slot)</string>
+    <string name="phone_hud_subline_original">Road</string>
+    <string name="phone_hud_subline_eta">ETA</string>
+    <string name="phone_hud_subline_lyric">Lyrics</string>
+    <string name="phone_hud_lyric_title">NetEase HUD live lyrics</string>
+    <string name="phone_hud_lyric_hint">Navigation always takes priority; display when idle or alongside navigation</string>
+    <string name="phone_hud_lyric_off">Off</string>
+    <string name="phone_hud_lyric_idle">Idle only</string>
+    <string name="phone_hud_lyric_coexist">With nav</string>
 </resources>

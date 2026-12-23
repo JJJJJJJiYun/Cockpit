@@ -26,6 +26,10 @@ data class NavigationCue(
     @androidx.annotation.StringRes val generatedTurnLabel: Int? = null,
     val upcomingManeuver: UpcomingNavigationManeuver? = null,
     val hudSignal: HudSignal? = null,
+    /** True only for idle HUD lyric display; never claims map route ownership. */
+    val isLyricDisplay: Boolean = false,
+    /** Optional HUD-only override for iAP2 0x5201 field 0x03; keeps currentRoad stable for junction/lane identity. */
+    val hudSubLine: String? = null,
 ) {
     init {
         require(state in 0..6)
@@ -34,6 +38,7 @@ data class NavigationCue(
         require(maneuver == null || maneuver in 0..53)
         require(distanceMeters == null || distanceMeters in 0..0xffffffffL)
         require('\u0000' !in instruction && instruction.encodeToByteArray().size <= 512)
+        require(hudSubLine == null || ('\u0000' !in hudSubLine && hudSubLine.encodeToByteArray().size <= 512))
     }
 }
 
@@ -85,7 +90,12 @@ internal object HudSourceWrites {
 }
 
 /** AMap LaneAction, not the maneuver enum. Foreground 255 means this lane is not recommended. */
-data class NavigationLane(val direction: Int, val recommended: Boolean, val foregroundDirection: Int? = null)
+data class NavigationLane(
+    val direction: Int,
+    val recommended: Boolean,
+    val foregroundDirection: Int? = null,
+    val preferred: Boolean = false,
+)
 
 /** Destination explicitly selected for handoff by the navigation source. */
 data class NavigationDestination(

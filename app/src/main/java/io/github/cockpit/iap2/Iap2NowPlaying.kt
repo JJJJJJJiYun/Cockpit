@@ -20,6 +20,9 @@ data class Iap2NowPlaying(
     val canSeek: Boolean = false,
     // Wire-only fallback. A late CarLife identifier must not invalidate seek or artwork callbacks.
     val carLifeItemId: Long? = null,
+    // Wire-only display overrides. Track identity, artwork cache, and seek callbacks must stay raw.
+    val displayTitle: String? = null,
+    val displayArtist: String? = null,
 ) {
     internal fun track() = Iap2NowPlayingTrack(appBundleId, details.itemId, title, artist, album, details.sessionRevision, details.trackRevision)
     internal fun elapsedParameter() = Iap2Csm.u32(1, elapsedMs.coerceIn(0, 0xffff_ffffL))
@@ -32,7 +35,7 @@ data class Iap2NowPlaying(
         fun millis(value: Long) = value.coerceIn(0, 0xffff_ffffL)
         val item = ByteArrayOutputStream().apply {
             if (explicitPlayback) (details.itemId ?: carLifeItemId)?.let { write(Iap2Csm.u64(0, it)) }
-            write(text(1, title))
+            write(text(1, displayTitle ?: title))
             write(Iap2Csm.u32(4, millis(durationMs)))
             write(text(6, album))
             if (explicitPlayback) {
@@ -40,7 +43,7 @@ data class Iap2NowPlaying(
                 details.trackCount?.let { write(Iap2Csm.u16(8, it)) }
                 details.discNumber?.let { write(Iap2Csm.u16(9, it)) }
             }
-            write(text(12, artist))
+            write(text(12, displayArtist ?: artist))
             if (explicitPlayback) {
                 if (details.genre.isNotBlank()) write(text(16, details.genre))
                 if (details.composer.isNotBlank()) write(text(18, details.composer))

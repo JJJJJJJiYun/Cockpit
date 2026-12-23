@@ -558,4 +558,25 @@
     <string name="phone_vpn_disconnect_engine_offline_no_vpn">内置引擎未就绪，当前未检测到活跃 VPN</string>
     <string name="phone_vpn_disconnect_unsupported">当前为系统内置 VPN，无法一键关闭，已打开系统设置</string>
     <string name="phone_vpn_disconnect_unknown_owner">未能识别当前 VPN 应用，已打开系统 VPN 设置</string>
+    <string name="phone_hud_section_title">风挡 HUD 显示与歌词</string>
+    <string name="phone_hud_section_subtitle">仅优化发往车机 iAP2 的结构化内容，不改动车机系统</string>
+    <string name="phone_hud_master_enable">启用 HUD 显示定制</string>
+    <string name="phone_hud_master_enable_hint">开启后生效路名精简、最优车道、切歌去噪、来电隔断与网易云歌词；关闭时完全保持原有行为</string>
+    <string name="phone_hud_compact_nav">精简导航路名与红绿灯</string>
+    <string name="phone_hud_compact_nav_hint">自动去掉括号编号与冗余前缀，红绿灯保留方向并缩短为「18s」防截断</string>
+    <string name="phone_hud_focus_lane">多车道聚焦最优推荐道</string>
+    <string name="phone_hud_focus_lane_hint">多条可选车道时按转向高亮唯一最优道（status=2），余光一眼定位</string>
+    <string name="phone_hud_clean_media">切歌歌名与歌手去噪</string>
+    <string name="phone_hud_clean_media_hint">滚轮切歌时自动去掉 Remastered、HQ、冗长括号后缀与英文括注</string>
+    <string name="phone_hud_format_caller">来电号码隔断显示</string>
+    <string name="phone_hud_format_caller_hint">11 位手机号按 3-4-4 分组展示，不影响接挂与回拨</string>
+    <string name="phone_hud_subline_title">导航副行（当前路名槽）</string>
+    <string name="phone_hud_subline_original">原路名</string>
+    <string name="phone_hud_subline_eta">到达时间</string>
+    <string name="phone_hud_subline_lyric">歌词优先</string>
+    <string name="phone_hud_lyric_title">HUD 网易云实时歌词</string>
+    <string name="phone_hud_lyric_hint">导航绝对优先；支持仅未导航常驻或导航中借副行并存（需通知使用权）</string>
+    <string name="phone_hud_lyric_off">关闭</string>
+    <string name="phone_hud_lyric_idle">未导航时</string>
+    <string name="phone_hud_lyric_coexist">导航并存</string>
 </resources>

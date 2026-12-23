@@ -277,7 +277,8 @@ internal class Iap2StatusSubscriptions(
             else -> null
         }
         val callReply = reportedCall?.let {
-            val frame = Iap2Csm.Frame(Iap2MessageIds.CALL_STATE_UPDATE, it.wireBody(requestedCallFields))
+            val formatDisplay = io.github.cockpit.settings.SettingsStore.hudDisplayPrefsOrDisabled().formatCallerDisplay
+            val frame = Iap2Csm.Frame(Iap2MessageIds.CALL_STATE_UPDATE, it.wireBody(requestedCallFields, formatDisplay))
             if (wifi) callReplyInFlight = CallReply(frame, checkNotNull(known), it, sentCalls.toMap(), initialCallReply)
             else rememberCall(it, currentCalls.orEmpty())
             frame

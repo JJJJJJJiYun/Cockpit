@@ -245,6 +245,7 @@ fun SettingsScreen(
                     }
                     SettingsPage.Display -> {
                         CarPlusDisplaySection(startup = startup, connected = linkConnected)
+                        HudCustomizationSection()
                         AudioSection()
                         ResolutionSection()
                         ScreenResourceSection()
@@ -1808,6 +1809,149 @@ private fun CarPlusDisplaySection(
         )
         HorizontalDivider(color = StrokeGlass.copy(alpha = 0.6f))
         CarPlusSettingsShortcut(enabled = !connected)
+    }
+}
+
+@Composable
+private fun HudCustomizationSection() {
+    val revision = SettingsRevision.value
+    var hudEnabled by remember(revision) { mutableStateOf(SettingsStore.hudCustomizationEnabled) }
+    var compactNav by remember(revision) { mutableStateOf(SettingsStore.hudCompactNavText) }
+    var focusLane by remember(revision) { mutableStateOf(SettingsStore.hudFocusBestLane) }
+    var cleanMedia by remember(revision) { mutableStateOf(SettingsStore.hudCleanMediaText) }
+    var formatCaller by remember(revision) { mutableStateOf(SettingsStore.hudFormatCallerDisplay) }
+    var subLineMode by remember(revision) { mutableStateOf(SettingsStore.hudNavSubLineMode) }
+    var lyricMode by remember(revision) { mutableStateOf(SettingsStore.hudLyricMode) }
+
+    GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = stringResource(R.string.phone_hud_section_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = TextPrimary,
+            )
+            Text(
+                text = stringResource(R.string.phone_hud_section_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+            )
+            SwitchRow(
+                title = stringResource(R.string.phone_hud_master_enable),
+                subtitle = stringResource(R.string.phone_hud_master_enable_hint),
+                checked = hudEnabled,
+                onCheckedChange = {
+                    SettingsStore.hudCustomizationEnabled = it
+                    hudEnabled = it
+                    io.github.cockpit.carui.MusicBridge.refreshHudLyricsSetting()
+                },
+            )
+            if (hudEnabled) {
+                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+                SwitchRow(
+                    title = stringResource(R.string.phone_hud_compact_nav),
+                    subtitle = stringResource(R.string.phone_hud_compact_nav_hint),
+                    checked = compactNav,
+                    onCheckedChange = {
+                        SettingsStore.hudCompactNavText = it
+                        compactNav = it
+                    },
+                )
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            SwitchRow(
+                title = stringResource(R.string.phone_hud_focus_lane),
+                subtitle = stringResource(R.string.phone_hud_focus_lane_hint),
+                checked = focusLane,
+                onCheckedChange = {
+                    SettingsStore.hudFocusBestLane = it
+                    focusLane = it
+                },
+            )
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            SwitchRow(
+                title = stringResource(R.string.phone_hud_clean_media),
+                subtitle = stringResource(R.string.phone_hud_clean_media_hint),
+                checked = cleanMedia,
+                onCheckedChange = {
+                    SettingsStore.hudCleanMediaText = it
+                    cleanMedia = it
+                },
+            )
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            SwitchRow(
+                title = stringResource(R.string.phone_hud_format_caller),
+                subtitle = stringResource(R.string.phone_hud_format_caller_hint),
+                checked = formatCaller,
+                onCheckedChange = {
+                    SettingsStore.hudFormatCallerDisplay = it
+                    formatCaller = it
+                },
+            )
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = stringResource(R.string.phone_hud_subline_title),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextPrimary,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val options = listOf(
+                        io.github.cockpit.navigation.HudSubLineMode.ORIGINAL to R.string.phone_hud_subline_original,
+                        io.github.cockpit.navigation.HudSubLineMode.ETA to R.string.phone_hud_subline_eta,
+                        io.github.cockpit.navigation.HudSubLineMode.LYRIC to R.string.phone_hud_subline_lyric,
+                    )
+                    for ((mode, labelRes) in options) {
+                        CapsuleButton(
+                            text = stringResource(labelRes),
+                            onClick = {
+                                SettingsStore.hudNavSubLineMode = mode
+                                subLineMode = mode
+                            },
+                            modifier = Modifier.weight(1f),
+                            filled = subLineMode == mode,
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = stringResource(R.string.phone_hud_lyric_title),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextPrimary,
+                )
+                Text(
+                    text = stringResource(R.string.phone_hud_lyric_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val lyricOptions = listOf(
+                        io.github.cockpit.navigation.HudLyricMode.OFF to R.string.phone_hud_lyric_off,
+                        io.github.cockpit.navigation.HudLyricMode.WHEN_IDLE to R.string.phone_hud_lyric_idle,
+                        io.github.cockpit.navigation.HudLyricMode.ALWAYS_WITH_NAV to R.string.phone_hud_lyric_coexist,
+                    )
+                    for ((mode, labelRes) in lyricOptions) {
+                        CapsuleButton(
+                            text = stringResource(labelRes),
+                            onClick = {
+                                SettingsStore.hudLyricMode = mode
+                                lyricMode = mode
+                                io.github.cockpit.carui.MusicBridge.refreshHudLyricsSetting()
+                            },
+                            modifier = Modifier.weight(1f),
+                            filled = lyricMode == mode,
+                        )
+                    }
+                }
+            }
+            }
+        }
     }
 }
 

@@ -127,6 +127,13 @@ object SettingsStore {
     private const val KEY_OPPO_QUICK_CONNECT_BACKUP = "oppo_quick_connect_backup"
     private const val KEY_CARPLUS_SYNC_NIGHT_MODE = "carplus_sync_night_mode"
     private const val KEY_CARPLUS_NIGHT_MODE_BACKUP = "carplus_night_mode_backup"
+    private const val KEY_HUD_CUSTOMIZATION_ENABLED = "hud_customization_enabled"
+    private const val KEY_HUD_COMPACT_NAV_TEXT = "hud_compact_nav_text"
+    private const val KEY_HUD_FOCUS_BEST_LANE = "hud_focus_best_lane"
+    private const val KEY_HUD_CLEAN_MEDIA_TEXT = "hud_clean_media_text"
+    private const val KEY_HUD_FORMAT_CALLER_DISPLAY = "hud_format_caller_display"
+    private const val KEY_HUD_NAV_SUBLINE_MODE = "hud_nav_subline_mode"
+    private const val KEY_HUD_LYRIC_MODE = "hud_lyric_mode"
 
     /** The retired manual target field could leave malformed addresses in existing installs. */
     val targetCarMac: String?
@@ -699,6 +706,82 @@ object SettingsStore {
 
     internal fun commitCarPlusNightModeBackup(value: String): Boolean =
         p().edit().putString(KEY_CARPLUS_NIGHT_MODE_BACKUP, value).commit()
+
+    /** HUD 定制总开关（默认关闭：关闭时 100% 保持原有 HUD / 媒体 / 来电行为，开启后生效全部子配置）。 */
+    var hudCustomizationEnabled: Boolean
+        get() = p().getBoolean(KEY_HUD_CUSTOMIZATION_ENABLED, false)
+        set(v) {
+            p().edit().putBoolean(KEY_HUD_CUSTOMIZATION_ENABLED, v).apply()
+            SettingsRevision.bump()
+        }
+
+    /** 01：HUD 导航路名去噪与红绿灯短格式（默认开启）。 */
+    var hudCompactNavText: Boolean
+        get() = p().getBoolean(KEY_HUD_COMPACT_NAV_TEXT, true)
+        set(v) {
+            p().edit().putBoolean(KEY_HUD_COMPACT_NAV_TEXT, v).apply()
+            SettingsRevision.bump()
+        }
+
+    /** 02：HUD 多车道聚焦唯一最优推荐道（默认开启）。 */
+    var hudFocusBestLane: Boolean
+        get() = p().getBoolean(KEY_HUD_FOCUS_BEST_LANE, true)
+        set(v) {
+            p().edit().putBoolean(KEY_HUD_FOCUS_BEST_LANE, v).apply()
+            SettingsRevision.bump()
+        }
+
+    /** 03：HUD 方向盘切歌歌名与歌手去噪（默认开启）。 */
+    var hudCleanMediaText: Boolean
+        get() = p().getBoolean(KEY_HUD_CLEAN_MEDIA_TEXT, true)
+        set(v) {
+            p().edit().putBoolean(KEY_HUD_CLEAN_MEDIA_TEXT, v).apply()
+            SettingsRevision.bump()
+        }
+
+    /** 04：HUD 来电号码 3-4-4 隔断与微信语音标识（默认开启）。 */
+    var hudFormatCallerDisplay: Boolean
+        get() = p().getBoolean(KEY_HUD_FORMAT_CALLER_DISPLAY, true)
+        set(v) {
+            p().edit().putBoolean(KEY_HUD_FORMAT_CALLER_DISPLAY, v).apply()
+            SettingsRevision.bump()
+        }
+
+    /** 导航进行中时 HUD 副行槽（0x03 currentRoad）内容策略（默认 ETA）。 */
+    var hudNavSubLineMode: io.github.cockpit.navigation.HudSubLineMode
+        get() = io.github.cockpit.navigation.HudSubLineMode.fromPref(p().getString(KEY_HUD_NAV_SUBLINE_MODE, null))
+        set(v) {
+            p().edit().putString(KEY_HUD_NAV_SUBLINE_MODE, v.prefValue).apply()
+            SettingsRevision.bump()
+        }
+
+    /** HUD 网易云实时歌词策略（默认仅未导航时显示）。 */
+    var hudLyricMode: io.github.cockpit.navigation.HudLyricMode
+        get() = io.github.cockpit.navigation.HudLyricMode.fromPref(p().getString(KEY_HUD_LYRIC_MODE, null))
+        set(v) {
+            p().edit().putString(KEY_HUD_LYRIC_MODE, v.prefValue).apply()
+            SettingsRevision.bump()
+        }
+
+    /** 读取完整 HUD 显示配置；未初始化 SharedPreferences 或总开关关闭时统一返回 DISABLED 保持原协议行为。 */
+    internal fun hudDisplayPrefsOrDisabled(): io.github.cockpit.navigation.HudDisplayPrefs {
+        val store = prefs ?: return io.github.cockpit.navigation.HudDisplayPrefs.DISABLED
+        if (!store.getBoolean(KEY_HUD_CUSTOMIZATION_ENABLED, false)) {
+            return io.github.cockpit.navigation.HudDisplayPrefs.DISABLED
+        }
+        return io.github.cockpit.navigation.HudDisplayPrefs(
+            compactNavText = store.getBoolean(KEY_HUD_COMPACT_NAV_TEXT, true),
+            focusBestLane = store.getBoolean(KEY_HUD_FOCUS_BEST_LANE, true),
+            cleanMediaText = store.getBoolean(KEY_HUD_CLEAN_MEDIA_TEXT, true),
+            formatCallerDisplay = store.getBoolean(KEY_HUD_FORMAT_CALLER_DISPLAY, true),
+            navSubLineMode = io.github.cockpit.navigation.HudSubLineMode.fromPref(
+                store.getString(KEY_HUD_NAV_SUBLINE_MODE, null),
+            ),
+            lyricMode = io.github.cockpit.navigation.HudLyricMode.fromPref(
+                store.getString(KEY_HUD_LYRIC_MODE, null),
+            ),
+        )
+    }
 
     /**
      * 引擎配置 JSON（Rust `EngineConfig::from_json` 消费）。

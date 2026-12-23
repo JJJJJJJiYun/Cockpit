@@ -69,10 +69,15 @@ internal data class Iap2CallReport(
     val canHold: Boolean = false,
     val contact: Iap2ContactFields? = null,
 ) {
-    fun wireBody(requested: Set<Int>): ByteArray {
+    fun wireBody(requested: Set<Int>, formatCallerDisplay: Boolean = false): ByteArray {
+        val (displayNumber, displayName) = if (formatCallerDisplay) {
+            io.github.cockpit.navigation.HudDisplayFormatter.formatCallDisplay(number, name)
+        } else {
+            number to name
+        }
         val fields = listOfNotNull(
-            number?.takeIf { 0 in requested }?.let { Iap2Csm.string(0, it) },
-            name?.takeIf { 1 in requested }?.let { Iap2Csm.string(1, it) },
+            displayNumber?.takeIf { 0 in requested }?.let { Iap2Csm.string(0, it) },
+            displayName?.takeIf { 1 in requested }?.let { Iap2Csm.string(1, it) },
             Iap2Csm.u8(2, state.wireValue),
             direction?.takeIf { 3 in requested }?.let { Iap2Csm.u8(3, it) },
             id?.takeIf { 4 in requested }?.let { Iap2Csm.string(4, it) },

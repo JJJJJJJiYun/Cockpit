@@ -75,6 +75,8 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
             }
         }
     }
+    @Synchronized fun isActiveToken(source: Long): Boolean = source != 0L && source == token
+
     @Synchronized fun accept(source: Long, type: Int, data: org.json.JSONObject?, now: Long,
                              carPlus: Boolean = false, receivedAt: Long = now): Boolean {
         if (source == 0L || source != token) return false
@@ -598,14 +600,27 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
 }
 
 internal object AmapLinkNavigation {
+    private const val MAX_PROBED_KEY_SIGNATURES = 16
+    private val probedKeySignatures = linkedSetOf<String>()
     private val state = AmapLinkNavigationState(signalStrings = StatusStrings { id, args ->
         CockpitRepo.applicationResources?.getString(id, *args).orEmpty()
     })
-    fun begin() = HudSourceWrites.publish { state.begin() }
+    fun begin() = HudSourceWrites.publish {
+        state.begin()
+    }
     fun clear(token: Long) = HudSourceWrites.publish { state.clear(token) }
-    fun clear() = HudSourceWrites.publish { state.clear() }
+    fun clear() = HudSourceWrites.publish {
+        probedKeySignatures.clear()
+        state.clear()
+    }
     fun accept(token: Long, type: Int, data: org.json.JSONObject?, now: Long, receivedAt: Long = now) =
         HudSourceWrites.publish {
+            if (state.isActiveToken(token) && probedKeySignatures.size < MAX_PROBED_KEY_SIGNATURES) {
+                val probe = HudDisplayFormatter.extractLinkKeyProbe(type, data)
+                if (probe != null && probedKeySignatures.add(probe)) {
+                    CockpitRepo.log("HUD-LINK-KEYS: $probe")
+                }
+            }
             if (type == 12 || type == 13) return@publish state.accept(token, type, data, now, receivedAt = receivedAt)
             if ((type == 4 || type == 100 || type == 200) && CockpitRepo.mapNavigationAllowed && CockpitRepo.hudNavigationAllowed) {
                 state.observeNotification(now, AmapNavigation.clusterRoute(now))
