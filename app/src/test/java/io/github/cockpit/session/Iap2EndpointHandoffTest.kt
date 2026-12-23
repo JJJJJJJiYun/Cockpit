@@ -331,4 +331,26 @@ class Iap2EndpointHandoffTest {
         assertSame(fresh, handoff.take())
         assertEquals(1, commits)
     }
+
+    @Test fun bmwPeerDisconnectRetiresStaleBufferedCredentialsEvenWhenEndOldRfcommIsNull() {
+        // Reproduces field ATTEMPT#3 -> #4: HS#5 credentials arrived after ctrl invite and stayed
+        // buffered while endOldRfcomm was null on peer event-channel close.
+        val staleOwner = sockets.register(Closeable {})
+        val stale = report(staleOwner, "172.16.222.97")
+        handoff.prepare(null)
+        assertTrue(send(stale))
+
+        val evicted = handoff.retireUpTo(old = null, registrationCutoff = staleOwner.registration)
+        assertTrue(evicted)
+        assertTrue(handoff.isRetired(staleOwner.registration))
+        assertNull(handoff.take())
+
+        // A genuinely new RFCOMM registration opened after peer disconnect is still accepted.
+        val freshOwner = sockets.register(Closeable {})
+        val fresh = report(freshOwner, "172.16.222.97")
+        assertFalse(handoff.isRetired(freshOwner.registration))
+        assertTrue(handoff.retireUpTo(old = null, registrationCutoff = staleOwner.registration).not())
+        assertTrue(send(fresh))
+        assertSame(fresh, handoff.take())
+    }
 }

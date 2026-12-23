@@ -10,7 +10,7 @@ import android.net.wifi.WifiManager
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.SystemClock
-import android.util.Log
+import io.github.cockpit.session.AsyncLogcat as Log
 import io.github.cockpit.shizuku.ShizukuTools
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -115,6 +115,7 @@ class WifiJoiner(
         credentialsCurrent: () -> Boolean = { true },
         submitRequest: (() -> Unit) -> Boolean = { request -> request(); true },
         guardEverySubmission: Boolean = false,
+        singleSubmission: Boolean = false,
         rememberedBssid: String? = null,
         securityType: Int? = null,
         channel: Int? = null,
@@ -350,7 +351,8 @@ class WifiJoiner(
                 earlyProtocolCheckMs = if (prefer5Ghz && hint == null && firstTarget.bssid == null && firstTarget.frequency != null) {
                     4_500L
                 } else null,
-                deadlineMillis = deadlineMillis) { target, budget ->
+                deadlineMillis = deadlineMillis,
+                singleSubmission = singleSubmission) { target, budget ->
                 val allowShellSelection = !budget.repeatedFullScan &&
                     (firstAttempt || !preferSuccessfulAp || target.ap != null || target.frequency != null)
                 val submit: (() -> Unit) -> Boolean = when {
@@ -583,7 +585,9 @@ class WifiJoiner(
                     !association.register(cb) ||
                     !submitRequest {
                         trace.log("request_submit_start")
-                        val androidWait = (budget.deadlineMillis - SystemClock.uptimeMillis()).coerceIn(1, timeoutMs)
+                        val remaining = budget.deadlineMillis - SystemClock.uptimeMillis()
+                        if (remaining <= 0) throw JoinDeadlineReached()
+                        val androidWait = remaining.coerceIn(1, timeoutMs)
                         submitting.set(true)
                         connectivityManager.requestNetwork(request, cb, androidWait.toInt())
                         lastFailureReason = null
@@ -908,6 +912,15 @@ class WifiJoiner(
      * 同一热点重复绑定走快路径：句柄未变时直接返回 true，不再重复 bind（避免无谓解绑/重绑抖动）。
      */
     fun ownsBinding(network: Network): Boolean = boundNetwork.get() == network
+
+    internal fun deliveryOf(network: Network) = association.deliveryOf(network)
+
+    // onAvailable uses bindLock too. Never retire a replacement, even with the same netId.
+    internal fun releaseExpired(token: WifiRequestAssociation.Delivery): Boolean = synchronized(bindLock) {
+        if (!association.unchangedSince(token)) return false
+        release(keepConnected = false)
+        true
+    }
 
     fun ownsLiveRequest(network: Network): Boolean = association.owns(network)
 

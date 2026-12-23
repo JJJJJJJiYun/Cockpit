@@ -856,7 +856,8 @@ class Iap2Bluetooth internal constructor(
             val sameBmwPeer = profileId == "bmw_id85" && tag == "BT-S" && previousOwner != null &&
                 peerAddress != null && sameBondedPeer(previousOwner.socket, socket, peerAddress)
             if (sessionEndpoints.hasCurrentEndpoint &&
-                !(sameBmwPeer && io.github.cockpit.session.CockpitRepo.endedAirPlayOwnsRfcomm(previousOwner.registration))) {
+                !(sameBmwPeer && (io.github.cockpit.session.CockpitRepo.endedAirPlayOwnsRfcomm(previousOwner.registration) ||
+                    io.github.cockpit.session.CockpitRepo.isRetiredBmwRfcomm(previousOwner.registration)))) {
                 logAdmission("$tag: 已有 iAP2 会话在跑且已拿到凭据，忽略新的连入 addr=${peerAddress ?: "?"}")
                 reject("productive-session")
                 return
@@ -1716,8 +1717,8 @@ class Iap2Bluetooth internal constructor(
                         isBmwBluetoothName(receiverName) && isBonded(receiver),
                     navigationEnabled = { ownsSession() && io.github.cockpit.session.CockpitRepo.hudNavigationAllowed },
                     navigationCue = { io.github.cockpit.navigation.NavigationSources.snapshot() },
-                    onGuardedMediaKey = { usage, current ->
-                        io.github.cockpit.session.CockpitRepo.onIap2MediaKey(usage, wifiIap2 = false) { ownsSession() && current() }
+                    onGuardedMediaKey = { usage, receivedNanos, current ->
+                        io.github.cockpit.session.CockpitRepo.onIap2MediaKey(usage, wifiIap2 = false, receivedNanos = receivedNanos) { ownsSession() && current() }
                     },
                     profile = profile,
                 )

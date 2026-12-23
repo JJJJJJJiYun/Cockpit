@@ -6,7 +6,7 @@ import org.junit.Test
 class Iap2MediaSessionTest {
     @Test fun scanHoldSurvivesAnotherComponentReleaseAndEndsOnReset() {
         val events = mutableListOf<Pair<Int, () -> Boolean>>()
-        val session = Iap2MediaSession({}, { usage, current -> events += usage to current })
+        val session = Iap2MediaSession({}, { usage, _, current -> events += usage to current })
         session.identify(listOf(Iap2Messages.HidComponent(1, 1), Iap2Messages.HidComponent(2, 1)))
         session.authenticated()
         val descriptor = byteArrayOf(5, 12, 9, 1, 0xa1.toByte(), 1, 9, 0xb3.toByte(), 9, 0xb4.toByte(),
@@ -225,6 +225,19 @@ class Iap2MediaSessionTest {
         s.handle(frame(0x6802, 1, Iap2Csm.param(1, bytes(0x04, 0x00))))
         s.handle(frame(0x6802, 1, Iap2Csm.param(1, bytes(0x08, 0x00))))
         assertEquals(listOf(0xe2, 0xcd, 0xb1, 0xb5), keys)
+    }
+
+    @Test fun deferredHidReportsPreserveOriginalReceiptTimestampOnReplay() {
+        val receipts = mutableListOf<Pair<Int, Long>>()
+        val session = Iap2MediaSession({}, { usage, receivedNanos, _ -> receipts += usage to receivedNanos })
+        session.identify(listOf(Iap2Messages.HidComponent(1, 1)))
+        val t0 = 1_234_567_890L
+        val t1 = 1_234_567_999L
+        assertTrue(session.handle(start(), receivedNanos = t0))
+        assertTrue(session.handle(report(1), receivedNanos = t1))
+        assertTrue(receipts.isEmpty())
+        session.authenticated()
+        assertEquals(listOf(0xb5 to t1), receipts)
     }
 
     @Test fun iap2PauseWithoutToggleMarksFallbackOnlyWhenNoComponentDeclaresCd() {

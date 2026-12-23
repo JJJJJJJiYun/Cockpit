@@ -1,6 +1,10 @@
 //! Capture local call, playback and scan targets before waiting behind other engine input.
+pub(crate) mod skip;
+
 pub(crate) struct QueuedKey<T = jni::objects::GlobalRef> {
     pub usage: u32,
+    pub source: skip::Source,
+    pub received_at: std::time::Instant,
     pub expires: Option<std::time::Instant>,
     pub call_epoch: Option<u64>,
     prepared: Option<Option<T>>,
@@ -8,11 +12,23 @@ pub(crate) struct QueuedKey<T = jni::objects::GlobalRef> {
 
 impl<T> From<u32> for QueuedKey<T> {
     fn from(usage: u32) -> Self {
-        Self { usage, expires: None, call_epoch: None, prepared: None }
+        Self {
+            usage,
+            source: skip::Source::Hid,
+            received_at: std::time::Instant::now(),
+            expires: None,
+            call_epoch: None,
+            prepared: None,
+        }
     }
 }
 
 impl<T> QueuedKey<T> {
+    pub fn at(mut self, received_at: std::time::Instant) -> Self {
+        self.received_at = received_at;
+        self
+    }
+
     pub fn with_call_guard(mut self, expires: std::time::Instant, call_epoch: u64) -> Self {
         self.expires = Some(expires);
         self.call_epoch = Some(call_epoch);
@@ -22,7 +38,9 @@ impl<T> QueuedKey<T> {
     pub fn receive(usage: u32, local_phone: bool, prepare: impl FnOnce(u32) -> Option<T>) -> Self {
         let needs_target = matches!(usage, 0xb0 | 0xb1 | 0xb9 | 0xcd | 0xb3 | 0xb4 | crate::consumer_hid::PAUSE_NO_TOGGLE) ||
             (local_phone && crate::consumer_hid::is_phone_key(usage));
-        Self { usage, expires: None, call_epoch: None, prepared: needs_target.then(|| prepare(usage)) }
+        let mut key = Self::from(usage);
+        key.prepared = needs_target.then(|| prepare(usage));
+        key
     }
 
     pub fn dispatch(self, raw: impl FnOnce(u32), prepared: impl FnOnce(T)) {

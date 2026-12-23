@@ -3,7 +3,7 @@ package io.github.cockpit.spike
 
 import android.content.Context
 import android.os.Looper
-import android.util.Log
+import io.github.cockpit.session.AsyncLogcat as Log
 import io.github.cockpit.bluetooth.DiscoverabilityLease
 import io.github.cockpit.bluetooth.DISCOVERABLE_RENEW_LIMIT
 import java.io.Closeable

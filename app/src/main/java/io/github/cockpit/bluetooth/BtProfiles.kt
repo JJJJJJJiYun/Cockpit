@@ -15,7 +15,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.SystemClock
-import android.util.Log
+import io.github.cockpit.session.AsyncLogcat as Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import kotlinx.coroutines.CompletableDeferred

@@ -18,7 +18,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
-import android.util.Log
+import io.github.cockpit.session.AsyncLogcat as Log
 import io.github.cockpit.core.RustCoreBridge
 import java.io.DataInputStream
 import java.io.EOFException

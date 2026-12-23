@@ -72,18 +72,27 @@ internal object WifiApRetry {
         allowFullScanFallback: () -> Boolean = { true },
         earlyProtocolCheckMs: Long? = null,
         deadlineMillis: Long? = null,
+        singleSubmission: Boolean = false,
         attempt: suspend (Target, Budget) -> T?): T? {
         val started = now()
         val deadline = minOf(started + normalWaitMs, deadlineMillis ?: Long.MAX_VALUE)
         suspend fun admitted(): Boolean {
-            if (!preferSuccessfulAp) return mayStartRequest()
+            if (!preferSuccessfulAp && deadlineMillis == null) return mayStartRequest()
             return withTimeoutOrNull(deadline - now()) { mayStartRequest() } == true && now() < deadline
         }
         val first = firstTarget(hint, protocolFrequency, preferSuccessfulAp, successfulAp, declaredFrequency, advertisedBssid)
         if (first.advertisedBssid != null) {
             if (!admitted()) return null
             // Search for the exact AP without imposing a potentially ambiguous channel number.
-            return attempt(first, Budget(deadline - started, deadline))
+            return attempt(first, Budget(deadline - now(), deadline))
+        }
+        // With just one submission there is no fallback to take over an early
+        // hint timeout. Keep the request alive through the original deadline.
+        if (singleSubmission) {
+            if (!admitted()) return null
+            val scanned = hint?.takeIf { declaredFrequency == null || it.frequency == declaredFrequency }
+            val fresh = scanned?.takeIf { it.ageSeconds in 0.0..WifiApHint.MAX_SCAN_AGE_SECONDS }
+            return attempt(Target(fresh), Budget(deadline - now(), deadline))
         }
         // Only pin the AP on the first request if its scan agrees with the supplied channel.
         // An exact BSSID can otherwise go straight through Android's cached approval path.

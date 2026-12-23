@@ -178,6 +178,10 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
     }
     private val mediaProcess = java.util.UUID.randomUUID()
     private var serial = 0L
+    private var clearedThrough = 0L
+
+    /** Keep live protocol state, but do not republish attempts that predate a log clear. */
+    @Synchronized internal fun clearLogHistory() { clearedThrough = serial }
     private val history = ArrayDeque<Attempt>()
     private val ctrlStages = setOf(Stage.CTRL_REGISTERED, Stage.CTRL_TCP_ACCEPTED, Stage.CTRL_INVITE_HEAD,
         Stage.CTRL_INVITE_ACK, Stage.CTRL_INVITED)
@@ -318,6 +322,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
 
     @Synchronized internal fun mediaSummaries(): Map<String, String> = buildMap {
         for (attempt in history) {
+            if (attempt.id <= clearedThrough) continue
             val transport = attempt.transport?.takeIf { it.hasMediaEvents() || it.firstLinkObservations.isNotEmpty() } ?: continue
             val key = "$mediaProcess/${attempt.id}/${transport.engine}"
             put(key, "ATTEMPT#${attempt.id} process=$mediaProcess engine=${transport.engine} profile=${attempt.profile} " +
@@ -403,7 +408,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         a.endedUptime = endedUptime
     }
 
-    @Synchronized fun report(): List<String> = history.map { a ->
+    @Synchronized fun report(): List<String> = history.filter { it.id > clearedThrough }.map { a ->
         val elapsed = ((a.ended ?: clockMillis()) - a.started).coerceAtLeast(0)
         val milestones = a.reached.entries.joinToString(",") { (stage, ms) -> "$stage@${ms}ms" }
         val notes = a.notes.entries.joinToString("; ") { (stage, note) -> "$stage:$note" }

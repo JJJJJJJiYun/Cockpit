@@ -163,4 +163,15 @@ class CarLifeSourcePolicyTest {
     @Test fun bluetoothAddressUsesOneCanonicalCase() {
         assertEquals("AA:BB:CC:DD:EE:FF",CarLifeSourcePolicy.huIdentity("aa:bb:cc:dd:ee:ff",null,null,emptySet())!!.address)
     }
+
+    @Test fun nativeTrackKeyAppliesOnlyToDiscreteSkipsOnGatewaySources() {
+        for (source in listOf("carwith", "system_carlife")) {
+            assertTrue(CarLifeSourcePolicy.nativeTrackKey(source, 0xB5))
+            assertTrue(CarLifeSourcePolicy.nativeTrackKey(source, 0xB6))
+            assertFalse(CarLifeSourcePolicy.nativeTrackKey(source, 0xCD))
+            assertFalse(CarLifeSourcePolicy.nativeTrackKey(source, 0xB0))
+        }
+        assertFalse(CarLifeSourcePolicy.nativeTrackKey("car_ui", 0xB5))
+        assertFalse(CarLifeSourcePolicy.nativeTrackKey("car_ui", 0xB6))
+    }
 }

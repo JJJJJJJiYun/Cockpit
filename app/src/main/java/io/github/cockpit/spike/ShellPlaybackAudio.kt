@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.media.AudioTimestamp
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import io.github.cockpit.session.AsyncLogcat as Log
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
@@ -94,7 +95,7 @@ class ShellPlaybackAudio {
                     audio.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0)
                 }
             } finally {
-                routeLease?.let { android.util.Log.i("Cockpit", "CARUI-AUDIO: ${it.release()}") }
+                routeLease?.let { Log.i("Cockpit", "CARUI-AUDIO: ${it.release()}") }
             }
         }
     }
@@ -127,7 +128,7 @@ class ShellPlaybackAudio {
             val captureVolume = CaptureVolume(context)
             volume = captureVolume
             val volumeStatus = captureVolume.acquire()
-            android.util.Log.i("Cockpit", "CARUI-AUDIO: $volumeStatus")
+            Log.i("Cockpit", "CARUI-AUDIO: $volumeStatus")
             val descriptors = ParcelFileDescriptor.createPipe()
             pipe = descriptors
             val death = IBinder.DeathRecipient { stop() }
@@ -161,7 +162,7 @@ class ShellPlaybackAudio {
                                 val detail = runCatching { current.volume.inspect(!nonzero) }
                                     .getOrElse { "route inspection failed: ${it.cause?.message ?: it.message}" }
                                 status = "capturing 48000Hz stereo PCM16; $detail"
-                                android.util.Log.i("Cockpit", "CARUI-AUDIO: $detail")
+                                Log.i("Cockpit", "CARUI-AUDIO: $detail")
                                 lastInspect = now
                                 nonzero = false
                             }

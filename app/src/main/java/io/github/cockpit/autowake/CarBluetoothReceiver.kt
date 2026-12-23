@@ -7,7 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
-import android.util.Log
+import io.github.cockpit.session.AsyncLogcat as Log
 import io.github.cockpit.bluetooth.BtProfiles
 import io.github.cockpit.bluetooth.CarAclPolicy
 import io.github.cockpit.bluetooth.CarTargetPolicy

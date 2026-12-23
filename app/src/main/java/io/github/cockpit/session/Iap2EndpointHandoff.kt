@@ -38,6 +38,35 @@ internal class Iap2EndpointHandoff(private val merge: (CarPlayEndpoint?, CarPlay
         waiting = true
     }
 
+    /**
+     * 车机主动关闭通道且策略禁止反扑重连时调用：
+     * 推进截断线淘汰本轮会话及之前已产生的旧 RFCOMM 凭据（防止晚于 ctrl 邀请到达或未被
+     * exactRegistration 覆盖的滞留凭据流入待机监听触发 standby-iap2 误反扑），同时保持
+     * `waiting = true` 让截断线之后新连入的蓝牙握手正常接手。
+     *
+     * @return 是否实际淘汰了滞留的待交接凭据（便于日志取证）。
+     */
+    fun retireUpTo(old: RfcommClose?, registrationCutoff: Long): Boolean {
+        val hadBuffered = latest != null || retainedAddress != null || uncommitted.isNotEmpty()
+        cutoff = maxOf(cutoff, registrationCutoff, old?.registrationCutoff ?: 0L)
+        old?.exactRegistration?.takeIf { it > cutoff }?.let(retiredRegistrations::add)
+        retiredRegistrations.removeAll { it <= cutoff }
+        latest = latest?.takeIf(::eligible)
+        retainedAddress = retainedAddress?.takeIf { eligible(it.endpoint) }
+        for (update in uncommitted.values) {
+            val endpoint = update.endpoint
+            if (!publishable(endpoint)) continue
+            endpoint.whileSourceCurrent {
+                if (!publishable(endpoint)) return@whileSourceCurrent
+                update.commitDeferred(endpoint)
+                remember(endpoint)
+            }
+        }
+        uncommitted.clear()
+        waiting = true
+        return hadBuffered && latest == null && retainedAddress == null
+    }
+
     fun take(): CarPlayEndpoint? {
         if (!waiting) return null
         waiting = false
@@ -116,6 +145,8 @@ internal class Iap2EndpointHandoff(private val merge: (CarPlayEndpoint?, CarPlay
 
     private fun eligible(endpoint: CarPlayEndpoint): Boolean =
         endpoint.sourceGeneration?.let { eligibleRegistration(it.rfcommRegistration) && it.isCurrent } == true
+
+    fun isRetired(registration: Long): Boolean = !eligibleRegistration(registration)
 
     private fun eligibleRegistration(registration: Long): Boolean =
         registration > cutoff && registration !in retiredRegistrations

@@ -732,6 +732,7 @@ class WifiIap2ProtocolTest {
         deviceId: String = "test-device", verifyAccessory: (ByteArray) -> MfiAccessoryProof = ::fixtureProof) {
         val logs = mutableListOf<String>()
         val mediaKeys = mutableListOf<Int>()
+        val mediaKeyReceivedNanos = mutableListOf<Long>()
         val mediaKeyAuthorizations = mutableListOf<() -> Boolean>()
         val callCommands = mutableListOf<ReceivedCallCommand>()
         val seekCommands = mutableListOf<Triple<Long, Iap2NowPlayingTrack, () -> Boolean>>()
@@ -758,7 +759,9 @@ class WifiIap2ProtocolTest {
             deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
         val protocol = WifiIap2Protocol(deviceId, { logs += it }, { size -> ByteArray(size) { 7 } },
             verifyAccessory = verifyAccessory, navigationEnabled = { navigationAllowed }, navigationCue = { navigationCue }, deviceName = deviceName,
-            onMediaKey = { usage, current -> mediaKeys += usage; mediaKeyAuthorizations += current },
+            onMediaKey = { usage, receivedNanos, current ->
+                mediaKeys += usage; mediaKeyReceivedNanos += receivedNanos; mediaKeyAuthorizations += current
+            },
             onSeek = { position, track, current -> seekCommands += Triple(position, track, current) },
             nowPlayingProvider = { nowPlaying }, onVehicleStatus = vehicleUpdates::add, profileId = profileId,
             onVehicleLocation = { locationUpdates.add(it) }, onWheelSpeed = { wheelSpeedUpdates.add(it) },
@@ -4300,12 +4303,42 @@ class WifiIap2ProtocolTest {
                 assertEquals(if (requestedAtStart) 1 else 0, initial.size)
                 val report = if (requestedAtStart) initial.single()
                     else car.message(0x1d01, request).single { it.messageId == 0x4e0e }
-                assertArrayEquals(Iap2Csm.string(0, mac) + Iap2Csm.string(1, "84B958C48A71A5C6DDB03B11"), report.body)
+                assertArrayEquals(Iap2Csm.string(0, mac) + Iap2Csm.string(1, "49B654CB76ADAB4241E98144"), report.body)
                 assertFalse(car.message(0x1d01, request).any { it.messageId == 0x4e0e })
             } finally {
                 car.protocol.end()
             }
         }
+    }
+
+    @Test fun wifiMediaKeySubtractsLinkReorderingDelayFromReceivedNanos() {
+        val car = Car()
+        car.ready(Iap2Csm.group(0x12, Iap2Csm.u16(0, 1), Iap2Csm.u8(2, 1)))
+        val descriptor = byteArrayOf(0x05, 0x0c, 0x09, 1, 0xa1.toByte(), 1, 0x15, 0, 0x25, 3,
+            0x09, 0, 0x09, 0xb5.toByte(), 0x09, 0xb6.toByte(), 0x09, 0xcd.toByte(), 0x75, 8, 0x95.toByte(), 1, 0x81.toByte(), 0, 0xc0.toByte())
+        car.message(0x6800, Iap2Csm.u16(0, 1) + Iap2Csm.param(4, descriptor))
+        // Buffer a future sequence number (seq+1) at t0, then deliver missing seq 80ms later so
+        // the HID report is held in Iap2LinkEngine reordering buffer for 80ms before dispatch.
+        val missingSeq = ++car.sequence
+        val delayedSeq = ++car.sequence
+        val reportFrame = Iap2Csm.encode(0x6802, Iap2Csm.u16(0, 1) + Iap2Csm.param(1, byteArrayOf(1)))
+        val outOfOrderPacket = packet(0x40, delayedSeq, car.ack, car.controlSession, reportFrame)
+        val fillerFrame = Iap2Csm.encode(0xae00, byteArrayOf())
+        val gapFillerPacket = packet(0x40, missingSeq, car.ack, car.controlSession, fillerFrame)
+        val arrivalTime = car.time
+        car.protocol.ingest(outOfOrderPacket, arrivalTime, receivedAtMillis = arrivalTime, eventChannel = false)
+        car.protocol.advance(arrivalTime)
+        assertTrue(car.mediaKeys.isEmpty())
+        car.time = arrivalTime + 80L
+        val beforeDispatchNs = System.nanoTime()
+        car.protocol.ingest(gapFillerPacket, car.time, receivedAtMillis = car.time, eventChannel = true)
+        car.protocol.advance(car.time)
+        val afterDispatchNs = System.nanoTime()
+        assertEquals(listOf(0xb5), car.mediaKeys)
+        val reportedNs = car.mediaKeyReceivedNanos.single()
+        val lagMs = (beforeDispatchNs - reportedNs) / 1_000_000L
+        assertTrue("expected ~80ms reordering lag subtraction, got ${lagMs}ms (after=${(afterDispatchNs - reportedNs) / 1_000_000L}ms)",
+            lagMs in 75L..120L)
     }
 
     @Test fun wifiListReplyUsesBoxFieldsThroughAuthenticatedLink() {

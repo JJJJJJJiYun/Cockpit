@@ -2,7 +2,7 @@ package io.github.cockpit.session
 
 import android.content.Context
 import android.os.SystemClock
-import android.util.Log
+import io.github.cockpit.session.AsyncLogcat as Log
 import io.github.cockpit.core.SessionSnapshot
 import io.github.cockpit.shizuku.ShellBrokerKind
 import kotlinx.coroutines.flow.MutableStateFlow

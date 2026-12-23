@@ -10,7 +10,7 @@ import android.net.NetworkCapabilities
 import android.os.Process
 import android.provider.Settings
 import android.service.quicksettings.TileService
-import android.util.Log
+import io.github.cockpit.session.AsyncLogcat as Log
 import io.github.cockpit.shizuku.ShizukuTools
 import io.github.cockpit.shizuku.shellQuote
 import kotlinx.coroutines.CoroutineScope

@@ -7701,7 +7701,7 @@ fn spawn_event_dispatcher(
                         }) {
                             for usage in keys {
                                 crate::emit_hid_log(&format!("HID-KEY: device={uuid:?} input=0x{usage:x} pressed={}",usage!=crate::voice_key::HID_UP));
-                                let key = crate::media_key::QueuedKey::receive(usage, local_phone, crate::prepare_media_key);
+                                let key = crate::media_key::QueuedKey::receive(usage, local_phone, crate::prepare_media_key).at(msg.received_at);
                                 let _ = key_tx.send(key);
                             }
                             continue;

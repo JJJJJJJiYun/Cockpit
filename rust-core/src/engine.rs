@@ -278,41 +278,58 @@ fn default_true() -> bool {
     true
 }
 
-pub(crate) fn route_display_key(
-    hub: Option<&crate::carlife::CarLifeHub>,
-    key: u32,
-    local_key: impl FnOnce(u32),
+pub(crate) fn route_display_key<T>(
+    gateway: Option<(&crate::carlife::CarLifeHub, &Arc<crate::shutdown::EngineShutdown>)>,
+    input: impl Into<crate::media_key::QueuedKey<T>>,
+    local_key: impl FnOnce(crate::media_key::QueuedKey<T>),
 ) {
-    route_display_key_guarded(hub, key, None, None, local_key);
-}
-
-pub(crate) fn route_display_key_guarded(
-    hub: Option<&crate::carlife::CarLifeHub>,
-    key: u32,
-    expires: Option<std::time::Instant>,
-    call_epoch: Option<u64>,
-    local_key: impl FnOnce(u32),
-) {
+    let input = input.into();
+    let key = input.usage;
+    if let Some(code) = crate::media_key::skip::hard_key(key) {
+        if let Some((hub, engine)) = gateway {
+            let route = hub.track_key(engine, code, input.received_at, input.source);
+            crate::emit_hid_log(&format!("MEDIA-KEY: native source={:?} key={code} route={route}", input.source));
+        } else if input.source == crate::media_key::skip::Source::Hid {
+            // Local iAP2 already goes to MusicBridge. A gateway key cannot fall through here.
+            local_key(input);
+        }
+        return;
+    }
+    let hub = gateway.map(|(hub, _)| hub);
     if let Some(phone) = crate::consumer_hid::carwith_phone_key(key) {
-        if expires.is_some_and(|at| std::time::Instant::now() >= at) {
+        if input.expires.is_some_and(|at| std::time::Instant::now() >= at) {
             return;
         }
-        if call_epoch.is_some_and(|epoch| epoch != crate::current_phone_call_epoch()) {
+        if input.call_epoch.is_some_and(|epoch| epoch != crate::current_phone_call_epoch()) {
             return;
         }
         if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) {
-            hub.handle_phone_key_guarded(phone, expires, call_epoch);
+            hub.handle_phone_key_guarded(phone, input.expires, input.call_epoch);
         }
         return;
     }
     if crate::consumer_hid::is_phone_key(key) {
         if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) { hub.handle_phone_key(key); }
-        else { local_key(key); }
+        else { local_key(input); }
         return;
     }
     if !hub.is_some_and(|hub| hub.handle_console_key(key)) {
-        local_key(key);
+        local_key(input);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn route_display_key_guarded(
+    gateway: Option<(&crate::carlife::CarLifeHub, &Arc<crate::shutdown::EngineShutdown>)>,
+    key: u32,
+    expires: Option<std::time::Instant>,
+    call_epoch: Option<u64>,
+    local_key: impl FnOnce(u32),
+) {
+    let mut queued = crate::media_key::QueuedKey::<()>::from(key);
+    queued.expires = expires;
+    queued.call_epoch = call_epoch;
+    route_display_key(gateway, queued, |k| local_key(k.usage));
 }
 
 #[cfg(test)]
@@ -320,12 +337,12 @@ pub(crate) fn route_display_key_guarded(
 fn phone_hid_reaches_local_call_control_and_retains_its_usage_page() {
     for key in [crate::consumer_hid::PHONE_HOOK, crate::consumer_hid::PHONE_DROP] {
         let mut received = None;
-        route_display_key(None, key, |key| received = Some(key));
+        route_display_key::<()>(None, key, |key| received = Some(key.usage));
         assert_eq!(received, Some(key));
     }
     for key in [crate::consumer_hid::CARWITH_PHONE_HOOK, crate::consumer_hid::CARWITH_PHONE_DROP] {
         let mut received = None;
-        route_display_key(None, key, |key| received = Some(key));
+        route_display_key::<()>(None, key, |key| received = Some(key.usage));
         assert_eq!(received, None, "CarWith-only phone fallback must never invoke local call control");
     }
 }
@@ -505,7 +522,7 @@ pub async fn run_engine(
             }
     }
     let voice_probe = if cfg.carlife_source { None } else { microphone_probe.clone() };
-    let key_stop=stop.clone();
+    let key_engine = shutdown.clone();
     let input_hub=carwith_hub.clone();
     let carwith_voice=cfg.carlife_source;
     let system_voice_enabled=cfg.carlife_source && cfg.system_carlife_source;
@@ -530,7 +547,7 @@ pub async fn run_engine(
             let deadline=system_voice.deadline().map(|at|system_clock+Duration::from_millis(at));
             tokio::select! {
                 biased;
-                _=key_stop.notified()=>return,
+                _=key_engine.wait()=>return,
                 key=key_rx.recv()=>match key {
                     Some(key) if key.usage == crate::voice_key::RESET=>{voice.reset();system_voice.reset();voice_epoch=None;},
                     Some(key)=>{
@@ -550,8 +567,8 @@ pub async fn run_engine(
                                 } else {crate::emit_voice_assistant();}
                             }
                         } else {
-                            let (usage, expires, call_epoch) = (key.usage, key.expires, key.call_epoch);
-                            route_display_key_guarded(input_hub.as_deref(), usage, expires, call_epoch, |_| {
+                            let gateway = input_hub.as_deref().map(|hub| (hub, &key_engine));
+                            route_display_key(gateway, key, |key| {
                                 key.dispatch(crate::emit_media_key, crate::run_media_key);
                             });
                         }

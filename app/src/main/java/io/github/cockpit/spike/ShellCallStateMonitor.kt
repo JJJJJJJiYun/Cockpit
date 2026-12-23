@@ -1,6 +1,6 @@
 package io.github.cockpit.spike
 
-import android.util.Log
+import io.github.cockpit.session.AsyncLogcat as Log
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 

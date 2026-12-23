@@ -182,10 +182,10 @@ object WifiIap2Bridge {
             nowPlayingTrack = Iap2NowPlayingSource::liveTrack,
             nowPlayingStatus = Iap2NowPlayingSource::liveStatus,
             onVehicleStatus = { publishVehicle(this, it) },
-            onMediaKey = { usage, current ->
+            onMediaKey = { usage, receivedNanos, current ->
                 if (usage == ConsumerReport.VOICE_DOWN || usage == ConsumerReport.VOICE_UP) {
                     forwardVoiceKey(this, usage, current)
-                } else CockpitRepo.onIap2MediaKey(usage, wifiIap2 = true) { isCurrent(id) && current() }
+                } else CockpitRepo.onIap2MediaKey(usage, wifiIap2 = true, receivedNanos = receivedNanos) { isCurrent(id) && current() }
             },
             profileId = profileId, onPeerSynAccepted = { RustCoreBridge.nativeWifiIap2PeerSyn(id) },
             deviceUuidProfileId = deviceUuidProfileId,

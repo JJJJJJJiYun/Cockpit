@@ -205,6 +205,7 @@ object RustCoreBridge {
 
     /** Capture the native engine generation; zero means no input receiver. */
     external fun nativeVoiceKeyToken(): Long
+    external fun nativeSendTrackKey(token: Long, usage: Int, wifiIap2: Boolean, receivedNanos: Long): Boolean
     external fun nativeCancelMicrophone(token: Long): Boolean
     /** iAP2 voice edges share the AirPlay requestSiri/HID state machine. */
     external fun nativeSendVoiceKey(token: Long, action: Int, wifiIap2: Boolean): Boolean

@@ -53,6 +53,8 @@ import io.github.cockpit.net.AirplayServiceProbe
 import io.github.cockpit.net.CarPlayCtrlAdvertiser
 import io.github.cockpit.net.CarWifiApMemory
 import io.github.cockpit.net.CarWifiFailure
+import io.github.cockpit.net.WifiBindRecovery
+import io.github.cockpit.net.WifiRequestAssociation
 import io.github.cockpit.net.CarWifiPolicy
 import io.github.cockpit.net.CarWifiRequestIdentity
 import io.github.cockpit.net.VerifiedWifiWait
@@ -203,12 +205,30 @@ object CockpitRepo {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val carPlusNightModeBridge = CarPlusNightModeBridge(scope, ::log)
     private val audioScheduling = AudioScheduling()
-    private val mediaLog = MediaDiagnosticLog(eventClock = System::currentTimeMillis) { line, wallMs ->
-        writeLog(line, wallMs)
-        if (logRecording) audioScheduling.offer(line)
+    private lateinit var diskLogs: SessionLogFile
+    private val logWriter: SessionLogWriter = SessionLogWriter(
+        logcat = { line ->
+            TripHealthStore.onLogLine(line.text)
+            AsyncLogcat.write(line)
+        },
+        append = { lines, important, clearId -> diskLogs.appendBatch(lines, important, clearId) },
+        publish = { clearId, clear, lines ->
+            _snapshots.update { snapshot ->
+                if (clearId != logs.clearId) return@update snapshot
+                val base = if (clear) snapshot.clearLogsThrough(clearId) else snapshot
+                base.appendLogs(lines)
+            }
+        },
+    )
+    private val logs = AsyncLogQueue(batchDelayMs = 80, onFailure = AsyncLogcat::writerFailure, write = ::writeBatch)
+
+    private fun writeBatch(batch: List<AsyncLogQueue.Line>) {
+        batch.forEach { if (it.recorded && logRecording && it.epoch == logs.epoch) audioScheduling.offer(it.text, it.epoch) }
+        logWriter.write(batch)
     }
-    private val hfpLog = MediaDiagnosticLog(overflowLabel = "HFP-TIMELINE coverage=unknown", write = ::writeLog)
-    private val authenticationLog = MediaDiagnosticLog(overflowLabel = "AUTH-LOG", eventClock = System::currentTimeMillis, write = ::writeLog)
+    private val mediaLog = MediaDiagnosticLog(logs)
+    private val hfpLog = MediaDiagnosticLog(logs, AsyncLogQueue.Source.HFP)
+    private val authenticationLog = MediaDiagnosticLog(logs, AsyncLogQueue.Source.AUTH)
     private val hfpTimeline = io.github.cockpit.bluetooth.CarHfpTimeline(scope, hfpLog::offer, mediaLog::tryOffer)
     internal fun noteHfpIap2CallState(id: Long, state: String) = hfpTimeline.iap2CallState(id, state)
     @Volatile private var projectionAudioDiagnosticScope: io.github.cockpit.carui.CapturePcmDiagnosticWindow.Scope? = null
@@ -917,7 +937,21 @@ object CockpitRepo {
             if (initialized) return
             initialized = true
             val app = context.applicationContext
+            logs.setRecording(SettingsStore.debugLogEnabled)
+            _snapshots.update { it.copy(logRecording = logRecording) }
+            val summaries = MediaSummaryStore(java.io.File(app.filesDir, "cockpit-media-summaries.txt"))
+            mediaSummaryStore = summaries
+            diskLogs = SessionLogFile(app.filesDir, clearSummaries = summaries::clear)
             appCtx = app
+            installCrashHandler()
+            scope.launch {
+                // Restore history before publishing any new entries, off the startup thread.
+                runCatching { diskLogs.recoverCrash() }.onFailure { AsyncLogcat.e("Cockpit", "Crash recovery failed", it) }
+                runCatching { restoreDiskLogTail() }.onFailure { AsyncLogcat.w("Cockpit", "Log restore failed", it) }
+                runCatching { diskLogs.append(listOf("===== Cockpit 启动 =====")) }
+                    .onFailure { AsyncLogcat.w("Cockpit", "Log open failed", it) }
+                logs.run()
+            }
             TripHealthStore.init(app)
             scope.launch {
                 snapshots.collect { snap ->
@@ -981,28 +1015,20 @@ object CockpitRepo {
                 }
             }
             observeBluetoothState(app)
-            val summaries = MediaSummaryStore(java.io.File(app.filesDir, "cockpit-media-summaries.txt"))
-            mediaSummaryStore = summaries
-            scope.launch { mediaLog.run() }
             scope.launch {
-                audioScheduling.run { line ->
-                    if (logRecording) audioScheduling.observe(line, System.nanoTime())?.let {
+                audioScheduling.run { line, epoch ->
+                    if (logRecording && epoch == logs.epoch) audioScheduling.observe(line, System.nanoTime())?.let {
                         val state = AudioScheduling.backgroundState(appContext())
-                        if (logRecording) mediaLog.offer("$it $state")
+                        logs.enqueue("$it $state", AsyncLogQueue.Source.MEDIA, expectedEpoch = epoch)
                     }
                 }
             }
-            scope.launch { hfpLog.run() }
-            scope.launch { authenticationLog.run() }
             scope.launch {
                 for (signal in mediaSummaryWrites) {
-                    runCatching { summaries.save(connectionDiagnostics.mediaSummaries()) }
-                        .onFailure { android.util.Log.w("Cockpit", "Media summary write failed", it) }
+                    runCatching { summaries.saveCurrent(connectionDiagnostics) }
+                        .onFailure { AsyncLogcat.w("Cockpit", "Media summary write failed", it) }
                 }
             }
-            // 恢复日志记录开关（诊断页切换过则沿用）
-            logRecording = SettingsStore.debugLogEnabled
-            _snapshots.update { it.copy(logRecording = logRecording) }
             scope.launch {
                 var wasReady = false
                 ShizukuTools.status.collect { state ->
@@ -1011,17 +1037,11 @@ object CockpitRepo {
                     wasReady = ready
                 }
             }
-            // 落盘日志 + 崩溃兜底：环形缓冲只在内存里，进程一死（原生崩溃 / 被 OOM 杀）
-            // 现场就全没了——2026-10-23 20:30 那次崩溃就是这么丢的。这里把日志逐行
-            // 追加到 filesDir/cockpit-session.log（每行 flush），重启后先把上一轮的尾部
-            // 带回环形缓冲（放在启动标记之前，顺序才读得懂），崩溃前现场仍可导出。
-            restoreDiskLogTail()
-            installCrashHandler()
-            appendDiskLog("===== Cockpit 启动 =====")
             // 环境自述：设备/系统/SDK/App 版本一次写进日志（导出时也会再写一份到文件头）。
             // 排查第一件事就是「哪台机、什么系统、哪个版本」，缺了它只能靠猜。
             log("ENV: ${DeviceInfo.fullSummary(app)}")
-            scope.launch { captureCrashArtifacts() }
+            val startupLogEpoch = logs.epoch
+            scope.launch { captureCrashArtifacts(startupLogEpoch) }
             // ACL 广播唤醒入口（receiver → handler）：优先经 FGS 拿前台豁免与持锁，
             // 服务起来后再触发真正会话（handler 幂等，service 二次进入走直连分支）
             AutoStart.handler = handler@{ ctx, device, connected, observedAt, serviceStart ->
@@ -1499,6 +1519,9 @@ object CockpitRepo {
     internal val hasAirPlayTransport: Boolean get() = sessionLive.get() && sessionSockets?.blocksBluetoothInbound == true
     internal fun endedAirPlayOwnsRfcomm(registration: Long): Boolean =
         sessionSockets?.endedWithRfcomm(registration) == true
+    internal fun isRetiredBmwRfcomm(registration: Long): Boolean = synchronized(iap2EndpointChanges) {
+        endpointHandoff.isRetired(registration)
+    }
 
     /** Source eligibility. Each iAP2 link checks its peer's declaration and subscriptions. */
     @Volatile private var hudSessionEnabled = false
@@ -2070,7 +2093,7 @@ object CockpitRepo {
         standbyEndpoint.get()?.takeIf { it.sourceIsCurrent }?.bluetoothHotspot?.let {
             announcedHotspot.compareAndSet(null, connectionAttemptId to it)
         }
-        log(connectionDiagnostics.report().last())
+        connectionDiagnostics.report().lastOrNull()?.let(::log)
         updateCarProfileGuard(context)
         val attempt = connectionAttemptId
         runCatching { context.startForegroundService(CockpitService.sessionIntent(context, attempt)) }
@@ -2442,6 +2465,7 @@ object CockpitRepo {
         reason: String,
         endOldRfcomm: RfcommClose?,
         lossNetwork: Network? = null,
+        peerDisconnectRfcommWatermark: Long? = null,
         stillCurrent: () -> Boolean = { true },
     ) {
         val attempt = expectedAttempt
@@ -2482,7 +2506,8 @@ object CockpitRepo {
                 val keepListening = AutomaticConnectionPolicy.keepListeningAfterStop(standbyEnabled, automaticPauseRemaining > 0)
                 runDisconnect(reason, endOldRfcomm, keepListening,
                     graceful = userInitiated, lossNetwork = lossNetwork,
-                    stopOrigin = if (userInitiated) "app_stop" else "transport_or_policy")
+                    stopOrigin = if (userInitiated) "app_stop" else "transport_or_policy",
+                    peerDisconnectRfcommWatermark = peerDisconnectRfcommWatermark)
                 if (keepListening) startStandbyListening()
                 else if (SettingsStore.autoConnect && isStandbySuspendedNow()) appContext()?.let { pauseStandby(it) }
                 else if (keepIdleIdentity) startIdentityOnly()
@@ -2723,6 +2748,14 @@ object CockpitRepo {
         endpointReceiver = null
         retiringEndpointAttempt = connectionAttemptId
         standbyEndpoint.set(null)
+    }
+
+    private fun retireEndpointHandoff(old: RfcommClose?, registrationCutoff: Long): Boolean = synchronized(iap2EndpointChanges) {
+        val evicted = endpointHandoff.retireUpTo(old, registrationCutoff)
+        endpointReceiver = null
+        retiringEndpointAttempt = connectionAttemptId
+        standbyEndpoint.set(null)
+        evicted
     }
 
     private fun clearEndpointHandoff() = synchronized(iap2EndpointChanges) {
@@ -4061,15 +4094,12 @@ object CockpitRepo {
     }
 
     fun clearLogs() {
-        _snapshots.update { it.copy(recentLogs = emptyList()) }
-        // **清空后立刻补回环境自述**：否则用户点一下"清空"，后面的日志就再也没有
-        // 设备/系统/SDK/App 版本了（反馈出去的日志无法定位版本，2026-10-25 实测踩到）。
-        // 不走 log()：它在「记录已暂停」时会直接丢弃，而这一行恰恰是最该保留的。
+        connectionDiagnostics.clearLogHistory()
+        // Clear in FIFO order so outstanding writes cannot repopulate the UI.
         val ctx = appCtx ?: return
-        val stamp = logTimeFormat.get()?.format(java.util.Date()) ?: ""
-        val env = "$stamp  ENV: ${DeviceInfo.fullSummary(ctx)}"
-        appendDiskLog(env)
-        _snapshots.update { it.appendLogs(listOf(env)) }
+        logs.enqueue("ENV: ${DeviceInfo.fullSummary(ctx)}", AsyncLogQueue.Source.CLEAR)
+        // A stalled file writer must not leave the old text available for copying or feedback.
+        _snapshots.update { it.clearLogsThrough(logs.clearId) }
     }
 
     // ---------------------------------------------------------------- 连接主流程
@@ -5584,6 +5614,7 @@ object CockpitRepo {
         lossNetwork: Network? = null,
         stopOrigin: String = "transport_or_policy",
         targetChangeCleanup: TargetChangeCleanup? = null,
+        peerDisconnectRfcommWatermark: Long? = null,
     ) {
         val engine = engineCallbacks.current()
         fun retirePresentationSources() {
@@ -5651,7 +5682,16 @@ object CockpitRepo {
         } else if (graceful) {
             bmwPinnedApSkip.clear()
         }
-        if (targetChangeCleanup == null) prepareEndpointHandoff(endOldRfcomm)
+        if (targetChangeCleanup == null) {
+            if (disconnectPolicy.suppressAutoReconnect) {
+                val cutoff = peerDisconnectRfcommWatermark ?: io.github.cockpit.iap2.RfcommTransport.lastRegistration
+                if (retireEndpointHandoff(endOldRfcomm, cutoff)) {
+                    log("RECONNECT: 已清除车机主动关闭前滞留的旧蓝牙热点凭据（cutoff=$cutoff），避免 standby-iap2 误反扑")
+                }
+            } else {
+                prepareEndpointHandoff(endOldRfcomm)
+            }
+        }
         releaseSessionResources(endOldRfcomm, keepListening, graceful, stopOrigin,
             closeTargetRfcommOnly = targetChangeCleanup != null,
             forceResetWifiLease = disconnectPolicy.forceResetWifiLease,
@@ -6538,6 +6578,34 @@ object CockpitRepo {
             return hotspot.canBindVerifiedNetwork(network, wifiNetworks(context),
                 CarWifiPolicy.visibleSsid(info?.ssid), observedNetwork, ownsLincolnHotspotRequest(network, endpoint))
         }
+        val bindDeadline = SystemClock.uptimeMillis() + WifiJoiner.SPECIFIER_WAIT_MS
+        var replacingExpired = false
+        // Serialize the two short waits with onLost cleanup. No delay on a successful bind or VPN block.
+        suspend fun recoverBind(network: Network, failure: CarWifiFailure, deadline: Long,
+                                matching: Network?, token: WifiRequestAssociation.Delivery?,
+                                retry: () -> CarWifiFailure?): WifiBindRecovery.Result {
+            val request = wifiJoiner
+            val trace = "WIFI-BIND: attempt=$attempt handle=${network.networkHandle} phase=recheck " +
+                "owner_attempt=${token?.attempt} delivery=${token?.sequence} request_network=${request?.currentNetwork}"
+            val result = WifiBindRecovery.recover(failure, deadline, SystemClock::uptimeMillis,
+                current = {
+                    ensureCurrent()
+                    wifiJoiner === request && !credentialsSuperseded() &&
+                        request?.currentNetwork?.let { it != network } != true &&
+                        ctrlAdvertiser?.let(::invitationPending) != true
+                },
+                inspect = {
+                    WifiBindRecovery.inspect(cm, network, endpoint.ssid, request?.ownsLiveRequest(network) == true,
+                        { caps -> matchesCurrentAp(network, caps) && (!lincoln || verifiedLincolnNetwork(network, matching)) }
+                    ) { log("$trace $it") }
+                },
+                bind = {
+                    if (request?.deliveryOf(network) != token) CarWifiFailure.UNVERIFIED_NETWORK
+                    else retry().also { log("$trace retry=${it?.code ?: "ok"}") }
+                })
+            log("$trace result=$result remaining_ms=${(deadline - SystemClock.uptimeMillis()).coerceAtLeast(0)}")
+            return result
+        }
         if (endpoint.fromInvite) {
             if (invitation == null || endpoints == null) return null
             autoConnectChanges.lock()
@@ -6686,7 +6754,8 @@ object CockpitRepo {
                     return null
                 }
                 log("$bindTrace phase=verify result=ok")
-                val bindFailure = try {
+                val delivery = liveRequest?.deliveryOf(reuse)
+                fun bindReuse(): CarWifiFailure? = try {
                     when {
                         cm.boundNetworkForProcess == reuse -> { log("$bindTrace phase=bind result=already_bound"); null }
                         cm.bindProcessToNetwork(reuse) -> { log("$bindTrace phase=bind result=ok"); null }
@@ -6696,27 +6765,50 @@ object CockpitRepo {
                     log("$bindTrace phase=bind exception=${error.javaClass.simpleName}")
                     CarWifiFailure.BIND_EXCEPTION
                 }
+                val bindFailure = bindReuse()
                 if (bindFailure != null) {
                     log("$bindTrace phase=bind result=${bindFailure.code}")
-                    reportBindingFailure(bindFailure)
-                    pendingExtraWifiWake?.takeIf { it.wake.network == reuse }?.let(::releaseExtraWifiWake)
-                    return null
+                    var finalFailure = bindFailure
+                    val recovery = recoverBind(reuse, bindFailure, bindDeadline, matchingAssociation, delivery) {
+                        bindReuse()?.also { if (it == CarWifiFailure.BIND_REFUSED_VPN) finalFailure = it }
+                    }
+                    replacingExpired = recovery == WifiBindRecovery.Result.EXPIRED && delivery != null &&
+                        !pairedManualBmw && !reuseOnly && !afterCachedJoin &&
+                        headUnitProfile.id != HeadUnitProfiles.BMW_ID85.id &&
+                        lockedRecoveryAttempt == null && canReplaceRequest && wifiJoiner === liveRequest &&
+                        !credentialsSuperseded() && endpoint.canRequestHotspot(requestHotspot()) &&
+                        ctrlAdvertiser?.let(::invitationPending) != true &&
+                        liveRequest.hotspotIdentity?.matchesRecoveryRequest(endpoint.ssid, endpoint.passphrase,
+                            endpoint.wifiSecurityType, endpoint.bluetoothHotspot?.bssid) == true &&
+                        SystemClock.uptimeMillis() < bindDeadline && liveRequest.releaseExpired(delivery)
+                    if (replacingExpired) {
+                        log("$bindTrace expired_request=true action=replace_once")
+                        protectedSameAssociation = false
+                        hotspotHandoff.clear(requireNotNull(liveRequest))
+                        wifiJoiner = null
+                    } else if (recovery != WifiBindRecovery.Result.BOUND) {
+                        reportBindingFailure(finalFailure)
+                        pendingExtraWifiWake?.takeIf { it.wake.network == reuse }?.let(::releaseExtraWifiWake)
+                        return null
+                    }
                 }
-                if (retryTarget != null && endpoint.bluetoothHotspot?.peer.equals(retryTarget.peer, true))
-                    wifiReceiverMac = retryTarget.peer
-                boundNetwork = reuse
-                bmwPinnedApSkip.clear()
-                commitExtraWifiWakeOnBind(context, attempt, reuse,
-                    endpoint.bluetoothHotspot?.peer ?: bmwInvitationPeer(attempt) ?: knownWifiReceiver(endpoint.ssid) ?: wifiReceiverMac,
-                    verifiedHandoff = true)
-                unverifiedInvitationNetwork = null
-                joinedNetwork = reuse
-                joinedSsid = endpoint.ssid?.takeIf { it.isNotBlank() } ?: joinedSsid
-                bindWifiRfcomm(attempt, reuse, endpoint)
-                watchSessionNetwork(context, reuse, endpoint.hotspotIdentity(),
-                    verifiedCredentialHotspot = endpoint.bluetoothHotspot?.takeIf { freshCredentials })
-                log("WIFI-REUSE: attempt=$attempt 已核实网络 #$reuse，复用现有车机 Wi-Fi，不重新入网")
-                return reuse
+                if (!replacingExpired) {
+                    if (retryTarget != null && endpoint.bluetoothHotspot?.peer.equals(retryTarget.peer, true))
+                        wifiReceiverMac = retryTarget.peer
+                    boundNetwork = reuse
+                    bmwPinnedApSkip.clear()
+                    commitExtraWifiWakeOnBind(context, attempt, reuse,
+                        endpoint.bluetoothHotspot?.peer ?: bmwInvitationPeer(attempt) ?: knownWifiReceiver(endpoint.ssid) ?: wifiReceiverMac,
+                        verifiedHandoff = true)
+                    unverifiedInvitationNetwork = null
+                    joinedNetwork = reuse
+                    joinedSsid = endpoint.ssid?.takeIf { it.isNotBlank() } ?: joinedSsid
+                    bindWifiRfcomm(attempt, reuse, endpoint)
+                    watchSessionNetwork(context, reuse, endpoint.hotspotIdentity(),
+                        verifiedCredentialHotspot = endpoint.bluetoothHotspot?.takeIf { freshCredentials })
+                    log("WIFI-REUSE: attempt=$attempt 已核实网络 #$reuse，复用现有车机 Wi-Fi，不重新入网")
+                    return reuse
+                }
             }
             if (protectedSameAssociation) {
                 log("WIFI: 同热点网络属性暂未就绪，保留原请求，等待下一次核验")
@@ -6780,7 +6872,7 @@ object CockpitRepo {
         val ssid = endpoint.ssid
         val psk = endpoint.passphrase
         var matchingAfterScan: Network? = null
-        var joinDeadline: Long? = null
+        var joinDeadline: Long? = bindDeadline.takeIf { replacingExpired }
         val network = if (!ssid.isNullOrBlank() && psk != null) {
             val hotspot = requestHotspot()?.takeIf { endpoint.canRequestHotspot(it) }
             val preferSuccessfulAp = preferSuccessfulBmwAp() && hotspot != null
@@ -6789,12 +6881,13 @@ object CockpitRepo {
             if (skipPinnedAp) {
                 log("BMW-WIFI-BAND: skip_pinned_ap_after_feedback_timeout=true; bypassing exact BSSID pin")
             }
-            joinDeadline = if (preferSuccessfulAp) SystemClock.uptimeMillis() + WifiJoiner.SPECIFIER_WAIT_MS else null
+            if (preferSuccessfulAp && !replacingExpired) joinDeadline = SystemClock.uptimeMillis() + WifiJoiner.SPECIFIER_WAIT_MS
             val cachedHandoffAdvertiser = ctrlAdvertiser.takeIf { (afterCachedJoin || pairedManualBmw) && !replacingCredentials }
             push(link = LinkState.Negotiating("连接车机局域网，首次请确认系统提示"))
             log("WIFI: 加入热点 $ssid，方式=Cockpit 专用局域网（最多60s）；其它 App 保留系统互联网")
             when (val result = joiner.joinCarHotspotSilently(ssid, psk,
                 guardEverySubmission = pairedManualBmw,
+                singleSubmission = replacingExpired,
                 securityType = endpoint.wifiSecurityType, channel = endpoint.wifiChannel,
                 advertisedBssid = hotspot?.bssid,
                 rememberedBssid = if (skipPinnedAp) null else SettingsStore.carHotspotBssid(
@@ -6912,9 +7005,24 @@ object CockpitRepo {
                 if (invitationPendingAfterScan) reportWait(if (submittedBeforeInvitation) "ctrl_after_submit" else "ctrl_pending")
             }
             verificationFailure?.let(::reportBindingFailure)
-            if (effective == null || capabilities == null || verificationFailure != null ||
-                !joiner.bindProcess(effective, verifiedSystemHotspot = effective == matchingAfterScan,
-                    attempt = attempt, onFailure = ::reportBindingFailure)) {
+            suspend fun bindJoined(network: Network): Boolean {
+                fun bind(): CarWifiFailure? {
+                    var reason = CarWifiFailure.BIND_REFUSED
+                    if (joiner.bindProcess(network, verifiedSystemHotspot = network == matchingAfterScan,
+                            attempt = attempt, onFailure = { reason = it })) return null
+                    return reason
+                }
+                val delivery = joiner.deliveryOf(network)
+                val firstReason = bind() ?: return true
+                var finalReason = firstReason
+                val result = recoverBind(network, firstReason, joinDeadline ?: bindDeadline, matchingAfterScan, delivery) {
+                    bind()?.also { if (it == CarWifiFailure.BIND_REFUSED_VPN) finalReason = it }
+                }
+                if (result == WifiBindRecovery.Result.BOUND) return true
+                reportBindingFailure(finalReason)
+                return false
+            }
+            if (effective == null || capabilities == null || verificationFailure != null || !bindJoined(effective)) {
                 pendingExtraWifiWake?.takeIf { it.wake.network == effective }?.let(::releaseExtraWifiWake)
                 val association = joiner.release(keepConnected = apMatches && profileMatches)
                 if (association != null) {
@@ -8074,6 +8182,7 @@ object CockpitRepo {
                 val endedSockets = checkNotNull(sockets)
                 losses.first(endedSockets.network) { iap2?.captureWifiClose(endedSockets.rfcommRegistration) }
             } else null
+            val endedRfcommWatermark = if (state == "ended") io.github.cockpit.iap2.RfcommTransport.lastRegistration else null
             log("CORE: [$state] $detail")
             if (state in setOf("ended", "failed", "error", "stopping")) {
                 closedPipelineGeneration.accumulateAndGet(_snapshots.value.pipeline.generation, ::maxOf)
@@ -8279,7 +8388,8 @@ object CockpitRepo {
                 "ended" -> {
                     MusicBridge.onCarDisconnected()
                     disconnect(userInitiated = false, expectedAttempt = losses.attempt,
-                        expectedEngine = callbackOwner, reason = detail, endOldRfcomm = endOldRfcomm, lossNetwork = engineNetwork)
+                        expectedEngine = callbackOwner, reason = detail, endOldRfcomm = endOldRfcomm,
+                        lossNetwork = engineNetwork, peerDisconnectRfcommWatermark = endedRfcommWatermark)
                 }
                 "stopping" -> { /* runDisconnect 内处理 */ }
             }
@@ -8468,10 +8578,18 @@ object CockpitRepo {
         }
     }
 
-    fun onIap2MediaKey(usage: Int, wifiIap2: Boolean, current: () -> Boolean): Long? {
+    fun onIap2MediaKey(usage: Int, wifiIap2: Boolean, receivedNanos: Long = System.nanoTime(), current: () -> Boolean): Long? {
         val attempt = connectionAttemptId
         if (!sessionLive.get()) { mediaKeyGateDiagnostic("session-not-live"); return null }
         if (!current()) { mediaKeyGateDiagnostic("transport-not-current"); return null }
+        if (CarLifeSourcePolicy.nativeTrackKey(sessionCarSource, usage)) {
+            val token = RustCoreBridge.nativeVoiceKeyToken()
+            val queued = token != 0L && sessionLive.get() && connectionAttemptId == attempt && current() &&
+                RustCoreBridge.nativeSendTrackKey(token, usage, wifiIap2, receivedNanos)
+            mediaKeyGateDiagnostic(if (queued) "native-track-queued" else "native-track-dropped")
+            // HID and iAP2 share one native writer. Never also dispatch to a phone player.
+            return null
+        }
         if (usage == 0xcf || usage == 0x100cf) {
             val token = RustCoreBridge.nativeVoiceKeyToken()
             if (token != 0L && sessionLive.get() && connectionAttemptId == attempt && current()) {
@@ -9690,122 +9808,37 @@ object CockpitRepo {
         }
     }
 
-    /**
-     * 环形日志 + 快照更新。任意线程可调。行前缀带 HH:mm:ss.SSS 时间戳（上车对表用）。
-     *
-     * **刷屏兜底**：同一行文本在 [LOG_RATE_WINDOW_MILLIS] 内超过 [LOG_RATE_MAX] 次就不再落盘
-     * （logcat 也一起省掉），等下一次有非重复行进来时补一条「已折叠 N 条」。事件回环的历史
-     * 故障就是 0.6s 灌了 300 行；有了限流，环形缓冲能把真正的上下文留下来。
-     */
+    /** Called from UI, Bluetooth, binder and native threads. Only enqueue here. */
     fun log(line: String) {
         when {
+            appCtx == null -> AsyncLogcat.i("Cockpit", line)
             MediaDiagnosticLog.queuesAuthenticationLine(line) -> authenticationLog.offer(line)
             MediaDiagnosticLog.queuesInputLine(line) -> mediaLog.offer(line)
-            else -> writeLog(line)
+            else -> logs.enqueue(line)
         }
     }
 
-    private fun writeLog(line: String, eventWallMs: Long? = null) {
-        val now = SystemClock.elapsedRealtime()
-        var folded = 0
-        var overBudget = false
-        synchronized(logRateLock) {
-            val state = logRates.getOrPut(line) { LogRate(now, 0) }
-            if (now - state.windowStart >= LOG_RATE_WINDOW_MILLIS) {
-                state.windowStart = now
-                state.count = 0
-            }
-            if (state.count >= LOG_RATE_MAX) {
-                suppressedLogs++
-                overBudget = true
-            } else {
-                state.count++
-                if (logRates.size > LOG_RATE_MAX_KEYS) logRates.clear() // 防长生日志键膨胀
-                folded = suppressedLogs
-                suppressedLogs = 0
-            }
-        }
-        if (overBudget) return
-        TripHealthStore.onLogLine(line)
-        android.util.Log.i("Cockpit", line)
-        if (!logRecording) return // 记录开关关闭：丢弃（logcat 仍写，adb 可查）
-        val stamp = logTimeFormat.get()?.format(java.util.Date(eventWallMs ?: System.currentTimeMillis())) ?: ""
-        appendDiskLog("$stamp  $line")
-        _snapshots.update { s ->
-            val extra =
-                if (folded > 0) {
-                    listOf("$stamp  LOG: ⚠ 已折叠 $folded 条重复日志（同一行 ${LOG_RATE_WINDOW_MILLIS / 1000}s 内超过 $LOG_RATE_MAX 次）")
-                } else {
-                    emptyList()
-                }
-            s.appendLogs(extra + "$stamp  $line")
-        }
-    }
-
-    // ---------------------------------------------------------------- 落盘日志（崩溃后仍可查）
-
-    /**
-     * 磁盘日志写入器（懒打开）。只在 [diskLogLock] 内访问。
-     *
-     * 为什么要落盘：`recentLogs` 是纯内存环形缓冲，进程一死就清零；2026-10-23 20:30
-     * 的崩溃现场（连上 AirPlay 端口之后）就是这么丢的——用户「崩溃前快速点了导出」，
-     * 导出的也只是崩溃前的旧内容。落盘后重启会把上一轮的尾部带回环形缓冲。
-     */
-    private var diskLogWriter: java.io.BufferedWriter? = null
-    private val diskLogLock = Any()
-
-    /** 打开（必要时先把上一份转成 .1）内部日志文件；失败返回 null，不影响界面日志。 */
-    private fun diskLog(): java.io.BufferedWriter? {
-        synchronized(diskLogLock) {
-            diskLogWriter?.let { return it }
-            val dir = appCtx?.filesDir ?: return null
-            val writer = runCatching {
-                val file = java.io.File(dir, DISK_LOG_NAME)
-                if (file.length() > DISK_LOG_MAX_BYTES) {
-                    val old = java.io.File(dir, "$DISK_LOG_NAME.1")
-                    old.delete()
-                    file.renameTo(old)
-                }
-                java.io.FileOutputStream(file, true).bufferedWriter()
-            }.getOrNull() ?: return null
-            diskLogWriter = writer
-            return writer
-        }
-    }
-
-    /** 追加一行到磁盘日志并立即 flush：原生崩溃（SIGSEGV/SIGABRT）时最后几行也不会丢。 */
-    private fun appendDiskLog(line: String) {
-        val writer = diskLog() ?: return
-        synchronized(diskLogLock) {
-            runCatching {
-                writer.write(line)
-                writer.newLine()
-                writer.flush()
-            }
-        }
-    }
-
-    /** 把上一次运行（崩溃/被系统杀）的最后若干行带回环形缓冲，供崩溃后导出。 */
     private fun restoreDiskLogTail() {
-        val dir = appCtx?.filesDir ?: return
-        val file = java.io.File(dir, DISK_LOG_NAME)
-        if (!file.exists() || file.length() == 0L) return
-        val tail = runCatching { file.readLines().takeLast(DISK_LOG_TAIL_LINES) }.getOrDefault(emptyList())
+        val tail = diskLogs.history().takeLast(DISK_LOG_TAIL_LINES)
         if (tail.isEmpty()) return
         _snapshots.update { s ->
+            if (logs.clearId != 0L) return@update s
             val header = "===== 上次运行（进程重启/崩溃前）最后 ${tail.size} 行 ====="
             s.appendLogs(listOf(header) + tail)
         }
     }
 
-    /** Java 层未捕获异常写盘（原生崩溃靠 [appendDiskLog] 的逐行 flush 保命）。 */
     private fun installCrashHandler() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            // The process may die before the consumer runs. Never depend on its disk lock here.
             runCatching {
-                appendDiskLog("!!! CRASH（线程 ${thread.name}）：${error.javaClass.name}: ${error.message}")
-                error.stackTraceToString().lineSequence().take(80).forEach { appendDiskLog("    $it") }
+                kotlinx.coroutines.runBlocking { withTimeoutOrNull(300) { logs.flush() } }
             }
+            runCatching {
+                val snapshot = logs.crashSnapshot()
+                diskLogs.saveCrash(thread, error, snapshot.errors, snapshot.clearId)
+            }.onFailure { runCatching { diskLogs.saveCrash(thread, error, clearId = logs.clearId) } }
             if (previous != null) {
                 previous.uncaughtException(thread, error)
             } else {
@@ -9825,8 +9858,8 @@ object CockpitRepo {
      * 600 行只覆盖半秒，崩溃那一瞬很容易被冲掉（2026-10-23 20:44 就是这样漏掉的）。
      * 改成按 tag 精确抓、窗口放大，并只留真正像崩溃的行。指纹文件去重。
      */
-    private suspend fun captureCrashArtifacts() {
-        if (!ShizukuTools.isReady) return
+    private suspend fun captureCrashArtifacts(epoch: Long) {
+        if (!ShizukuTools.isReady || !logRecording || epoch != logs.epoch) return
         val dump = runCatching {
             ShizukuTools.exec(
                 "logcat -d -s Cockpit-Core:V -t 600; " +
@@ -9858,29 +9891,15 @@ object CockpitRepo {
         val fingerprint = lines.joinToString("\n").hashCode().toString()
         if (runCatching { marker.readText() }.getOrNull() == fingerprint) return
         runCatching { marker.writeText(fingerprint) }
-        log("CRASH: 上一次运行的崩溃线索（${lines.size} 行）")
-        lines.forEach { log("CRASH| $it") }
-    }
-
-    /** 单行日志的限流状态（仅 [logRateLock] 内访问）。 */
-    private class LogRate(var windowStart: Long, var count: Int)
-
-    private val logRateLock = Any()
-    private val logRates = HashMap<String, LogRate>()
-    private var suppressedLogs = 0
-
-    private val logTimeFormat = object : ThreadLocal<java.text.SimpleDateFormat>() {
-        override fun initialValue(): java.text.SimpleDateFormat =
-            java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
+        logs.enqueue("CRASH: 上一次运行的崩溃线索（${lines.size} 行）", expectedEpoch = epoch)
+        lines.forEach { logs.enqueue("CRASH| $it", expectedEpoch = epoch) }
     }
 
     /** 调试日志记录开关（持久化到 SettingsStore；关闭不丢既有内容）。 */
-    @Volatile
-    var logRecording: Boolean = true
-        private set
+    val logRecording: Boolean get() = logs.recording
 
     fun setLogRecording(enabled: Boolean) {
-        logRecording = enabled
+        logs.setRecording(enabled)
         SettingsStore.debugLogEnabled = enabled
         _snapshots.update { it.copy(logRecording = enabled) }
         log("LOG: 日志记录已${if (enabled) "开启" else "暂停"}")
@@ -9892,52 +9911,52 @@ object CockpitRepo {
      * 必须在后台线程调用（内部已切 IO）。
      */
     fun exportLogs() {
+        val clearId = logs.clearId
+        val epoch = logs.epoch
+        fun note(message: String) {
+            logs.enqueue(message, expectedEpoch = epoch, expectedClearId = clearId)
+        }
         scope.launch {
-            io.github.cockpit.spike.SpikeShell.flushCallAudioDiagnosticsForExport(::log)
-            RustCoreBridge.nativeFlushMediaDiagnosticsForExport()
-            authenticationLog.flush()
-            mediaLog.flush()
-            hfpLog.flush()
-            val logs = withContext(Dispatchers.IO) {
-                synchronized(diskLogLock) {
-                    val history = runCatching {
-                        diskLogWriter?.flush()
-                        val dir = appCtx?.filesDir ?: return@runCatching emptyList<String>()
-                        listOf("$DISK_LOG_NAME.1", DISK_LOG_NAME).flatMap { name ->
-                            val file = java.io.File(dir, name)
-                            if (file.exists()) file.readLines() else emptyList()
-                        }
-                    }.getOrElse {
-                        log("LOG: 读取保留历史失败 ${it.message}，回退当前环形日志")
-                        emptyList()
-                    }
-                    history.ifEmpty { _snapshots.value.recentLogs }
+            if (logRecording && epoch == logs.epoch) {
+                io.github.cockpit.spike.SpikeShell.flushCallAudioDiagnosticsForExport {
+                    logs.enqueue(it, expectedEpoch = epoch)
                 }
+                if (epoch == logs.epoch) RustCoreBridge.nativeFlushMediaDiagnosticsForExport()
             }
+            if (clearId != logs.clearId) return@launch
+            val history = logs.exportSnapshot(clearId) {
+                runCatching { diskLogs.export() }.getOrElse {
+                    note("LOG: 读取保留历史失败 ${it.message}，回退当前环形日志")
+                    diskLogs.fallback(_snapshots.value.recentLogs)
+                }.ifEmpty { _snapshots.value.recentLogs }
+            } ?: return@launch
             val (report, liveMedia) = connectionDiagnostics.exportSnapshot()
             val previousMedia = withContext(Dispatchers.IO) {
-                runCatching { mediaSummaryStore?.previous(liveMedia).orEmpty() }
+                runCatching { if (diskLogs.resetPending) emptyList() else mediaSummaryStore?.previous(liveMedia).orEmpty() }
                     .getOrElse {
-                        log("LOG: 读取已保存媒体摘要失败 ${it.message}")
+                        note("LOG: 读取已保存媒体摘要失败 ${it.message}")
                         emptyList()
                     }
             }
-            if (logs.isEmpty() && report.isEmpty() && previousMedia.isEmpty()) {
-                log("LOG: 无日志可导出")
+            if (history.isEmpty() && report.isEmpty() && previousMedia.isEmpty()) {
+                note("LOG: 无日志可导出")
                 return@launch
             }
-            val result = withContext(Dispatchers.IO) { writeDownloadsFile(logs, report, previousMedia) }
+            if (clearId != logs.clearId) return@launch
+            val result = writeDownloadsFile(history, report, previousMedia, clearId)
+            if (clearId != logs.clearId) return@launch
             result.onSuccess { path ->
-                _snapshots.update { it.copy(lastExportPath = path) }
-                log("LOG: ✓ 日志已导出 $path（${logs.size} 行）")
+                _snapshots.update { if (clearId == logs.clearId) it.copy(lastExportPath = path) else it }
+                note("LOG: ✓ 日志已导出 $path（${history.size} 行）")
             }.onFailure { e ->
-                log("LOG: 导出失败 - ${e.message}")
+                note("LOG: 导出失败 - ${e.message}")
             }
         }
     }
 
     /** 写 `Download/Cockpit/cockpit-log-<时间戳>.txt`；Android 10+ 走 MediaStore 免权限。 */
-    private fun writeDownloadsFile(logs: List<String>, report: List<String>, previousMedia: List<String>): Result<String> = runCatching {
+    private fun writeDownloadsFile(logs: List<String>, report: List<String>, previousMedia: List<String>,
+                                   clearId: Long): Result<String> = runCatching {
         val ctx = requireNotNull(appCtx) { "Repo 未初始化" }
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date())
@@ -9954,39 +9973,34 @@ object CockpitRepo {
             appendLine()
             logs.forEach { appendLine(it) }
         }
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
-            val values = android.content.ContentValues().apply {
-                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
-                put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
-                put(
-                    android.provider.MediaStore.Downloads.RELATIVE_PATH,
-                    android.os.Environment.DIRECTORY_DOWNLOADS + "/Cockpit",
-                )
-                put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val resolver = ctx.contentResolver
-            val uri = requireNotNull(
-                resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values),
-            ) { "MediaStore 插入失败" }
-            resolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
-                ?: error("输出流打开失败")
-            values.clear()
-            values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            "/storage/emulated/0/Download/Cockpit/$name"
-        } else {
-            // Android 9 及以下：需存储权限路径（manifest 未声明时此分支仅在旧设备出现）
-            val dir = java.io.File(
-                android.os.Environment.getExternalStoragePublicDirectory(
-                    android.os.Environment.DIRECTORY_DOWNLOADS,
-                ),
-                "Cockpit",
+        check(clearId == this.logs.clearId) { "日志已清空" }
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+            put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
+            put(
+                android.provider.MediaStore.Downloads.RELATIVE_PATH,
+                android.os.Environment.DIRECTORY_DOWNLOADS + "/Cockpit",
             )
-            dir.mkdirs()
-            val file = java.io.File(dir, name)
-            file.writeText(text, Charsets.UTF_8)
-            file.absolutePath
+            put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
         }
+        val resolver = ctx.contentResolver
+        val uri = requireNotNull(
+            resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values),
+        ) { "MediaStore 插入失败" }
+        this.logs.publishExport(
+            clearId,
+            write = {
+                resolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                    ?: error("输出流打开失败")
+            },
+            publish = {
+                values.clear()
+                values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                check(resolver.update(uri, values, null, null) > 0) { "发布导出文件失败" }
+            },
+            discard = { resolver.delete(uri, null, null) },
+        )
+        "/storage/emulated/0/Download/Cockpit/$name"
     }
 
     // ---------------------------------------------------------------- 常量
@@ -10042,19 +10056,6 @@ object CockpitRepo {
 
     /** 重试轮里的单次连接超时（比首轮短，避免窗口被几轮超时吃光）。 */
     private const val AIRPLAY_CONNECT_RETRY_TIMEOUT_MILLIS = 1_200L
-
-    /** 单行日志限流：窗口内最多落盘次数。 */
-    private const val LOG_RATE_MAX = 4
-    private const val LOG_RATE_WINDOW_MILLIS = 10_000L
-
-    /** 限流表容量上限（超过就清空重建，避免长跑后无限增长）。 */
-    private const val LOG_RATE_MAX_KEYS = 256
-
-    /** 落盘日志文件名（filesDir 下，不需要任何存储权限）。 */
-    private const val DISK_LOG_NAME = "cockpit-session.log"
-
-    /** 落盘日志超过这个大小就转存成 `.1`（只留一份上一代）。 */
-    private const val DISK_LOG_MAX_BYTES = 1_500_000L
 
     private fun recordDisplaySize(width: Int, height: Int, maxFps: Int, key: String?) {
         val declaredMaxFps = maxFps.takeIf { it > 0 }

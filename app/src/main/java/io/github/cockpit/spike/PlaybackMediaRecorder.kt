@@ -3,7 +3,7 @@ package io.github.cockpit.spike
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.os.SystemClock
-import android.util.Log
+import io.github.cockpit.session.AsyncLogcat as Log
 
 /** Swap only after a candidate delivers PCM. Keep the existing media pipe. */
 internal class PlaybackMediaRecorder(
